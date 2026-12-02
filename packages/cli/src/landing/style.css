@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light;
+  --canvas: #f8f4ee;
+  --surface: #fff;
+  --text: #241b16;
+  --secondary: #5d5148;
+  --border: #d9cbbd;
+  --radius: 1rem;
+  --measure: 64rem;
+  --heading: system-ui, sans-serif;
+  --body: system-ui, sans-serif;
+}
+:root[data-theme="minimal"] {
+  --canvas: #f5f5f3;
+  --text: #20201e;
+  --secondary: #4d4d48;
+  --border: #d1d1cb;
+  --radius: .375rem;
+}
+:root[data-theme="editorial"] {
+  --heading: Georgia, serif;
+  --radius: .25rem;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--canvas); color: var(--text); font: 1rem/1.6 var(--body); }
+header, main { width: min(100% - 2.5rem, var(--measure)); margin-inline: auto; }
+header { display: flex; align-items: center; gap: .75rem; min-height: 4.5rem; font-weight: 700; border-bottom: 1px solid var(--border); }
+header img { width: 2.25rem; height: 2.25rem; object-fit: contain; }
+section { margin-block: clamp(2.5rem, 8vw, 5rem); }
+h1, h2 { font-family: var(--heading); line-height: 1.08; overflow-wrap: anywhere; }
+h1 { margin: 0; max-width: 20ch; font-size: clamp(2.5rem, 7vw, 5.75rem); }
+h2 { font-size: clamp(1.5rem, 3vw, 2.25rem); }
+p { max-width: 65ch; color: var(--secondary); overflow-wrap: anywhere; }
+ul { padding: 0; list-style: none; }
+.outlets { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.outlets li { padding: 1rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.outlets p { margin: .25rem 0 0; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.75rem; }
+a { color: inherit; }
+.actions a { display: inline-flex; align-items: center; min-height: 2.75rem; padding: .5rem 1rem; border: 1px solid currentColor; border-radius: var(--radius); text-decoration: none; font-weight: 650; }
+.actions a:first-child { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--text); outline-offset: 4px; }

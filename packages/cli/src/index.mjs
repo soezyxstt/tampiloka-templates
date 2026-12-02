@@ -9,18 +9,27 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { parseJsonc } from './jsonc.mjs';
+import { landingOptions, loadLanding, writeLanding } from './landing/config.mjs';
+import { deployLanding } from './landing/deploy.mjs';
 
 const VERSION = '1.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
-const BOOL = new Set(['yes', 'json', 'dry-run', 'help', 'version']);
-const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage']);
+const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'help', 'version']);
+const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org']);
 const HELP = `Tampiloka ${VERSION}
 
 Usage:
   tampiloka create <project-name> [options]  Buat proyek klien baru
+  tampiloka new-cafe <project-name> [options] Buat proyek Cafe / POS
   tampiloka list [--json]                   Lihat template dan statusnya
   tampiloka presets [template] [--json]     Lihat preset dan level fitur
   tampiloka doctor [--dir <path>] [--json]  Periksa proyek yang sudah dibuat
+  tampiloka deploy --org <id> [--dir <path>] [--domain <hostname>] [--yes]
+                                            Deploy landing dan hubungkan backend Cafe staging
+  --preflight     Periksa ID yang diperlukan backend Cafe tanpa perubahan provider
+  --landing-only  Terbitkan landing Cafe tanpa registrasi layanan POS
+  tampiloka rollback --org <id> [--dir <path>] [--domain <hostname>] [--yes]
+                                            Kembalikan versi landing staging sebelumnya
 
 Pilihan create:
   --template <id>  cafe, commerce, school, atau booking
@@ -39,6 +48,13 @@ Pilihan create:
   --name <text>    Nama brand
   --whatsapp <text> WhatsApp bisnis, format 628... (--phone juga diterima)
   --color <hex>    Warna brand cafe, contoh '#234C39'
+  --landing-theme <id> warm, minimal, editorial
+  --landing-accent <hex> Warna aksi landing
+  --logo <https-url> Logo bisnis
+  --email <text>   Email kontak bisnis
+  --address <text> Alamat bisnis
+  --landing <path> JSON konten dengan headline, description, dan links
+  --outlets <path> JSON daftar outlet
   --out <path>    Folder induk proyek; bawaan folder saat ini
   --yes           Gunakan nilai bawaan tanpa pertanyaan
   --dry-run       Tampilkan hasil pilihan tanpa menulis file
@@ -77,10 +93,22 @@ export function parseArguments(argv) {
     if(!value||value.startsWith('--'))throw new Error(`--${key} perlu nilai.`);
     options[key]=value;
   }
-  const command=positionals.shift()||'help';
-  if(!['create','list','presets','doctor','help'].includes(command))throw new Error(`Perintah tidak dikenal: ${command}.`);
+  const requested = positionals.shift() || 'help';
+  const command = requested === 'new-cafe' ? 'create' : requested;
+  if (requested === 'new-cafe') {
+    if (options.template && options.template !== 'cafe') throw new Error('new-cafe hanya menerima template cafe.');
+    options.template = 'cafe';
+    if (!options.modules) options.preset ??= 'menu-order-cashier';
+  }
+  if(!['create','list','presets','doctor','deploy','rollback','help'].includes(command))throw new Error(`Perintah tidak dikenal: ${command}.`);
   if(positionals.length>(['create','presets'].includes(command)?1:0))throw new Error('Terlalu banyak argumen. Lihat --help.');
-  const allowed=command==='create'?new Set([...BOOL,...VALUES].filter(key=>key!=='dir')):command==='doctor'?new Set(['dir','json','help','version']):new Set(['template','json','help','version']);
+  const deployKeys = ['dir','domain','org','yes','json','help','version'];
+  const allowed = {
+    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only'].includes(key))),
+    doctor: new Set(['dir','json','help','version']),
+    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight']),
+    rollback: new Set([...deployKeys,'landing-only']),
+  }[command] ?? new Set(['template','json','help','version']);
   for(const key of Object.keys(options))if(!allowed.has(key))throw new Error(`--${key} tidak berlaku untuk ${command}.`);
   return {command,target:positionals[0],options};
 }
@@ -134,7 +162,7 @@ async function interactive(options, registry) {
     if(!result.database)result.database=await choose('Database',[['turso','Turso SQLite'],['d1','Cloudflare D1'],['postgresql','PostgreSQL']],template.id==='cafe'?'postgresql':'turso');
     if(!result['object-storage'])result['object-storage']=await choose('Penyimpanan objek',[['s3','S3-compatible'],['uploadthing','UploadThing']],'s3');
     if(!result.name)result.name=(await prompt.question('Nama brand (Enter memakai nama proyek): ')).trim()||undefined;
-    if(template.id!=='operations'&&!result.phone)result.phone=(await prompt.question('WhatsApp bisnis 628... (boleh kosong): ')).trim()||undefined;
+    if(template.id!=='operations'&&!result.phone&&!result.whatsapp)result.phone=(await prompt.question('WhatsApp bisnis 628... (boleh kosong): ')).trim()||undefined;
     return result;
   } finally {prompt.close();}
 }
@@ -321,6 +349,7 @@ export async function createProject(target,initial,sourceRoot,registry) {
     if(options.theme)assertChoice(options.theme,['boxy','rounded','editorial','playful','airy'],'Tema');
     if(options.color&&!/^#[\da-f]{6}$/i.test(options.color))throw new Error('Warna brand harus #RRGGBB.');
   }
+  const landing = await landingOptions(target, options);
   const parent=resolve(options.out||process.cwd()),destination=join(parent,target);
   if(await exists(destination))throw new Error(`Folder sudah ada: ${destination}. CLI tidak menimpa proyek.`);
   // Canonical parent prevents a symlink from turning a seemingly external path into the source template.
@@ -335,7 +364,19 @@ export async function createProject(target,initial,sourceRoot,registry) {
   try {
     if(template.id==='cafe'){
       const args=[join(sourceRoot,'templates/cafe/scripts/cafe.mjs'),'init',temp,'--name',options.name||target,'--slug',target,...(options.modules?['--modules',options.modules]:['--preset',options.preset]),'--yes','--json'];
-      for(const key of ['theme','phone','color'])if(options[key])args.push(`--${key}`,options[key]);
+      const outlet = landing.outlets[0];
+      const cafeOptions = {
+        theme: options.theme,
+        phone: landing.whatsapp,
+        color: options.color,
+        logo: landing.logo,
+        description: options.landing ? landing.description.slice(0, 240) : '',
+        address: (outlet?.address || landing.address).slice(0, 240),
+        outlet: outlet?.slug,
+        'outlet-name': outlet?.name.slice(0, 80),
+        timezone: outlet?.timezone,
+      };
+      for (const [key, value] of Object.entries(cafeOptions)) if (value) args.push(`--${key}`, value);
       const run=spawnSync(process.execPath,args,{encoding:'utf8'});
       if(run.error)throw run.error;
       if(run.status!==0)throw new Error(run.stderr.trim()||'Pembuatan cafe gagal.');
@@ -344,7 +385,8 @@ export async function createProject(target,initial,sourceRoot,registry) {
     else if(template.id==='booking')await createBooking(sourceRoot,temp,target,options,template);
     else await createCommerce(sourceRoot,temp,target,options,template);
     await configureStorage(temp,template.id,{...options,target});
-    await writeJson(join(temp,'tampiloka.project.json'),{schemaVersion:1,template:template.id,preset:options.preset,database:options.database,objectStorage:options['object-storage'],level:options.level||null,...(options.modules?{modules:[options.modules]}:{}),...(template.id==='school'?{layout:options.layout,palette:options.theme,typography:options.typography,modules:registry.schoolModulesFor(options.level,options.features)}:{}),...(template.id==='commerce'?{modules:registry.commerceModulesFor(options.level,options.features)}:{}),cliVersion:VERSION,createdAt:new Date().toISOString(),source:'soezyxstt/tampiloka-templates'});
+    await writeLanding(temp, landing);
+    await writeJson(join(temp,'tampiloka.project.json'),{schemaVersion:1,projectId:randomUUID(),slug:target,template:template.id,preset:options.preset,database:options.database,objectStorage:options['object-storage'],level:options.level||null,...(options.modules?{modules:[options.modules]}:{}),...(template.id==='school'?{layout:options.layout,palette:options.theme,typography:options.typography,modules:registry.schoolModulesFor(options.level,options.features)}:{}),...(template.id==='commerce'?{modules:registry.commerceModulesFor(options.level,options.features)}:{}),cliVersion:VERSION,createdAt:new Date().toISOString(),source:'soezyxstt/tampiloka-templates'});
     // Windows rename refuses an existing directory; POSIX needs a reservation.
     if(process.platform!=='win32'){await mkdir(destination);reservedDestination=true;}
     await rename(temp,destination);
@@ -414,6 +456,14 @@ export async function doctor(options,sourceRoot,registry) {
   }
   if(!await exists(join(directory,'tampiloka.project.json')))throw new Error('tampiloka.project.json tidak ditemukan. Jalankan di proyek hasil tampiloka create atau beri --dir.');
   const project=await json(join(directory,'tampiloka.project.json')),template=registry.getTemplate(project.template,{availableOnly:true});
+  if (project.projectId) {
+    try {
+      await loadLanding(directory);
+      checks.push({name:'Landing klien',status:'pass',detail:'Konfigurasi brand dan outlet valid.'});
+    } catch (error) {
+      checks.push({name:'Landing klien',status:'fail',detail:error.message});
+    }
+  }
   checks.push(...await storageChecks(directory,template.id));
   if(template.id==='cafe'){
     const child=spawnSync(process.execPath,[join(directory,'scripts/cafe.mjs'),'doctor','--dir',directory,'--json'],{encoding:'utf8'});
@@ -455,6 +505,16 @@ export async function main(argv) {
   const {command,target,options}=parseArguments(argv);
   if(options.version){stdout.write(`${VERSION}\n`);return;}
   if(options.help||command==='help'){stdout.write(HELP);return;}
+  if (command === 'deploy' || command === 'rollback') {
+    const result = await deployLanding({ ...options, rollback: command === 'rollback' }, options.json ? { report: () => {} } : undefined);
+    const message = result.preflight
+      ? `Rencana Core ${result.origin} · layanan ${result.serviceId} · outlet ${result.outletId ?? '—'}`
+      : result.dryRun
+      ? `Rencana staging ${result.origin} · ${result.worker} · build ${result.build}`
+      : `${result.serviceType === 'cafe' ? 'Landing dan POS Cafe' : 'Landing'} staging terverifikasi: ${result.origin} · versi ${result.versionId}`;
+    emit(options, result, message);
+    return result;
+  }
   const sourceRoot=await findSourceRoot(),registry=await import(pathToFileURL(join(sourceRoot,'packages/registry/src/index.mjs')).href);
   if(command==='list'){emit(options,registry.templates,registry.templates.map(t=>`${t.id.padEnd(12)} ${t.status==='available'?'Siap dicoba':'Direncanakan'}\n  ${t.description}`).join('\n'));return;}
   if(command==='presets'){
