@@ -10,6 +10,8 @@ COPY --chown=node:node . .
 RUN corepack pnpm install --offline --frozen-lockfile --child-concurrency=2
 RUN corepack pnpm --filter @tampiloka/cafe-starter build
 
-ENV NODE_ENV=production
+# Webpack externalizes the Cafe core's database drivers. Next's server bundles
+# live under apps/starter, outside the core's pnpm dependency directory.
+ENV NODE_ENV=production NODE_PATH=/workspace/packages/cafe-core/node_modules
 EXPOSE 8080
 ENTRYPOINT ["node", "/workspace/tampiloka-start.mjs"]
