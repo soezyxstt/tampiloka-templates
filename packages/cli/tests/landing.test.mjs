@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { buildLanding, loadLanding, normalizeSite, writeLanding } from '../src/landing/config.mjs';
+import { buildLanding, cafeConfigDigest, loadLanding, normalizeSite, writeLanding } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { main, parseArguments } from '../src/index.mjs';
 
@@ -122,10 +122,20 @@ test('Cafe Worker routes the existing portal API to the configured backend with 
   const worker = await import('data:text/javascript;base64,' + Buffer.from(build.code).toString('base64'));
   const path = '/api/snapshot?outlet=utama&surface=staff';
   const preflight = await worker.handleRequest(new Request(origin + path, {
-    method: 'OPTIONS', headers: { origin: portal },
+    method: 'OPTIONS', headers: { origin: portal, 'access-control-request-method': 'GET', 'access-control-request-headers': 'Authorization, Content-Type' },
   }));
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), portal);
+  for (const headers of [
+    { origin: portal, 'access-control-request-method': 'DELETE' },
+    { origin: portal, 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization, cookie' },
+    { origin: portal, 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization,' },
+    { 'access-control-request-method': 'GET' },
+  ]) {
+    const forbidden = await worker.handleRequest(new Request(origin + path, { method: 'OPTIONS', headers }));
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.headers.has('access-control-allow-origin'), false);
+  }
   const disallowed = new Request(origin + path, { headers: { origin: 'https://other.example.test' } });
   assert.equal((await worker.handleRequest(disallowed, () => assert.fail('Untrusted origin reached POS'))).status, 403);
   const headers = { origin: portal, authorization: 'Bearer test-token', cookie: '__Host-tampiloka-login=private; merchant=1' };
@@ -147,7 +157,7 @@ test('Cafe Worker routes the existing portal API to the configured backend with 
   assert.equal(redirect.status, 502);
 });
 
-test('a definite Core registration failure detaches only the newly attached Cloudflare domain', async (t) => {
+test('a definite Core rejection preserves a Cloudflare attachment with unprovable ownership', async (t) => {
   const { directory, projectId } = await project(t);
   const env = {
     TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
@@ -221,7 +231,7 @@ test('a definite Core registration failure detaches only the newly attached Clou
     if (pathname === script + '/deployments' && method === 'GET') return success({ deployments: active ? [active] : [] });
     if (pathname === script + '/deployments' && method === 'POST') {
       events.push('deploy');
-      active = JSON.parse(init.body);
+      active = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', ...JSON.parse(init.body) };
       assert.deepEqual(active.versions, [{ percentage: 100, version_id: versionId }]);
       return success(active);
     }
@@ -236,7 +246,149 @@ test('a definite Core registration failure detaches only the newly attached Clou
   await assert.rejects(deployLanding(options, { env, fetcher, report: () => {} }), /HTTP 409/);
   assert.deepEqual(events, [
     'upload', 'enable-preview', 'smoke-preview', 'deploy', 'attach',
-    'smoke-domain', 'disable-preview', 'core-rejected', 'detach',
+    'smoke-domain', 'disable-preview', 'core-rejected',
   ]);
-  assert.equal(savedRoute, null);
+  assert.equal(savedRoute.hostname, domain);
+});
+
+test('Cafe deploy refuses a stale running configuration before contacting Cloudflare', async (t) => {
+  const { directory, projectId } = await project(t);
+  await writeFile(join(directory, 'tampiloka.project.json'), JSON.stringify({ projectId, slug: 'kedai', template: 'cafe' }));
+  await mkdir(join(directory, 'config'));
+  const configPath = join(directory, 'config/cafe.json');
+  await writeFile(configPath, JSON.stringify({ venue: { outletSlug: 'utama' }, brand: { name: 'Kedai' } }));
+  const fingerprint = await cafeConfigDigest(directory);
+  await writeFile(configPath, JSON.stringify({ brand: { name: 'Kedai' }, venue: { outletSlug: 'utama' } }));
+  assert.equal(await cafeConfigDigest(directory), fingerprint);
+
+  const backend = 'https://pos.staging.example.test';
+  const options = { dir: directory, org: organizationId, domain, yes: true };
+  const env = {
+    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
+    TAMPILOKA_IDENTITY_URL: issuer,
+    TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'test-token',
+    CLIENT_LANDING_PROVISIONING_KEY: 'test-key',
+    CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
+    TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: '2'.repeat(32),
+    CLOUDFLARE_API_TOKEN: 'test-cloudflare',
+    TAMPILOKA_CAFE_STAGING_ORIGIN: backend,
+    TAMPILOKA_STAGING_PORTAL_ORIGIN: 'https://portal.staging.example.test',
+  };
+  const plan = await deployLanding({ ...options, 'dry-run': true }, { env });
+  const outletId = 'out_test';
+  const fetcher = async (url) => {
+    const { origin: provider } = new URL(url);
+    if (provider === issuer) return Response.json({
+      projectId, organizationId, origin, clientId: plan.clientId,
+      redirectUri: plan.redirectUri, serviceId: plan.serviceId, serviceType: 'cafe', outletId, registered: false,
+    });
+    if (provider === backend) return Response.json({
+      ready: true, projectId, organizationId, issuer, outletId,
+      serviceId: plan.serviceId, tenantSlug: 'kedai', outletSlug: 'utama',
+      databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_utama', configDigest: 'f'.repeat(64),
+    });
+    return assert.fail('Cloudflare should not be contacted for a stale backend');
+  };
+  await assert.rejects(deployLanding(options, { env, fetcher }), /konfigurasi dan binding/);
+});
+
+test('Cafe rollback gates the prior Worker on an authenticated Portal snapshot for the exact outlet', async (t) => {
+  const { directory, projectId } = await project(t);
+  await writeFile(join(directory, 'tampiloka.project.json'), JSON.stringify({ projectId, slug: 'kedai', template: 'cafe' }));
+  const portal = 'https://portal.staging.example.test';
+  const env = {
+    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
+    TAMPILOKA_IDENTITY_URL: issuer,
+    TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'test-token',
+    CLIENT_LANDING_PROVISIONING_KEY: 'test-key',
+    CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
+    TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: '2'.repeat(32),
+    CLOUDFLARE_API_TOKEN: 'test-cloudflare',
+    TAMPILOKA_STAGING_PORTAL_ORIGIN: portal,
+  };
+  const options = { dir: directory, org: organizationId, domain, yes: true, rollback: true };
+  const plan = await deployLanding({ ...options, 'dry-run': true }, { env });
+  const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
+  const script = `${account}/scripts/${plan.worker}`;
+  const zone = `/client/v4/zones/${env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID}`;
+  const previousId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const activeId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const historicalDeployment = '11111111-1111-4111-8111-111111111111';
+  const currentDeployment = '22222222-2222-4222-8222-222222222222';
+  const attemptedDeployment = '33333333-3333-4333-8333-333333333333';
+  const restoredDeployment = '44444444-4444-4444-8444-444444444444';
+  const deployments = [
+    { id: currentDeployment, versions: [{ version_id: activeId, percentage: 100 }] },
+    { id: historicalDeployment, versions: [{ version_id: previousId, percentage: 100 }] },
+  ];
+  const versions = new Map([[activeId, 'b'.repeat(64)], [previousId, 'a'.repeat(64)]]);
+  const published = [];
+  const authenticatedOutlets = [];
+  const success = (result) => Response.json({ success: true, result });
+  const fetcher = async (url, init = {}) => {
+    const { origin: base, pathname, searchParams } = new URL(url);
+    const method = init.method ?? 'GET';
+    if (base === issuer) {
+      assert.match(pathname, /client-landings/);
+      return Response.json({
+        projectId, organizationId, origin, clientId: plan.clientId, redirectUri: plan.redirectUri,
+        serviceId: plan.serviceId, serviceType: 'cafe', outletId: 'out_test', registered: true,
+      });
+    }
+    if (base === origin) {
+      const digest = versions.get(deployments[0].versions[0].version_id);
+      if (pathname === '/health') return Response.json({ ok: true, projectId, build: digest });
+      if (pathname === '/') return new Response('<html></html>', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': digest } });
+      if (pathname === '/style.css') return new Response('', { headers: { 'content-type': 'text/css' } });
+      if (pathname === '/api/v1/deployment') return Response.json({
+        ready: true, projectId, organizationId, issuer, outletId: 'out_test',
+        serviceId: plan.serviceId, tenantSlug: 'kedai', outletSlug: 'utama',
+        databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_utama', configDigest: 'c'.repeat(64),
+      });
+      if (pathname === '/api/v1/snapshot') return Response.json({ error: { code: 'AUTH_TOKEN_REQUIRED' } }, { status: 401 });
+      assert.equal(pathname, '/api/snapshot');
+      assert.equal(init.headers.origin, portal);
+      assert.equal(searchParams.get('surface'), 'staff');
+      if (method === 'OPTIONS') {
+        assert.equal(init.headers['access-control-request-method'], 'GET');
+        return new Response(null, { status: 204, headers: {
+          'access-control-allow-origin': portal, 'access-control-allow-methods': 'GET',
+          'access-control-allow-headers': init.headers['access-control-request-headers'],
+        } });
+      }
+      assert.equal(init.headers.authorization, 'Bearer test-token');
+      assert.equal(init.headers['x-tampiloka-outlet-id'], 'out_test');
+      authenticatedOutlets.push(init.headers['x-tampiloka-outlet-id']);
+      return Response.json({
+        data: { runtime: { demo: false }, outlet: { id: 'wrong_outlet', tenantId: 'tenant_kedai', slug: 'utama' } },
+      }, { headers: { 'access-control-allow-origin': portal } });
+    }
+    assert.equal(base, 'https://api.cloudflare.com');
+    if (pathname === zone) return success({
+      id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, status: 'active',
+      account: { id: env.CLOUDFLARE_ACCOUNT_ID }, name: 'example.test',
+    });
+    if (pathname === account + '/domains') return success([{
+      id: 'staging-route', hostname: domain, service: plan.worker,
+      zone_id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, enabled: true,
+    }]);
+    if (pathname === script + '/deployments') {
+      if (method === 'GET') return success({ deployments });
+      const deployment = {
+        id: published.length ? restoredDeployment : attemptedDeployment,
+        ...JSON.parse(init.body),
+      };
+      deployments.unshift(deployment);
+      published.push(deployment.versions[0].version_id);
+      return success(deployment);
+    }
+    const id = pathname.split('/').at(-1);
+    assert.equal(pathname, `${script}/versions/${id}`);
+    return success({ id, annotations: {
+      'workers/message': `Tampiloka landing ${projectId} ${domain}`, 'workers/tag': versions.get(id),
+    } });
+  };
+  await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), /Snapshot staf.*Rollback dibatalkan/);
+  assert.deepEqual(authenticatedOutlets, ['out_test']);
+  assert.deepEqual(published, [previousId, activeId]);
 });

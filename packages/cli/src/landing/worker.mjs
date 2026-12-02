@@ -126,20 +126,27 @@ async function proxyCafe(request, url, fetcher) {
   if (incomingOrigin && incomingOrigin !== origin && !crossOrigin) {
     return new Response(null, { status: 403 });
   }
-  const cors = crossOrigin ? {
-    'access-control-allow-origin': incomingOrigin,
-    vary: 'Origin',
-  } : {};
+  const allowedMethods = ['GET', 'HEAD', 'POST'];
+  const allowedHeaders = ['authorization', 'content-type', 'x-tampiloka-outlet-id', 'x-tampiloka-service-id'];
   if (request.method === 'OPTIONS') {
+    const requestedMethod = request.headers.get('access-control-request-method');
+    const headerList = request.headers.get('access-control-request-headers');
+    const requestedHeaders = headerList === null ? [] : headerList.toLowerCase().split(',').map((name) => name.trim());
+    if (!incomingOrigin || !allowedMethods.includes(requestedMethod) ||
+        requestedHeaders.some((name) => !allowedHeaders.includes(name))) {
+      return new Response(null, { status: 403 });
+    }
     return new Response(null, {
       status: 204,
       headers: {
-        ...cors,
-        'access-control-allow-methods': 'GET, HEAD, POST, OPTIONS',
-        'access-control-allow-headers': 'authorization, content-type, x-tampiloka-outlet-id, x-tampiloka-service-id',
+        'access-control-allow-origin': incomingOrigin,
+        'access-control-allow-methods': allowedMethods.join(', '),
+        'access-control-allow-headers': allowedHeaders.join(', '),
+        vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
       },
     });
   }
+  const cors = crossOrigin ? { 'access-control-allow-origin': incomingOrigin, vary: 'Origin' } : {};
   const target = new URL(cafe.backend);
   target.pathname = url.pathname === '/api/snapshot' ? '/api/v1/snapshot' : url.pathname;
   target.search = url.search;

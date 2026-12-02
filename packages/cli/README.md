@@ -85,8 +85,8 @@ yang dipilih. CI memerlukan `--domain` dan `--yes`. `--dry-run` menghasilkan
 hash build yang deterministik tanpa menghubungi provider. Worker menayangkan
 landing, meneruskan rute POS ke backend Cafe yang telah diperiksa, dan
 menggunakan origin portal yang tepat untuk akses browser. CLI memeriksa TLS,
-hash build, landing, OAuth dan snapshot staf yang diautentikasi sebelum melaporkan
-sukses. `--landing-only` memilih publikasi profil untuk proyek tanpa backend
+hash build, fingerprint konfigurasi Cafe, OAuth, dan snapshot staf yang
+diautentikasi untuk outlet yang dimaksud sebelum melaporkan sukses. `--landing-only` memilih publikasi profil untuk proyek tanpa backend
 POS. Gunakan proyek terpisah untuk jalur itu. Tipe layanan, organisasi dan origin
 yang terdaftar bersifat tetap bagi satu ID proyek.
 
@@ -95,7 +95,10 @@ memeriksa state Cloudflare/Core dan mengenali versi dari hash build. Jika
 registrasi Core mungkin sudah tersimpan, CLI mempertahankan rute dan melanjutkan
 verifikasi pada pengulangan. Setelah update berhasil, `tampiloka rollback`
 dengan opsi akun, organisasi, dan domain yang sama mengaktifkan versi Worker
-staging sebelumnya dan memeriksanya di domain itu. Database, outlet, registrasi
+staging sebelumnya dan memeriksa kembali origin portal dan snapshot staf untuk outlet yang tepat.
+Cloudflare tidak memberikan bukti siapa yang membuat suatu attachment domain
+saat operasi upsert, sehingga kegagalan deploy mempertahankan rute staging.
+Database, outlet, registrasi
 Identity dan build pada hosting backend memiliki lifecycle masing-masing.
 Serialkan deployment satu proyek pada satu runner. Jika proses dihentikan
 mendadak, hapus direktori kosong `.tampiloka-deploy.lock` hanya setelah

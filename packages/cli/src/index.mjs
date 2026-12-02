@@ -511,7 +511,7 @@ export async function main(argv) {
       ? `Rencana Core ${result.origin} · layanan ${result.serviceId} · outlet ${result.outletId ?? '—'}`
       : result.dryRun
       ? `Rencana staging ${result.origin} · ${result.worker} · build ${result.build}`
-      : `${result.serviceType === 'cafe' ? 'Landing dan POS Cafe' : 'Landing'} staging terverifikasi: ${result.origin} · versi ${result.versionId}`;
+      : `Landing staging terverifikasi: ${result.origin} · versi ${result.versionId}${result.cafeBackend === 'connected' ? ' · koneksi backend POS terverifikasi' : ''}`;
     emit(options, result, message);
     return result;
   }

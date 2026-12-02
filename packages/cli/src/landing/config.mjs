@@ -156,6 +156,15 @@ export async function loadLanding(directory) {
   return { projectId: project.projectId, slug: project.slug, template: project.template, site, style };
 }
 
+export async function cafeConfigDigest(directory) {
+  const config = await readJson(join(directory, 'config/cafe.json'), 'config/cafe.json');
+  const canonical = JSON.stringify(config, (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
 export async function buildLanding({ projectId, site, style }, origin, issuer, cafe = null) {
   const worker = await readFile(new URL('./worker.mjs', import.meta.url), 'utf8');
   const snapshot = { projectId, site, origin, issuer, style, scopes: LANDING_SCOPES, cafe };

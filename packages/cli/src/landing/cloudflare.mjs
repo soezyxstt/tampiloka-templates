@@ -59,11 +59,12 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     if (!Array.isArray(result.deployments)) throw new Error('Daftar deployment Cloudflare tidak valid.');
     const active = result.deployments[0];
     if (!active) return null;
-    if (active.versions?.length !== 1 || active.versions[0].percentage !== 100 ||
+    if (!versionId.test(active.id) || active.versions?.length !== 1 || active.versions[0].percentage !== 100 ||
         !versionId.test(active.versions[0].version_id)) {
       throw new Error('Worker memakai pembagian trafik atau respons deployment yang tidak didukung.');
     }
-    return ownedVersion(await call('Periksa versi aktif Cloudflare', `${script}/versions/${active.versions[0].version_id}`));
+    const version = ownedVersion(await call('Periksa versi aktif Cloudflare', `${script}/versions/${active.versions[0].version_id}`));
+    return { ...version, deploymentId: active.id };
   }
 
   async function findVersions() {
@@ -126,22 +127,25 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       });
     },
     async release(version) {
-      await call('Terapkan versi Worker staging', `${script}/deployments`, {
+      const result = await call('Terapkan versi Worker staging', `${script}/deployments`, {
         method: 'POST',
         json: { strategy: 'percentage', versions: [{ percentage: 100, version_id: version.id }] },
       });
+      if (!versionId.test(result?.id) || result.versions?.[0]?.version_id !== version.id) {
+        throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+      }
+      return result.id;
     },
     async attach() {
       if (await inspectDomain()) return;
       const records = await call('Periksa DNS sebelum memasang domain', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
       if (!Array.isArray(records) || records.length) throw new Error('Domain sudah memiliki record DNS.');
-      await call('Pasang domain Worker', `${account}/domains`, {
+      const route = await call('Pasang domain Worker', `${account}/domains`, {
         method: 'PUT', json: { hostname: domain, service: worker, zone_id: zoneId, enabled: true, previews_enabled: false },
       });
-    },
-    async detach() {
-      const route = await inspectDomain();
-      if (route?.id) await call('Lepas domain Worker staging', `${account}/domains/${encodeURIComponent(route.id)}`, { method: 'DELETE' });
+      if (!route?.id || route.hostname !== domain || route.service !== worker || route.zone_id !== zoneId || !route.enabled) {
+        throw new Error('Cloudflare belum mengonfirmasi domain staging yang tepat.');
+      }
     },
     async previous(active) {
       const result = await call('Baca riwayat deployment Cloudflare', `${script}/deployments`);
