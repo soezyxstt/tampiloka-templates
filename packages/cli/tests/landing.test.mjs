@@ -296,6 +296,8 @@ for (const scenario of [
   { name: 'the wrong outlet', outlet: 'wrong_outlet', fingerprint: 'c', error: /Snapshot staf.*Rollback dibatalkan/ },
   { name: 'a stale config fingerprint', outlet: 'outlet_utama', fingerprint: 'd', error: /Fingerprint konfigurasi.*Rollback dibatalkan/ },
   { name: 'missing version fingerprint', outlet: 'outlet_utama', fingerprint: null, error: /belum mencatat fingerprint/ },
+  { name: 'a different backend build with the same Cafe config', outlet: 'outlet_utama', fingerprint: 'c', managed: true, backendRelease: 'e', appRelease: 'f', error: /rilis staging.*Rollback dibatalkan/ },
+  { name: 'a managed binding without a version release', outlet: 'outlet_utama', fingerprint: 'c', managed: true, error: /belum mencatat.*rilis backend/ },
 ]) test(`Cafe rollback rejects ${scenario.name}`, async (t) => {
   const { directory, projectId } = await project(t);
   await writeFile(join(directory, 'tampiloka.project.json'), JSON.stringify({ projectId, slug: 'kedai', template: 'cafe' }));
@@ -348,7 +350,8 @@ for (const scenario of [
         ready: true, projectId, organizationId, issuer, outletId: 'out_test',
         serviceId: plan.serviceId, tenantSlug: 'kedai', outletSlug: 'utama',
         databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_utama', configDigest: 'c'.repeat(64),
-      });
+        ...(scenario.appRelease && { buildRelease: scenario.appRelease.repeat(64) }),
+      }, { headers: scenario.backendRelease ? { 'x-tampiloka-cafe-release': scenario.backendRelease.repeat(64) } : {} });
       if (pathname === '/api/v1/snapshot') return Response.json({ error: { code: 'AUTH_TOKEN_REQUIRED' } }, { status: 401 });
       assert.equal(pathname, '/api/snapshot');
       assert.equal(init.headers.origin, portal);
@@ -389,11 +392,14 @@ for (const scenario of [
     const id = pathname.split('/').at(-1);
     assert.equal(pathname, `${script}/versions/${id}`);
     const config = scenario.fingerprint ? ' config-sha256=' + scenario.fingerprint.repeat(64) : '';
+    const backendRelease = scenario.backendRelease ? ' backend-release=' + scenario.backendRelease.repeat(64) : '';
+    const bindings = scenario.managed ? [{ name: 'CAFE_BACKEND', type: 'service', service: 'tl-pos-stg-' + (scenario.backendRelease ?? 'e').repeat(32) }] : [];
     return success({ id, annotations: {
-      'workers/message': `Tampiloka landing ${projectId} ${domain}${config}`, 'workers/tag': versions.get(id),
-    } });
+      'workers/message': `Tampiloka landing ${projectId} ${domain}${config}${backendRelease}`, 'workers/tag': versions.get(id),
+    }, resources: { bindings } });
   };
   await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), scenario.error);
-  assert.deepEqual(authenticatedOutlets, scenario.fingerprint ? ['out_test'] : []);
-  assert.deepEqual(published, scenario.fingerprint ? [previousId, activeId] : []);
+  const attempted = scenario.fingerprint && (!scenario.managed || scenario.backendRelease);
+  assert.deepEqual(authenticatedOutlets, attempted && !scenario.managed ? ['out_test'] : []);
+  assert.deepEqual(published, attempted ? [previousId, activeId] : []);
 });

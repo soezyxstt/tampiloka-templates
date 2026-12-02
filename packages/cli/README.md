@@ -104,3 +104,87 @@ Identity dan build pada hosting backend memiliki lifecycle masing-masing.
 Serialkan deployment satu proyek pada satu runner. Jika proses dihentikan
 mendadak, hapus direktori kosong `.tampiloka-deploy.lock` hanya setelah
 memastikan proses sebelumnya sudah berhenti.
+
+### Deploy POS baru di Cloudflare Containers
+
+Siapkan checkout `tampiloka-cafe` yang memuat endpoint kesiapan POS dan jalankan
+`corepack pnpm install --frozen-lockfile` di checkout itu. Jalur ini membutuhkan
+Node 22.18+, Git, Docker berjalan, Wrangler 4.154.0 dari lockfile Cafe, dan akun
+Cloudflare staging yang mendukung Containers, Durable Objects, Workers, dan
+registri image. Siapkan database staging terpisah di Infisical Tampiloka dengan
+`TAMPILOKA_INTROSPECTION_API_KEY` serta `TURSO_DATABASE_URL` dan
+`TURSO_AUTH_TOKEN` untuk Turso, atau `DATABASE_URL` untuk PostgreSQL yang
+sudah dimigrasi dan memiliki catatan kepemilikan di bawah. Siapkan
+`CAFE_MEDIA_SECRET` minimal 32 byte. Untuk S3 privat, atur `S3_ENDPOINT` (HTTPS),
+`S3_BUCKET`, `S3_ACCESS_KEY_ID` dan `S3_SECRET_ACCESS_KEY`. Untuk UploadThing
+privat, atur `UPLOADTHING_TOKEN` dan izinkan penggantian ACL per unggahan.
+Tetapkan juga `TAMPILOKA_STAGING_PORTAL_ORIGIN`. Gunakan token
+Cloudflare yang berwenang menerbitkan Worker, Container, dan image pada akun itu.
+
+```sh
+tampiloka new-cafe kedai-senja --database turso --outlets outlets.json --yes
+tampiloka deploy --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --yes \
+  --cafe-source ../tampiloka-cafe --cafe-ref <sha-commit-cafe> --init-database
+```
+
+`--cafe-source` memilih build dan deploy backend dari Git. `--cafe-ref`
+memilih SHA penuh, dengan HEAD checkout sebagai bawaan. CLI mengarsipkan commit
+itu, menambahkan konfigurasi, menu, meja, dan aset publik klien, serta membangun
+image Node dari digest dan lockfile yang dipatok. Periksa isi katalog klien sebelum
+menjalankan `--init-database`. Flag itu membuat skema dan katalog dalam satu
+transaksi pada database Turso staging yang kosong, termasuk ruang, meja, token
+QR, dan binding kepemilikan. Pada setiap start, backend memeriksa ID proyek,
+organisasi, layanan, outlet Core, tenant dan outlet database, serta versi skema.
+Deploy ulang mempertahankan data untuk binding dan versi skema yang sama.
+Gunakan katalog, meja, dan token QR milik klien sebelum inisialisasi. Setelah
+verifikasi kesiapan dan izin outlet, operator dapat mengaktifkan pesanan melalui
+database staging yang sudah terikat. Ubah `outlets.accepting_orders` hanya untuk
+ID tenant dan outlet database yang tercatat pada baris `tampiloka_cafe_owner`.
+
+Buka **Buka kasir di Portal Tampiloka** dari landing, masuk dengan Identity, lalu
+pilih bisnis, layanan Cafe, dan outlet utama saat Portal menampilkan pilihan.
+Untuk bisnis dengan beberapa outlet, gunakan versi Portal yang mendukung
+pemilihan outlet. Staf memerlukan penugasan yang tepat di Core. Satu backend
+terikat pada satu outlet. Jalur ini memakai kasir di Portal dan backend
+transaksional Cafe.
+
+**Migrasi database.** Database berisi data yang belum memiliki catatan
+kepemilikan ditolak meski slug cocok. Cadangkan dan uji pemulihan data asal.
+Untuk Turso lama, siapkan database khusus yang kosong melalui
+`--init-database`, lalu impor data yang sudah diverifikasi dengan
+mempertahankan catatan kepemilikan tujuan dan ID tenant/outlet yang tepat.
+Untuk PostgreSQL, operator database harus membuktikan kepemilikan database
+khusus dan memigrasikan skema Cafe di `public` sebelum adopsi offline.
+Jalankan image yang telah diverifikasi dengan `DATABASE_PROVIDER=postgresql`
+dan `--schema-version` untuk mencetak fingerprint PostgreSQL tanpa koneksi.
+Saat pemeliharaan, berikan binding Core dan koneksi database melalui
+runtime Infisical dan jalankan image dengan `--adopt-postgres`. Perintah ini
+membandingkan skema PostgreSQL aktual dengan skema Cafe pada image dan
+memeriksa ID tenant/outlet sebelum menulis catatan kepemilikan dalam satu
+transaksi. Catatan lama dengan fingerprint SQLite hanya dapat dinaikkan lewat
+langkah eksplisit ini jika seluruh binding dan skema PostgreSQL cocok.
+`--check-postgres` memeriksa database yang sudah terikat, tanpa mengubah data
+atau menjalankan server.
+
+Jika fingerprint skema PostgreSQL berubah, cadangkan database lalu uji
+migrasi dan pemulihan secara terpisah. Gunakan database tujuan yang sudah
+diverifikasi untuk versi skema baru. Simpan database asal selama masa
+rollback. Startup menolak marker yang berbeda, termasuk saat nama outlet
+dan slug cocok.
+
+Backend Container memakai Worker internal per rilis dengan service binding ke
+landing. CLI menjalankan build dan deploy backend sebelum menerbitkan landing,
+kemudian memeriksa identitas rilis yang dibangun ke dalam aplikasi Next dan
+binding Identity pada URL verifikasi sebelum mengaktifkan domain. Rollback
+memverifikasi identitas rilis yang tercatat pada versi tujuan. Token dan nilai database hanya dikirim melalui environment
+dan stdin runtime. Setelah rotasi secret, gunakan nilai baru untuk
+`--cafe-runtime-revision` sehingga konfigurasi rilis sebelumnya tetap dapat
+dipakai untuk rollback. Jika deploy backend terputus setelah Worker dibuat tetapi
+Container belum tersedia, gunakan revisi baru untuk mencoba lagi tanpa mengganti
+backend yang masih aktif. Rilis backend sebelumnya tetap ada untuk rollback
+Worker. Kelola retensi image dan aplikasi Container di akun staging setelah rilis
+lama keluar dari jendela rollback.
+
+Untuk proyek dengan server Node yang sudah berjalan, gunakan
+`TAMPILOKA_CAFE_STAGING_ORIGIN` tanpa `--cafe-source`.

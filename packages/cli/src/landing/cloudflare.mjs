@@ -48,12 +48,22 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   function ownedVersion(version) {
     const message = version?.annotations?.['workers/message'];
     const fingerprintPrefix = owner + ' config-sha256=';
-    const configDigest = message?.startsWith(fingerprintPrefix) ? message.slice(fingerprintPrefix.length) : null;
+    const fingerprint = message?.startsWith(fingerprintPrefix) &&
+      /^([a-f0-9]{64})(?: backend-release=([a-f0-9]{64}))?$/.exec(message.slice(fingerprintPrefix.length));
+    const configDigest = fingerprint?.[1] ?? null;
+    const backendRelease = fingerprint?.[2] ?? null;
     if (!versionId.test(version?.id) || (message !== owner && !digest.test(configDigest)) ||
         !digest.test(version.annotations?.['workers/tag'])) {
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
-    return { id: version.id, digest: version.annotations['workers/tag'], configDigest };
+    const bindings = version.resources?.bindings;
+    const binding = bindings?.find(({ name }) => name === 'CAFE_BACKEND');
+    const missingBackendRelease = Boolean(binding && !backendRelease);
+    if (backendRelease && Array.isArray(bindings) &&
+        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32))) {
+      throw new Error('Binding POS tidak cocok dengan metadata rilis Worker.');
+    }
+    return { id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease, missingBackendRelease };
   }
 
   async function current() {
@@ -98,23 +108,59 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       }
       return { route, previous: await current() };
     },
-    async prepare(build) {
+    async cafeContainerExists(cafe) {
+      const backend = `${account}/scripts/${cafe.worker}`;
+      const state = await call('Periksa Worker POS', `${backend}/deployments`, { optional: true });
+      if (!state) return false;
+      const active = state?.deployments?.[0]?.versions;
+      if (Array.isArray(state.deployments) && state.deployments.length === 0) {
+        // The provider can return an empty history after an initial upload but before activation.
+        const versions = await call('Periksa kepemilikan Worker POS', `${backend}/versions`, { optional: true });
+        if (!versions) return false;
+        if (versions.items?.length && versions.items.every((version) =>
+          version.annotations?.['workers/message'] === cafe.owner && version.annotations?.['workers/tag'] === cafe.release)) {
+          return false;
+        }
+      }
+      if (active?.length !== 1 || active[0].percentage !== 100 || !versionId.test(active[0].version_id)) {
+        throw new Error('Worker POS memiliki state di luar rilis staging ini.');
+      }
+      const version = await call('Periksa versi Worker POS', `${backend}/versions/${active[0].version_id}`);
+      if (version?.annotations?.['workers/message'] !== cafe.owner || version.annotations?.['workers/tag'] !== cafe.release) {
+        throw new Error('Worker POS memiliki versi di luar rilis staging ini.');
+      }
+      return true;
+    },
+    async assertCafeContainerPrivate(cafe) {
+      const backend = `${account}/scripts/${cafe.worker}`;
+      const subdomain = await call('Periksa akses publik Worker POS', `${backend}/subdomain`);
+      const domainFilter = new URLSearchParams({ service: cafe.worker });
+      const routes = await call('Periksa domain Worker POS', `${account}/domains?${domainFilter}`);
+      if (subdomain?.enabled !== false || subdomain.previews_enabled !== false ||
+          !Array.isArray(routes) || routes.length !== 0) {
+        throw new Error('Worker POS harus privat dan diakses hanya melalui service binding.');
+      }
+    },
+    async prepare(build, cafeBinding) {
       const existing = (await findVersions()).find((version) =>
-        version.digest === build.digest && version.configDigest === (build.configDigest ?? null));
+        version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
+        version.backendRelease === (build.backendRelease ?? null) && !version.missingBackendRelease);
       if (existing) return existing;
       const body = new FormData();
       body.set('metadata', new Blob([JSON.stringify({
         main_module: 'worker.mjs',
         compatibility_date: COMPATIBILITY_DATE,
+        ...(cafeBinding && { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production' }] }),
         annotations: {
-          'workers/message': build.configDigest ? owner + ' config-sha256=' + build.configDigest : owner,
+          'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
+            (build.backendRelease ? ' backend-release=' + build.backendRelease : ''),
           'workers/tag': build.digest,
         },
       })], { type: 'application/json' }));
       body.set('worker.mjs', new Blob([build.code], { type: 'application/javascript+module' }), 'worker.mjs');
       const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form: body });
       if (!versionId.test(version?.id)) throw new Error('Cloudflare belum mengembalikan ID versi Worker. Ulangi deploy.');
-      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null };
+      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null, backendRelease: build.backendRelease ?? null };
     },
     async enablePreview(version) {
       await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {

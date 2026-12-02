@@ -43,7 +43,7 @@ function home() {
     site.whatsapp && `<a href="https://wa.me/${site.whatsapp}">Hubungi lewat WhatsApp</a>`,
     site.email && `<a href="mailto:${escapeHtml(encodeURIComponent(site.email))}">Kirim email</a>`,
     cafe && '<a href="/menu">Lihat menu</a>',
-    cafe && `<a href="${cafe.portal}">Ruang staf</a>`,
+    cafe && `<a href="${escapeHtml(cafe.portal)}">Buka kasir di Portal Tampiloka</a>`,
     '<a href="/auth/sign-in">Masuk dengan Tampiloka</a>',
   ].filter(Boolean).join('');
   const outlets = site.outlets.map(({ name, address }) =>
@@ -120,7 +120,7 @@ function isCafeRoute(path) {
     .some((prefix) => path === prefix || path.startsWith(prefix + '/'));
 }
 
-async function proxyCafe(request, url, fetcher) {
+async function proxyCafe(request, url, fetcher, binding) {
   const incomingOrigin = request.headers.get('origin');
   const crossOrigin = incomingOrigin === cafe.portal;
   if (incomingOrigin && incomingOrigin !== origin && !crossOrigin) {
@@ -147,7 +147,9 @@ async function proxyCafe(request, url, fetcher) {
     });
   }
   const cors = crossOrigin ? { 'access-control-allow-origin': incomingOrigin, vary: 'Origin' } : {};
-  const target = new URL(cafe.backend);
+  if (cafe.container && !binding) return new Response(null, { status: 503, headers: cors });
+  const target = new URL(cafe.container ? origin : cafe.backend);
+  const forward = cafe.container ? (input, init) => binding.fetch(input, init) : fetcher;
   target.pathname = url.pathname === '/api/snapshot' ? '/api/v1/snapshot' : url.pathname;
   target.search = url.search;
   const headers = new Headers(request.headers);
@@ -157,7 +159,7 @@ async function proxyCafe(request, url, fetcher) {
   if (cookies.length) headers.set('cookie', cookies.join(';'));
   else headers.delete('cookie');
   try {
-    const response = await fetcher(target.href, {
+    const response = await forward(target.href, {
       method: request.method,
       headers,
       body: request.body,
@@ -174,7 +176,7 @@ async function proxyCafe(request, url, fetcher) {
     const location = outgoing.get('location');
     if (location) {
       const redirect = new URL(location, target);
-      if (redirect.origin !== cafe.backend) return new Response(null, { status: 502, headers: cors });
+      if (redirect.origin !== target.origin) return new Response(null, { status: 502, headers: cors });
       outgoing.set('location', redirect.pathname + redirect.search + redirect.hash);
     }
     outgoing.set('x-robots-tag', 'noindex');
@@ -185,14 +187,14 @@ async function proxyCafe(request, url, fetcher) {
   }
 }
 
-export function handleRequest(request, fetcher = fetch) {
+export function handleRequest(request, fetcher = fetch, env = {}) {
   const url = new URL(request.url);
   if (cafe && isCafeRoute(url.pathname) && ['GET', 'HEAD', 'POST', 'OPTIONS'].includes(request.method)) {
     // Preview probes may check backend readiness but never carry client credentials.
     if (url.origin !== origin && (request.method !== 'GET' || request.headers.has('authorization') || request.headers.has('cookie'))) {
       return new Response(null, { status: 403 });
     }
-    return proxyCafe(request, url, fetcher);
+    return proxyCafe(request, url, fetcher, env.CAFE_BACKEND);
   }
   if (request.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } });
   if (url.pathname === '/health') {
@@ -211,4 +213,4 @@ export function handleRequest(request, fetcher = fetch) {
   return render('<section><h1>Halaman tidak ditemukan</h1><div class="actions"><a href="/">Kembali ke beranda</a></div></section>', {}, 404);
 }
 
-export default { fetch: (request) => handleRequest(request) };
+export default { fetch: (request, env) => handleRequest(request, fetch, env) };

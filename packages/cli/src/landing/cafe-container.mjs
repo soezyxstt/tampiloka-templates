@@ -1,0 +1,263 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile, readdir, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { COMPATIBILITY_DATE } from './config.mjs';
+
+const commitHash = /^[0-9a-f]{40}$/;
+const runtimeRevision = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/;
+const imageExtension = /\.(?:avif|gif|ico|jpg|jpeg|png|svg|webp)$/i;
+const runtimes = ['Dockerfile', 'start.mjs', 'initialize.mjs', 'postgres.mjs', 'worker.mjs'];
+
+async function run(command, args, { cwd, env = buildEnvironment(), input, collect = false, stage }) {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd, env, stdio: [input ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', 'ignore'],
+    });
+    let stdout = '';
+    if (collect) child.stdout.on('data', (chunk) => {
+      if (stdout.length < 4096) stdout += chunk.toString();
+    });
+    child.on('error', () => reject(new Error(`${stage} gagal dijalankan.`)));
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error(`${stage} gagal (exit ${code ?? 'signal'}).`));
+    });
+    if (input) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
+  });
+}
+
+function buildEnvironment(source = process.env) {
+  const passthrough = [
+    'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'DOCKER_HOST', 'DOCKER_CONTEXT',
+    'DOCKER_CONFIG', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'XDG_RUNTIME_DIR',
+    'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
+    'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
+  ];
+  return {
+    ...Object.fromEntries(passthrough.filter((key) => source[key]).map((key) => [key, source[key]])),
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+    WRANGLER_SEND_METRICS: 'false',
+    WRANGLER_LOG: 'none',
+  };
+}
+
+async function projectFiles(directory) {
+  const paths = ['config/cafe.json', 'content/menu.json', 'content/tables.json'];
+  async function assets(location) {
+    const entries = await readdir(join(directory, location), { withFileTypes: true })
+      .catch((error) => { if (error.code === 'ENOENT') return []; throw error; });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+      const path = join(location, entry.name);
+      if (entry.isDirectory()) await assets(path);
+      else if (entry.isFile() && imageExtension.test(entry.name) && !/^(?:credential|service[-_]account)/i.test(entry.name)) paths.push(path);
+    }
+  }
+  for (const location of ['public/brand', 'public/images']) await assets(location);
+  await Promise.all(paths.map(async (path) => {
+    const entry = await lstat(join(directory, path));
+    if (!entry.isFile()) throw new Error('Berkas konfigurasi dan konten Cafe harus berupa file lokal biasa.');
+    if (entry.size > 10 * 1024 * 1024) throw new Error('Satu berkas Cafe melampaui batas staging 10 MiB.');
+  }));
+  const files = new Map();
+  let size = 0;
+  for (const path of paths.sort()) {
+    const content = await readFile(join(directory, path));
+    size += content.length;
+    if (size > 75 * 1024 * 1024) throw new Error('Berkas Cafe melampaui batas staging 75 MiB.');
+    files.set(path, content);
+  }
+  return files;
+}
+
+export async function planCafeContainer(directory, options, plan) {
+  const source = resolve(options['cafe-source']);
+  const selection = options['cafe-ref'] ?? 'HEAD';
+  if (selection !== 'HEAD' && !commitHash.test(selection)) throw new Error('--cafe-ref harus SHA commit Git lengkap.');
+  const sourceCommit = await run('git', ['-C', source, 'rev-parse', '--verify', selection + '^{commit}'], {
+    stage: 'Periksa revisi sumber Cafe', collect: true,
+  });
+  if (!commitHash.test(sourceCommit)) throw new Error('Git tidak mengembalikan commit sumber Cafe yang valid.');
+  const packageManifest = await run('git', ['-C', source, 'show', sourceCommit + ':package.json'], {
+    stage: 'Baca manifest sumber Cafe', collect: true,
+  });
+  if (JSON.parse(packageManifest).name !== 'tampiloka-cafe') throw new Error('--cafe-source harus menunjuk checkout tampiloka-cafe.');
+  await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/app/api/v1/deployment/route.ts'], {
+    stage: 'Periksa kontrak kesiapan Cafe pada revisi tersebut',
+  });
+  await run('git', ['-C', source, 'grep', '-q', 'TAMPILOKA_CAFE_BUILD_RELEASE', sourceCommit, '--', 'packages/cafe-core/routes/api/deployment.ts'], {
+    stage: 'Periksa dukungan identitas rilis Cafe pada revisi tersebut',
+  });
+  const packageRevision = options['cafe-runtime-revision'] ?? '1';
+  if (!runtimeRevision.test(packageRevision)) throw new Error('--cafe-runtime-revision harus berisi maksimal 40 karakter huruf, angka, titik, garis bawah atau hubung.');
+  const provider = JSON.parse(await readFile(join(directory, 'config/storage.json'), 'utf8'));
+  const database = provider.database;
+  const storage = provider.objectStorage;
+  if (!['turso', 'postgresql'].includes(database)) throw new Error('Deploy container Cafe memerlukan Turso atau PostgreSQL.');
+  if (!['s3', 'uploadthing'].includes(storage)) throw new Error('Object storage Cafe tidak dikenal.');
+  const initialize = Boolean(options['init-database']);
+  if (initialize && database !== 'turso') throw new Error('--init-database memerlukan database Turso staging kosong.');
+  const files = await projectFiles(directory);
+  if (initialize && JSON.parse(files.get('content/menu.json')).sample !== false) {
+    throw new Error('Verifikasi katalog klien dan tetapkan sample=false sebelum menggunakan --init-database.');
+  }
+  const cafe = JSON.parse(files.get('config/cafe.json'));
+  if (cafe.venue?.tenantSlug !== plan.slug || cafe.venue?.outletSlug !== plan.primaryOutletSlug ||
+      !Array.isArray(cafe.modules) || !cafe.modules.includes('cashier') || !cafe.modules.includes('ordering')) {
+    throw new Error('Konfigurasi POS Cafe harus cocok dengan slug dan outlet utama serta mengaktifkan cashier dan ordering.');
+  }
+
+  const runtime = new Map(await Promise.all(runtimes.map(async (path) =>
+    [path, await readFile(new URL('./container/' + path, import.meta.url))])));
+  const hash = createHash('sha256');
+  hash.update(await readFile(new URL(import.meta.url)));
+  hash.update(JSON.stringify({
+    sourceCommit, packageRevision, database, storage, initialize,
+    projectId: plan.projectId, origin: plan.origin, issuer: plan.issuer,
+    organizationId: plan.organizationId, serviceId: plan.serviceId,
+  }));
+  for (const collection of [files, runtime]) {
+    for (const [path, bytes] of collection) hash.update(JSON.stringify([path, bytes.length])).update(bytes);
+  }
+  const release = hash.digest('hex');
+  const worker = `tl-pos-stg-${release.slice(0, 32)}`;
+  const owner = `Tampiloka POS ${plan.projectId} ${release}`;
+  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner };
+}
+
+export function cafeRuntimeSettings(cafe, plan, outletId, env) {
+  const required = ['TAMPILOKA_INTROSPECTION_API_KEY', 'CAFE_MEDIA_SECRET'];
+  if (cafe.database === 'turso') required.push('TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN');
+  else required.push('DATABASE_URL');
+  if (cafe.storage === 's3') required.push('S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY');
+  else required.push('UPLOADTHING_TOKEN');
+  for (const name of required) {
+    if (typeof env[name] !== 'string' || !env[name].trim()) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
+  }
+  if (Buffer.byteLength(env.CAFE_MEDIA_SECRET) < 32) throw new Error('CAFE_MEDIA_SECRET harus berukuran minimal 32 byte.');
+  const urlName = cafe.database === 'turso' ? 'TURSO_DATABASE_URL' : 'DATABASE_URL';
+  const schemes = cafe.database === 'turso' ? /^libsql:\/\// : /^postgres(?:ql)?:\/\//;
+  if (!schemes.test(env[urlName])) throw new Error(`${urlName} harus menunjuk database server staging.`);
+  if (cafe.storage === 's3') {
+    let endpoint;
+    try { endpoint = new URL(env.S3_ENDPOINT); } catch { /* report the key name only */ }
+    if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+      throw new Error('S3_ENDPOINT harus berupa URL HTTPS tanpa kredensial.');
+    }
+  }
+  const optional = cafe.storage === 's3' ? ['S3_REGION', 'S3_PUBLIC_URL'] : [];
+  return {
+    variables: {
+      CAFE_RUNTIME_MODE: 'production',
+      CAFE_DEMO_DB: '0',
+      DATABASE_PROVIDER: cafe.database,
+      OBJECT_STORAGE_PROVIDER: cafe.storage,
+      TAMPILOKA_INITIALIZE_TURSO: cafe.initialize ? '1' : '0',
+      TAMPILOKA_PROJECT_ID: plan.projectId,
+      TAMPILOKA_IDENTITY_URL: plan.issuer,
+      TAMPILOKA_ORG_ID: plan.organizationId,
+      TAMPILOKA_SERVICE_INSTANCE_ID: plan.serviceId,
+      TAMPILOKA_OUTLET_ID: outletId,
+      TAMPILOKA_CAFE_RELEASE_ID: cafe.release,
+    },
+    secrets: Object.fromEntries([...required, ...optional.filter((name) => env[name])].map((name) => [name, env[name]])),
+  };
+}
+
+// The exact Cafe commit and selected public client files form the complete build context.
+export async function stageCafeBuild(cafe, target) {
+  await mkdir(target, { recursive: true });
+  await run('/bin/sh', [
+    '-c', 'set -e; git -C "$1" archive --format=tar --output="$3/cafe.tar" "$2"; tar -xf "$3/cafe.tar" -C "$3"; rm -- "$3/cafe.tar"',
+    'tampiloka-cafe-archive', cafe.source, cafe.sourceCommit, target,
+  ], { stage: 'Siapkan konteks build Cafe' });
+  const starter = join(target, 'apps/starter');
+  for (const [path, bytes] of cafe.files) {
+    const destination = join(starter, path);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, bytes);
+  }
+  const configFile = join(starter, 'next.config.ts');
+  const nextConfig = await readFile(configFile, 'utf8');
+  const entry = 'export default createCafeNextConfig(import.meta.dirname);';
+  if (!nextConfig.includes(entry)) throw new Error('Konfigurasi Next.js Cafe berubah. Revisi ini belum mendukung build CLI.');
+  const runtimeConfig = nextConfig
+    .replace('@tampiloka/cafe-core/next-config', '../../packages/cafe-core/next-config.mjs')
+    .replace(entry, `export default createCafeNextConfig(import.meta.dirname, {
+  generateBuildId: async () => "${cafe.release}",
+  env: { TAMPILOKA_CAFE_BUILD_RELEASE: "${cafe.release}" },
+  experimental: { cpus: 2 },
+});`);
+  await writeFile(join(starter, 'next.config.mjs'), runtimeConfig);
+  await rm(configFile);
+  await writeFile(join(target, 'Dockerfile'), cafe.runtime.get('Dockerfile'));
+  await writeFile(join(target, 'tampiloka-start.mjs'), cafe.runtime.get('start.mjs'));
+  await writeFile(join(target, 'tampiloka-initialize.mjs'), cafe.runtime.get('initialize.mjs'));
+  await writeFile(join(target, 'tampiloka-postgres.mjs'), cafe.runtime.get('postgres.mjs'));
+  await writeFile(join(target, '.dockerignore'), [
+    '**/.env*', '**/.dev.vars*', '**/.git', '**/node_modules', '**/.next', '**/.local', '**/.data',
+    '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx',
+  ].join('\n') + '\n');
+}
+
+export function cafeWranglerConfig(cafe, variables, context) {
+  return {
+    name: cafe.worker,
+    main: 'cafe-container.mjs',
+    compatibility_date: COMPATIBILITY_DATE,
+    workers_dev: false,
+    preview_urls: false,
+    vars: variables,
+    containers: [{
+      class_name: 'CafeContainer', scheduling_policy: 'durable_object',
+      images: { base: { dockerfile: join(context, 'Dockerfile'), build_context: context } },
+    }],
+    durable_objects: { bindings: [{ name: 'CAFE_POS', class_name: 'CafeContainer' }] },
+    exports: { CafeContainer: { type: 'durable-object', storage: 'sqlite' } },
+  };
+}
+
+export async function deployCafeContainer(cafe, settings, env, { dryRun = false } = {}) {
+  const wrangler = env.TAMPILOKA_CAFE_WRANGLER ?? join(cafe.source, 'packages/cafe-core/node_modules/wrangler/bin/wrangler.js');
+  if (!isAbsolute(wrangler) || basename(wrangler) !== 'wrangler.js') throw new Error('TAMPILOKA_CAFE_WRANGLER harus menunjuk entry point Wrangler dengan path absolut.');
+  const manifest = await readFile(join(dirname(wrangler), '../package.json'), 'utf8')
+    .then(JSON.parse).catch(() => null);
+  if (manifest?.name !== 'wrangler' || manifest.version !== '4.154.0') {
+    throw new Error('Gunakan Wrangler 4.154.0 dari lockfile Cafe untuk container staging.');
+  }
+  await run('docker', ['info', '--format', '{{.ServerVersion}}'], { stage: 'Periksa daemon Docker' });
+
+  const directory = await mkdtemp(join(tmpdir(), 'tampiloka-cafe-build-'));
+  try {
+    const context = join(directory, 'app');
+    await stageCafeBuild(cafe, context);
+    await writeFile(join(directory, 'cafe-container.mjs'), cafe.runtime.get('worker.mjs'));
+    await writeFile(join(directory, 'wrangler.json'), JSON.stringify(cafeWranglerConfig(cafe, settings.variables, 'app')));
+    const logSink = join(directory, 'wrangler-discard.log');
+    await symlink('/dev/null', logSink);
+    const wranglerEnv = { ...buildEnvironment(), WRANGLER_LOG_PATH: logSink };
+    const args = [
+      wrangler, 'deploy', '--config', 'wrangler.json', '--no-autoconfig',
+      '--tag', cafe.release, '--message', cafe.owner,
+    ];
+    if (dryRun) {
+      await run(process.execPath, [...args, '--dry-run'], { stage: 'Periksa bundle Wrangler Container', cwd: directory, env: wranglerEnv });
+      return;
+    }
+    const runtime = {
+      ...wranglerEnv, CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: env.CLOUDFLARE_API_TOKEN,
+    };
+    // cat supplies an OS pipe for Wrangler's /dev/stdin reader without creating a secret file.
+    await run('/bin/sh', ['-c', 'cat | "$@"', 'tampiloka-cafe-deploy', process.execPath, ...args, '--secrets-file', '/dev/stdin'], {
+      stage: 'Build dan deploy Cloudflare POS Container', cwd: directory,
+      env: runtime, input: JSON.stringify(settings.secrets),
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
