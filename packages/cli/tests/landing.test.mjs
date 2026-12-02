@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { buildLanding, cafeConfigDigest, loadLanding, normalizeSite, writeLanding } from '../src/landing/config.mjs';
+import { buildLanding, cafeConfigDigest, loadLanding, NATIVE_WEBVIEW_ORIGINS, normalizeSite, writeLanding } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { main, parseArguments } from '../src/index.mjs';
 
@@ -34,6 +34,8 @@ test('new-cafe alias preserves Cafe template selection and command-specific flag
   assert.throws(() => parseArguments(['new-cafe', 'kedai', '--template', 'commerce']), /hanya menerima/);
   assert.throws(() => parseArguments(['create', 'kedai', '--domain', domain]), /tidak berlaku/);
   assert.throws(() => parseArguments(['deploy', '--logo', 'https://example.test']), /tidak berlaku/);
+  assert.equal(parseArguments(['deploy', '--native-pos']).options['native-pos'], true);
+  assert.throws(() => parseArguments(['new-cafe', 'kedai', '--native-pos']), /tidak berlaku/);
   assert.throws(() => normalizeSite({ name: 'Kedai', logo: 'https://user:pw@example.test/logo' }), /logo/);
   assert.throws(() => normalizeSite({ name: 'Kedai', outlets: [{ slug: 'utama', name: 'Utama' }, { slug: 'utama', name: 'Cabang' }] }), /unik/);
 });
@@ -155,6 +157,94 @@ test('Cafe Worker routes the existing portal API to the configured backend with 
   const redirect = await worker.handleRequest(new Request(origin + path), async () =>
     new Response(null, { status: 302, headers: { location: 'https://different.example.test/' } }));
   assert.equal(redirect.status, 502);
+});
+
+test('native POS opt-in permits only credentialless staff snapshot calls', async (t) => {
+  const { directory } = await project(t);
+  const projectConfig = await loadLanding(directory);
+  const cafe = { portal: 'https://portal.example.test', backend: 'https://cafe.example.test' };
+  const nativePos = { serviceId: 'svc_cafe_test', outletSlug: 'utama' };
+  async function build(settings) {
+    const { code } = await buildLanding(projectConfig, origin, issuer, settings);
+    return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  }
+  const worker = await build({ ...cafe, nativePos });
+  const disabled = await build(cafe);
+  const token = (type, scope) => 'Bearer ' + [{ typ: type }, { scope }].map(value =>
+    Buffer.from(JSON.stringify(value)).toString('base64url')).join('.') + '.test';
+  const authorization = token('at+jwt', 'openid tampiloka:workspaces');
+  const path = '/api/v1/snapshot?surface=staff&outlet=utama';
+  const nativeOrigin = NATIVE_WEBVIEW_ORIGINS[1];
+  const header = { origin: nativeOrigin, authorization, 'content-type': 'application/json',
+    'x-tampiloka-outlet-id': 'out_utama', 'x-tampiloka-service-id': nativePos.serviceId };
+  const request = (subpath = path, options = {}) => new Request(origin + subpath, {
+    ...options, headers: { ...header, ...options.headers },
+  });
+  const forbid = () => assert.fail('Untrusted input reached the backend');
+  for (const appOrigin of NATIVE_WEBVIEW_ORIGINS) {
+    const preflight = await worker.handleRequest(request(path, {
+      method: 'OPTIONS', headers: { origin: appOrigin, 'access-control-request-method': 'POST',
+        'access-control-request-headers': 'Authorization, Content-Type, X-Tampiloka-Outlet-Id, X-Tampiloka-Service-Id' },
+    }), forbid);
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), appOrigin);
+    assert.equal(preflight.headers.has('access-control-allow-credentials'), false);
+  }
+  for (const [req, status] of [
+    [request(path, { headers: { origin: nativeOrigin + '.example.test' } }), 403],
+    [request(path, { headers: { cookie: 'session=fixture' } }), 401],
+    [request(path, { headers: { authorization: token('at+jwt', 'openid profile') } }), 401],
+    [request(path, { headers: { authorization: token('JWT', 'tampiloka:workspaces') } }), 401],
+    [request(path, { headers: { 'x-tampiloka-outlet-id': '' } }), 403],
+    [request(path, { headers: { 'x-tampiloka-service-id': 'different' } }), 403],
+    [request(path, { method: 'HEAD' }), 403],
+    [request('/api/v1/media'), 403],
+    [request('/api/attendance'), 403],
+    [request('/api/snapshot?outlet=other&surface=staff'), 403],
+    [request('/api/snapshot?outlet=utama'), 403],
+    [request(path, { method: 'OPTIONS', headers: { 'access-control-request-method': 'GET',
+      'access-control-request-headers': 'authorization, x-tampiloka-outlet-id, x-tampiloka-service-id, cookie' } }), 403],
+    [request('/api/v1/snapshot', { method: 'POST', body: JSON.stringify({ surface: 'customer', payload: { outletSlug: 'utama' } }) }), 403],
+  ]) assert.equal((await worker.handleRequest(req, forbid)).status, status);
+  assert.equal((await disabled.handleRequest(request(), forbid)).status, 403);
+  async function forward(target, init) {
+    assert.equal(new URL(target).pathname, '/api/v1/snapshot');
+    assert.equal(init.headers.get('authorization'), authorization);
+    assert.equal(init.headers.has('x-extra'), false);
+    assert.equal(init.credentials, 'omit');
+    return new Response(null, { status: 200, headers: { 'set-cookie': 'backend=fixture', 'access-control-allow-credentials': 'true' } });
+  }
+  for (const req of [request(path, { headers: { 'x-extra': 'ignored' } }), request('/api/snapshot', {
+    method: 'POST', body: JSON.stringify({ surface: 'staff', payload: { outletSlug: 'utama' } }),
+  })]) {
+    const res = await worker.handleRequest(req, forward);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('access-control-allow-origin'), nativeOrigin);
+    assert.equal(res.headers.has('access-control-allow-credentials'), false);
+    assert.equal(res.headers.has('set-cookie'), false);
+  }
+
+  const post = (body) => request('/api/v1/snapshot', { method: 'POST', body, duplex: 'half' });
+  const stream = (...chunks) => new ReadableStream({
+    pull(controller) {
+      if (chunks.length) controller.enqueue(chunks.shift());
+      else controller.close();
+    },
+  });
+  const json = Buffer.from(' { "surface":"staff", "payload":{"outletSlug":"utama","note":"café"} } ');
+  const split = json.indexOf(Buffer.from('é')) + 1;
+  const bounded = await worker.handleRequest(post(stream(json.subarray(0, split), json.subarray(split))), async (_target, init) => {
+    assert.equal(init.headers.get('authorization'), authorization);
+    assert.deepEqual(Buffer.from(init.body), json);
+    return new Response(null, { status: 200 });
+  });
+  assert.equal(bounded.status, 200);
+  const overflow = post(stream(new Uint8Array(worker.NATIVE_POS_BODY_LIMIT), Uint8Array.of(32)));
+  assert.equal(overflow.headers.has('content-length'), false);
+  const tooLarge = await worker.handleRequest(overflow, forbid);
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get('access-control-allow-origin'), nativeOrigin);
+  assert.equal((await worker.handleRequest(post(stream(Buffer.from('{'))), forbid)).status, 403);
 });
 
 test('a definite Core rejection preserves a Cloudflare attachment with unprovable ownership', async (t) => {

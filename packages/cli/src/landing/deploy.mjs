@@ -188,6 +188,7 @@ export async function deployLanding(options, {
   if (!organizationId || !/^[a-zA-Z0-9_-]{1,100}$/.test(organizationId)) throw new Error('Berikan --org <id-organisasi-identity>.');
   if (origin === issuer) throw new Error('Hostname landing harus berbeda dari issuer Identity.');
   const serviceType = project.template === 'cafe' && !options['landing-only'] ? 'cafe' : 'landing';
+  if (options['native-pos'] && serviceType !== 'cafe') throw new Error('--native-pos memerlukan backend POS Cafe.');
   const primaryOutletSlug = serviceType === 'cafe' ? site.outlets[0]?.slug : undefined;
   if (serviceType === 'cafe' && !primaryOutletSlug) {
     throw new Error('Tambahkan outlet utama Cafe di landing/site.json sebelum deploy POS.');
@@ -202,6 +203,7 @@ export async function deployLanding(options, {
     primaryOutletSlug, serviceId: `svc_${serviceType}_${projectId}`,
     clientId: `tampiloka-landing-${projectId}`,
     redirectUri: `${origin}/auth/callback`,
+    ...(options['native-pos'] && { nativePos: true }),
   };
   const containerOptions = ['cafe-ref', 'cafe-runtime-revision', 'init-database'];
   if ((options['cafe-source'] && serviceType !== 'cafe') ||
@@ -228,6 +230,7 @@ export async function deployLanding(options, {
       cafe = { backend, portal };
     }
     cafe.configDigest = await cafeConfigDigest(directory);
+    if (options['native-pos']) cafe.nativePos = { serviceId: plan.serviceId, outletSlug: primaryOutletSlug };
   }
   const build = await buildLanding(project, origin, issuer, cafe);
   const backendReport = container ? { cafeSourceCommit: container.sourceCommit, cafeRelease: container.release, cafeWorker: container.worker } : {};

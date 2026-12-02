@@ -120,20 +120,111 @@ function isCafeRoute(path) {
     .some((prefix) => path === prefix || path.startsWith(prefix + '/'));
 }
 
+const cafeHeaders = ['authorization', 'content-type', 'x-tampiloka-outlet-id', 'x-tampiloka-service-id'];
+// Allow a 50-line Cafe quote with UTF-8 notes and modifier IDs.
+export const NATIVE_POS_BODY_LIMIT = 128 * 1024;
+
+async function readNativePosBody(stream, cors) {
+  if (!stream) return new Response(null, { status: 403, headers: cors });
+  const reader = stream.getReader();
+  const bytes = new Uint8Array(NATIVE_POS_BODY_LIMIT);
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return bytes.subarray(0, length);
+      if (value.byteLength > bytes.length - length) {
+        void reader.cancel().catch(() => {});
+        return new Response(null, { status: 413, headers: cors });
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+  } catch {
+    return new Response(null, { status: 403, headers: cors });
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function hasWorkspaceToken(authorization) {
+  const token = /^Bearer ([\w-]+)\.([\w-]+)\.[\w-]+$/i.exec(authorization ?? '');
+  if (!token) return false;
+  try {
+    const parse = (part) => JSON.parse(atob(part.replaceAll('-', '+').replaceAll('_', '/')));
+    const header = parse(token[1]);
+    const claims = parse(token[2]);
+    // This gates the original bearer only. Cafe independently authenticates
+    // its signature, issuer, audience, user, and bound outlet and service.
+    return header.typ === 'at+jwt' && typeof claims.scope === 'string' &&
+      claims.scope.split(' ').includes('tampiloka:workspaces');
+  } catch {
+    return false;
+  }
+}
+
+async function nativePosGate(request, url, cors) {
+  const { method, headers } = request;
+  if (headers.has('cookie')) return new Response(null, { status: 401, headers: cors });
+  if (method === 'OPTIONS') {
+    const requestedMethod = headers.get('access-control-request-method');
+    const fields = (headers.get('access-control-request-headers') ?? '').toLowerCase().split(',').map(value => value.trim());
+    if (!['GET', 'POST'].includes(requestedMethod) || !fields.every(field => cafeHeaders.includes(field)) ||
+        cafeHeaders.some(field => (field !== 'content-type' || requestedMethod === 'POST') && !fields.includes(field))) {
+      return new Response(null, { status: 403, headers: cors });
+    }
+    return new Response(null, { status: 204, headers: {
+      ...cors, 'access-control-allow-methods': 'GET, POST', 'access-control-allow-headers': cafeHeaders.join(', '),
+      vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
+    } });
+  }
+  if (!['GET', 'POST'].includes(method)) return new Response(null, { status: 403, headers: cors });
+  if (!hasWorkspaceToken(headers.get('authorization'))) return new Response(null, { status: 401, headers: cors });
+  const { outletSlug, serviceId } = cafe.nativePos;
+  if (!headers.get('x-tampiloka-outlet-id')?.trim() || headers.get('x-tampiloka-service-id') !== serviceId) {
+    return new Response(null, { status: 403, headers: cors });
+  }
+  if (method === 'GET') {
+    if (url.searchParams.get('surface') !== 'staff' || url.searchParams.get('outlet') !== outletSlug) {
+      return new Response(null, { status: 403, headers: cors });
+    }
+  } else {
+    if (headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return new Response(null, { status: 415, headers: cors });
+    }
+    const bytes = await readNativePosBody(request.body, cors);
+    if (bytes instanceof Response) return bytes;
+    let command;
+    try { command = JSON.parse(new TextDecoder().decode(bytes)); } catch { /* Reject malformed JSON below. */ }
+    if (command?.surface !== 'staff' || command.payload?.outletSlug !== outletSlug) {
+      return new Response(null, { status: 403, headers: cors });
+    }
+    return bytes;
+  }
+  return null;
+}
+
 async function proxyCafe(request, url, fetcher, binding) {
   const incomingOrigin = request.headers.get('origin');
-  const crossOrigin = incomingOrigin === cafe.portal;
+  const native = config.nativeOrigins?.includes(incomingOrigin) &&
+    ['/api/v1/snapshot', '/api/snapshot'].includes(url.pathname);
+  const crossOrigin = native || incomingOrigin === cafe.portal;
   if (incomingOrigin && incomingOrigin !== origin && !crossOrigin) {
     return new Response(null, { status: 403 });
   }
   const allowedMethods = ['GET', 'HEAD', 'POST'];
-  const allowedHeaders = ['authorization', 'content-type', 'x-tampiloka-outlet-id', 'x-tampiloka-service-id'];
-  if (request.method === 'OPTIONS') {
+  const cors = crossOrigin ? { 'access-control-allow-origin': incomingOrigin, vary: 'Origin' } : {};
+  let body = request.body;
+  if (native) {
+    const result = await nativePosGate(request, url, { ...cors, 'cache-control': 'private, no-store' });
+    if (result instanceof Response) return result;
+    body = result;
+  } else if (request.method === 'OPTIONS') {
     const requestedMethod = request.headers.get('access-control-request-method');
     const headerList = request.headers.get('access-control-request-headers');
     const requestedHeaders = headerList === null ? [] : headerList.toLowerCase().split(',').map((name) => name.trim());
     if (!incomingOrigin || !allowedMethods.includes(requestedMethod) ||
-        requestedHeaders.some((name) => !allowedHeaders.includes(name))) {
+        requestedHeaders.some((name) => !cafeHeaders.includes(name))) {
       return new Response(null, { status: 403 });
     }
     return new Response(null, {
@@ -141,18 +232,19 @@ async function proxyCafe(request, url, fetcher, binding) {
       headers: {
         'access-control-allow-origin': incomingOrigin,
         'access-control-allow-methods': allowedMethods.join(', '),
-        'access-control-allow-headers': allowedHeaders.join(', '),
+        'access-control-allow-headers': cafeHeaders.join(', '),
         vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
       },
     });
   }
-  const cors = crossOrigin ? { 'access-control-allow-origin': incomingOrigin, vary: 'Origin' } : {};
   if (cafe.container && !binding) return new Response(null, { status: 503, headers: cors });
   const target = new URL(cafe.container ? origin : cafe.backend);
   const forward = cafe.container ? (input, init) => binding.fetch(input, init) : fetcher;
   target.pathname = url.pathname === '/api/snapshot' ? '/api/v1/snapshot' : url.pathname;
   target.search = url.search;
-  const headers = new Headers(request.headers);
+  const headers = native
+    ? new Headers([...request.headers].filter(([name]) => name === 'origin' || cafeHeaders.includes(name)))
+    : new Headers(request.headers);
   for (const name of ['host', 'x-forwarded-host', 'x-forwarded-proto', 'forwarded']) headers.delete(name);
   const cookies = (headers.get('cookie') ?? '').split(';')
     .filter((cookie) => cookie.trim() && !cookie.trim().startsWith(cookieName + '='));
@@ -162,10 +254,12 @@ async function proxyCafe(request, url, fetcher, binding) {
     const response = await forward(target.href, {
       method: request.method,
       headers,
-      body: request.body,
+      body,
       redirect: 'manual',
+      ...(native && { credentials: 'omit' }),
     });
     const outgoing = new Headers(response.headers);
+    if (native) outgoing.delete('set-cookie');
     for (const name of [...outgoing.keys()]) {
       if (name.startsWith('access-control-')) outgoing.delete(name);
     }
