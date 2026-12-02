@@ -99,6 +99,37 @@ test('PostgreSQL fingerprint distinguishes column types that SQLite normalizes t
   assert.ok(!equalPostgresDefault(json, `'{"days": [1, 0], "allDay": true}'::jsonb`));
 });
 
+test('PostgreSQL schema verification requires a full usable unique index even when Drizzle reports no differences', async (t) => {
+  const { directory, project, source } = await fixture(t);
+  const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);
+  const target = join(directory, 'image');
+  await stageCafeBuild(cafe, target);
+  const { assertPostgresSchema } = await import(join(target, 'tampiloka-postgres.mjs'));
+  const index = 'order_requests_outlet_idempotency_unique';
+  const keys = ['outlet_id', 'idempotency_key'];
+  const snapshot = { tables: { 'public.order_requests': {
+    name: 'order_requests', columns: {}, uniqueConstraints: {}, compositePrimaryKeys: {},
+    indexes: { [index]: { name: index, isUnique: true, method: 'btree',
+      columns: keys.map(expression => ({ expression, asc: true, nulls: 'last' })) } },
+  } } };
+  const row = { table_name: 'order_requests', index_name: index, full_unique: true,
+    default_comparison: true, nulls_not_distinct: false, columns: keys, options: [0, 0] };
+  const diff = { hasDataLoss: false, warnings: [], statementsToExecute: [] };
+  async function verify(actual) {
+    return assertPostgresSchema({ query: async (sql, args) => {
+      assert.match(sql, /pg_catalog\.pg_index/);
+      assert.match(sql, /i\.indpred IS NULL/);
+      assert.deepEqual(args, [['order_requests']]);
+      return { rows: [actual] };
+    } }, snapshot, diff);
+  }
+  await verify(row);
+  for (const changes of [{ full_unique: false }, { default_comparison: false },
+    { nulls_not_distinct: true }, { columns: [...keys].reverse() }, { options: [1, 0] }]) {
+    await assert.rejects(verify({ ...row, ...changes }), /requires a full unique index/);
+  }
+});
+
 test('container settings keep credentials out of the Wrangler configuration and target an internal binding', async (t) => {
   const { project, source } = await fixture(t);
   const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);

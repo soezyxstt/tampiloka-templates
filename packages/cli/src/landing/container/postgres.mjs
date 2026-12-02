@@ -27,8 +27,64 @@ export function equalPostgresDefault(column, actual) {
   return false;
 }
 
+// Drizzle's catalog comparison can omit index predicates. Read uniqueness from
+// pg_index so a partial, invalid, or otherwise weaker index cannot pass.
+async function assertFullUniqueIndexes(client, snapshot) {
+  const tables = Object.values(snapshot.tables);
+  const { rows } = await client.query(`SELECT tbl.relname AS table_name, idx.relname AS index_name,
+      i.indisprimary AS primary, con.contype AS constraint_type,
+      i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+        AND i.indpred IS NULL AND i.indexprs IS NULL
+        AND i.indnatts = i.indnkeyatts AND am.amname = 'btree' AS full_unique,
+      COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
+      keys.columns, keys.options, keys.default_comparison
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class tbl ON tbl.oid = i.indrelid
+    JOIN pg_catalog.pg_namespace ns ON ns.oid = tbl.relnamespace
+    JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = idx.relam
+    LEFT JOIN pg_catalog.pg_constraint con
+      ON con.conindid = i.indexrelid AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u')
+    CROSS JOIN LATERAL (
+      SELECT array_agg(col.attname::text ORDER BY key.pos) AS columns,
+        array_agg(i.indoption[(key.pos - 1)::int]::int ORDER BY key.pos) AS options,
+        bool_and(COALESCE(opc.opcdefault AND i.indcollation[(key.pos - 1)::int] = col.attcollation, false)) AS default_comparison
+      FROM unnest(i.indkey) WITH ORDINALITY AS key(attnum, pos)
+      LEFT JOIN pg_catalog.pg_attribute col ON col.attrelid = tbl.oid AND col.attnum = key.attnum
+      LEFT JOIN pg_catalog.pg_opclass opc ON opc.oid = i.indclass[(key.pos - 1)::int]
+      WHERE key.pos <= i.indnkeyatts
+    ) keys
+    WHERE ns.nspname = 'public' AND tbl.relname = ANY($1::text[]) AND i.indisunique`,
+  [tables.map(({ name }) => name)]);
+  for (const table of tables) {
+    const actual = rows.filter(row => row.table_name === table.name);
+    const check = (row, columns, options, nullsNotDistinct = false) => {
+      if (!row?.full_unique || !row.default_comparison || row.nulls_not_distinct !== nullsNotDistinct ||
+          JSON.stringify(row.columns) !== JSON.stringify(columns) || JSON.stringify(row.options) !== JSON.stringify(options)) {
+        throw new Error('PostgreSQL schema requires a full unique index');
+      }
+    };
+    const primary = Object.values(table.compositePrimaryKeys)[0]?.columns ??
+      Object.values(table.columns).filter(column => column.primaryKey).map(column => column.name);
+    if (primary.length) check(actual.find(row => row.primary && row.constraint_type === 'p'), primary, primary.map(() => 0));
+    for (const constraint of Object.values(table.uniqueConstraints)) {
+      check(actual.find(row => row.index_name === constraint.name && row.constraint_type === 'u'),
+        constraint.columns, constraint.columns.map(() => 0), constraint.nullsNotDistinct);
+    }
+    for (const index of Object.values(table.indexes)) {
+      if (!index.isUnique || index.where) continue;
+      if (index.method !== 'btree' || index.columns.some(column => column.isExpression || column.opclass)) {
+        throw new Error('Unsupported full unique index in the managed PostgreSQL model');
+      }
+      check(actual.find(row => row.index_name === index.name), index.columns.map(column => column.expression),
+        index.columns.map(column => Number(!column.asc) + 2 * Number(column.nulls === 'first')));
+    }
+  }
+}
+
 // PostgreSQL may reformat JSON literals and add an explicit cast to a numeric default.
 export async function assertPostgresSchema(client, snapshot, migration) {
+  await assertFullUniqueIndexes(client, snapshot);
   if (migration.hasDataLoss || migration.warnings.length) throw new Error('PostgreSQL schema requires migration');
   for (const statement of migration.statementsToExecute) {
     const match = /^ALTER TABLE "([a-z0-9_]+)" ALTER COLUMN "([a-z0-9_]+)" SET DEFAULT /.exec(statement);
