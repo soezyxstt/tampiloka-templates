@@ -61,4 +61,14 @@ pnpm catalog:test
 node packages/cli/tests/booking-standalone.mjs
 ```
 
+Booking validation also runs a Bun 1.4.5 type-check pilot. To run it locally,
+use the installed pnpm dependencies and run the following from the repository root.
+
+```sh
+bun check --no-script --threads 2 -p templates/booking/tsconfig.json
+```
+
+The pilot reports diagnostics in CI. The pnpm type check, design-token lint,
+builds, and browser checks remain required.
+
 The browser suite uses a temporary local SQLite database by default. A hosted run with `BOOKING_TEST_URL` requires an explicit `BOOKING_CHECK_FILTER` to prevent accidentally running the full suite against the shared live database. The release and manual live workflows select the customer booking and staff check-in scenario. Browser evidence goes in `test-results/`. Public catalog readiness is a separate publication gate, not a claim inferred from a successful local build. Do not set `ready: true` until the deployed origin, API flow, and all 1280×800 preview images have been checked.
