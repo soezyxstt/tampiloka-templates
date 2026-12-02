@@ -292,7 +292,11 @@ test('Cafe deploy refuses a stale running configuration before contacting Cloudf
   await assert.rejects(deployLanding(options, { env, fetcher }), /konfigurasi dan binding/);
 });
 
-test('Cafe rollback gates the prior Worker on an authenticated Portal snapshot for the exact outlet', async (t) => {
+for (const scenario of [
+  { name: 'the wrong outlet', outlet: 'wrong_outlet', fingerprint: 'c', error: /Snapshot staf.*Rollback dibatalkan/ },
+  { name: 'a stale config fingerprint', outlet: 'outlet_utama', fingerprint: 'd', error: /Fingerprint konfigurasi.*Rollback dibatalkan/ },
+  { name: 'missing version fingerprint', outlet: 'outlet_utama', fingerprint: null, error: /belum mencatat fingerprint/ },
+]) test(`Cafe rollback rejects ${scenario.name}`, async (t) => {
   const { directory, projectId } = await project(t);
   await writeFile(join(directory, 'tampiloka.project.json'), JSON.stringify({ projectId, slug: 'kedai', template: 'cafe' }));
   const portal = 'https://portal.staging.example.test';
@@ -360,7 +364,7 @@ test('Cafe rollback gates the prior Worker on an authenticated Portal snapshot f
       assert.equal(init.headers['x-tampiloka-outlet-id'], 'out_test');
       authenticatedOutlets.push(init.headers['x-tampiloka-outlet-id']);
       return Response.json({
-        data: { runtime: { demo: false }, outlet: { id: 'wrong_outlet', tenantId: 'tenant_kedai', slug: 'utama' } },
+        data: { runtime: { demo: false }, outlet: { id: scenario.outlet, tenantId: 'tenant_kedai', slug: 'utama' } },
       }, { headers: { 'access-control-allow-origin': portal } });
     }
     assert.equal(base, 'https://api.cloudflare.com');
@@ -384,11 +388,12 @@ test('Cafe rollback gates the prior Worker on an authenticated Portal snapshot f
     }
     const id = pathname.split('/').at(-1);
     assert.equal(pathname, `${script}/versions/${id}`);
+    const config = scenario.fingerprint ? ' config-sha256=' + scenario.fingerprint.repeat(64) : '';
     return success({ id, annotations: {
-      'workers/message': `Tampiloka landing ${projectId} ${domain}`, 'workers/tag': versions.get(id),
+      'workers/message': `Tampiloka landing ${projectId} ${domain}${config}`, 'workers/tag': versions.get(id),
     } });
   };
-  await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), /Snapshot staf.*Rollback dibatalkan/);
-  assert.deepEqual(authenticatedOutlets, ['out_test']);
-  assert.deepEqual(published, [previousId, activeId]);
+  await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), scenario.error);
+  assert.deepEqual(authenticatedOutlets, scenario.fingerprint ? ['out_test'] : []);
+  assert.deepEqual(published, scenario.fingerprint ? [previousId, activeId] : []);
 });

@@ -46,11 +46,14 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   }
 
   function ownedVersion(version) {
-    if (!versionId.test(version?.id) || version.annotations?.['workers/message'] !== owner ||
+    const message = version?.annotations?.['workers/message'];
+    const fingerprintPrefix = owner + ' config-sha256=';
+    const configDigest = message?.startsWith(fingerprintPrefix) ? message.slice(fingerprintPrefix.length) : null;
+    if (!versionId.test(version?.id) || (message !== owner && !digest.test(configDigest)) ||
         !digest.test(version.annotations?.['workers/tag'])) {
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
-    return { id: version.id, digest: version.annotations['workers/tag'] };
+    return { id: version.id, digest: version.annotations['workers/tag'], configDigest };
   }
 
   async function current() {
@@ -96,18 +99,22 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       return { route, previous: await current() };
     },
     async prepare(build) {
-      const existing = (await findVersions()).find((version) => version.digest === build.digest);
+      const existing = (await findVersions()).find((version) =>
+        version.digest === build.digest && version.configDigest === (build.configDigest ?? null));
       if (existing) return existing;
       const body = new FormData();
       body.set('metadata', new Blob([JSON.stringify({
         main_module: 'worker.mjs',
         compatibility_date: COMPATIBILITY_DATE,
-        annotations: { 'workers/message': owner, 'workers/tag': build.digest },
+        annotations: {
+          'workers/message': build.configDigest ? owner + ' config-sha256=' + build.configDigest : owner,
+          'workers/tag': build.digest,
+        },
       })], { type: 'application/json' }));
       body.set('worker.mjs', new Blob([build.code], { type: 'application/javascript+module' }), 'worker.mjs');
       const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form: body });
       if (!versionId.test(version?.id)) throw new Error('Cloudflare belum mengembalikan ID versi Worker. Ulangi deploy.');
-      return { id: version.id, digest: build.digest };
+      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null };
     },
     async enablePreview(version) {
       await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {

@@ -235,7 +235,7 @@ export async function deployLanding(options, {
     let routingAttempted = false;
     let identityWriteUncertain = false;
     try {
-      if (previous?.digest !== build.digest) {
+      if (previous?.digest !== build.digest || previous.configDigest !== (build.configDigest ?? null)) {
         report('Unggah dan periksa versi Worker staging.');
         version = await cloud.prepare(build);
         previewsMayBeEnabled = true;
@@ -308,6 +308,9 @@ export async function deployLanding(options, {
 async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, wait }) {
   const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   const portal = plan.serviceType === 'cafe' && configuredOrigin(setting(env, portalSetting), portalSetting);
+  if (portal && !version.configDigest) {
+    throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi. Rollback dihentikan.');
+  }
   const attempted = await cloud.current();
   if (attempted?.deploymentId !== previous.deploymentId) throw new Error('Deployment staging berubah sebelum rollback.');
 
@@ -318,6 +321,7 @@ async function rollbackLanding({ cloud, version, previous, fetcher, plan, outlet
     if (portal) {
       const backend = await smokeCafe(fetcher, plan.origin, plan, outletId);
       await smokeStaff(fetcher, plan, outletId, portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
+      if (backend.configDigest !== version.configDigest) throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
     }
     await smokeIdentity(fetcher, plan);
   } catch (error) {

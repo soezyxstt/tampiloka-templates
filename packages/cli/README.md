@@ -95,7 +95,8 @@ memeriksa state Cloudflare/Core dan mengenali versi dari hash build. Jika
 registrasi Core mungkin sudah tersimpan, CLI mempertahankan rute dan melanjutkan
 verifikasi pada pengulangan. Setelah update berhasil, `tampiloka rollback`
 dengan opsi akun, organisasi, dan domain yang sama mengaktifkan versi Worker
-staging sebelumnya dan memeriksa kembali origin portal dan snapshot staf untuk outlet yang tepat.
+staging sebelumnya dan memeriksa kembali origin portal, snapshot staf untuk outlet yang tepat,
+dan fingerprint konfigurasi yang tersimpan pada versi Worker tujuan.
 Cloudflare tidak memberikan bukti siapa yang membuat suatu attachment domain
 saat operasi upsert, sehingga kegagalan deploy mempertahankan rute staging.
 Database, outlet, registrasi

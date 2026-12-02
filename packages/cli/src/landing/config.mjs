@@ -171,5 +171,5 @@ export async function buildLanding({ projectId, site, style }, origin, issuer, c
   const digest = createHash('sha256').update(worker).update(COMPATIBILITY_DATE).update(JSON.stringify(snapshot)).digest('hex');
   const code = `const config = ${JSON.stringify({ ...snapshot, digest })};\n${worker}`;
   if (Buffer.byteLength(code) > 256 * 1024) throw new Error('Landing melebihi batas ukuran build 256 KiB.');
-  return { code, digest };
+  return { code, digest, ...(cafe?.configDigest && { configDigest: cafe.configDigest }) };
 }
