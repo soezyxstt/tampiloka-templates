@@ -1,19 +1,35 @@
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { assertCatalogOwnership, initializeCatalog, schemaVersion } from './tampiloka-initialize.mjs';
+import { initializeCatalog, schemaVersion } from './tampiloka-initialize.mjs';
+import { assertPostgresSchema, postgresSchemaVersion, verifyPostgresCatalog } from './tampiloka-postgres.mjs';
 
 const root = new URL('./', import.meta.url);
 const core = new URL('packages/cafe-core/', root);
 const starter = new URL('apps/starter/', root);
 const load = async (path) => JSON.parse(await readFile(new URL(path, starter), 'utf8'));
 
-async function verifyDatabaseOwnership(binding) {
-  const require = createRequire(new URL('package.json', core));
-  if (process.env.DATABASE_PROVIDER === 'turso') {
+const requireCore = createRequire(new URL('package.json', core));
+const provider = process.env.DATABASE_PROVIDER;
+
+async function postgresModel() {
+  const imports = await import(new URL('src/db/schema.ts', core));
+  const { generateDrizzleJson, pushSchema } = requireCore('drizzle-kit/api');
+  const snapshot = generateDrizzleJson(imports);
+  const tables = Object.values(snapshot.tables).map(table => table.name);
+  const verify = async (client) => {
+    const { drizzle } = requireCore('drizzle-orm/node-postgres');
+    const diff = await pushSchema(imports, drizzle(client), ['public'], tables);
+    await assertPostgresSchema(client, snapshot, diff);
+  };
+  return { version: postgresSchemaVersion(snapshot), verify };
+}
+
+async function verifyDatabaseOwnership(binding, adopt, postgres) {
+  if (provider === 'turso') {
     if (!/^libsql:\/\//.test(process.env.TURSO_DATABASE_URL ?? '') || !process.env.TURSO_AUTH_TOKEN) {
       throw new Error('A dedicated remote Turso database is required');
     }
-    const { createClient } = require('@libsql/client');
+    const { createClient } = requireCore('@libsql/client');
     const client = createClient({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN });
     try {
       const loadCatalog = process.env.TAMPILOKA_INITIALIZE_TURSO === '1' ? async () => {
@@ -28,25 +44,33 @@ async function verifyDatabaseOwnership(binding) {
     return;
   }
 
-  if (process.env.DATABASE_PROVIDER !== 'postgresql' || !/^postgres(?:ql)?:\/\//.test(process.env.DATABASE_URL ?? '') ||
+  if (provider !== 'postgresql' || !/^postgres(?:ql)?:\/\//.test(process.env.DATABASE_URL ?? '') ||
       process.env.TAMPILOKA_INITIALIZE_TURSO === '1') throw new Error('A dedicated managed Cafe database is required');
-  const { Client } = require('pg');
+  const { Client } = requireCore('pg');
   const client = new Client({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 10000 });
   await client.connect();
   try {
-    await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    await assertCatalogOwnership({ execute: (sql) => client.query(sql) }, binding);
-    await client.query('COMMIT');
+    await verifyPostgresCatalog(client, { ...binding, schemaVersion: postgres.version }, () => postgres.verify(client), {
+      adopt, legacyVersion: adopt ? schemaVersion(binding.schema) : undefined,
+    });
   } finally {
     await client.end();
   }
 }
 
 try {
-  const { sqliteSchema } = await import(new URL('src/db/sqlite.ts', core));
-  const schema = sqliteSchema();
-  if (process.argv[2] === '--schema-version') {
-    process.stdout.write(schemaVersion(schema) + '\n');
+  if (!['turso', 'postgresql'].includes(provider)) throw new Error('Choose a supported Cafe database provider');
+  const command = process.argv[2];
+  if (command && !['--schema-version', '--check-postgres', '--adopt-postgres'].includes(command)) {
+    throw new Error('Unsupported Cafe container command');
+  }
+  const adopt = command === '--adopt-postgres';
+  if ((adopt || command === '--check-postgres') && provider !== 'postgresql') throw new Error('This command requires PostgreSQL');
+  const postgres = provider === 'postgresql' ? await postgresModel() : null;
+  const needsSqliteSchema = provider === 'turso' || adopt;
+  const schema = needsSqliteSchema ? (await import(new URL('src/db/sqlite.ts', core))).sqliteSchema() : undefined;
+  if (command === '--schema-version') {
+    process.stdout.write((postgres?.version ?? schemaVersion(schema)) + '\n');
   } else {
     const config = await load('config/cafe.json');
     const binding = {
@@ -58,7 +82,11 @@ try {
         !binding.projectId || !binding.organizationId || !binding.serviceId || !binding.coreOutletId) {
       throw new Error('Missing production Cafe deployment binding');
     }
-    await verifyDatabaseOwnership(binding);
+    await verifyDatabaseOwnership(binding, adopt, postgres);
+    if (adopt || command === '--check-postgres') {
+      process.stdout.write('PostgreSQL Cafe ownership verified.\n');
+      process.exit(0);
+    }
     process.argv = [process.execPath, 'next', 'start', 'apps/starter', '--hostname', '0.0.0.0', '--port', '8080'];
     const require = createRequire(new URL('package.json', starter));
     require('next/dist/bin/next');

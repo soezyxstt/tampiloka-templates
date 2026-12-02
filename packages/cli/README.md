@@ -154,17 +154,24 @@ kepemilikan ditolak meski slug cocok. Cadangkan dan uji pemulihan data asal.
 Untuk Turso lama, siapkan database khusus yang kosong melalui
 `--init-database`, lalu impor data yang sudah diverifikasi dengan
 mempertahankan catatan kepemilikan tujuan dan ID tenant/outlet yang tepat.
-Untuk PostgreSQL, operator database harus membuktikan kepemilikan dan skema
-inti Cafe di database khusus sebelum migrasi offline. Dalam transaksi migrasi
-yang ditinjau, buat tabel `tampiloka_cafe_owner` dengan satu baris (`id=1`,
-primary key integer dengan `CHECK (id = 1)`). Isi kolom teks wajib
-`project_id`, `organization_id`, `service_id`, `core_outlet_id`, `tenant_id`,
-`outlet_id` dan `schema_version` dari registrasi Core dan skema persis pada
-image yang diverifikasi. Jalankan image tersebut dengan argumen
-`--schema-version` untuk mencetak fingerprint. Ikuti prosedur backup, uji
-restorasi, dan migrasi yang sama jika fingerprint berubah. Perbarui fingerprint
-hanya setelah migrasi aktual diperiksa. Jika ingin rollback lintas skema, uji
-migrasi balik atau pemulihan database terlebih dahulu di staging.
+Untuk PostgreSQL, operator database harus membuktikan kepemilikan database
+khusus dan memigrasikan skema Cafe di `public` sebelum adopsi offline.
+Jalankan image yang telah diverifikasi dengan `DATABASE_PROVIDER=postgresql`
+dan `--schema-version` untuk mencetak fingerprint PostgreSQL tanpa koneksi.
+Saat pemeliharaan, berikan binding Core dan koneksi database melalui
+runtime Infisical dan jalankan image dengan `--adopt-postgres`. Perintah ini
+membandingkan skema PostgreSQL aktual dengan skema Cafe pada image dan
+memeriksa ID tenant/outlet sebelum menulis catatan kepemilikan dalam satu
+transaksi. Catatan lama dengan fingerprint SQLite hanya dapat dinaikkan lewat
+langkah eksplisit ini jika seluruh binding dan skema PostgreSQL cocok.
+`--check-postgres` memeriksa database yang sudah terikat, tanpa mengubah data
+atau menjalankan server.
+
+Jika fingerprint skema PostgreSQL berubah, cadangkan database lalu uji
+migrasi dan pemulihan secara terpisah. Gunakan database tujuan yang sudah
+diverifikasi untuk versi skema baru. Simpan database asal selama masa
+rollback. Startup menolak marker yang berbeda, termasuk saat nama outlet
+dan slug cocok.
 
 Backend Container memakai Worker internal per rilis dengan service binding ke
 landing. CLI menjalankan build dan deploy backend sebelum menerbitkan landing,

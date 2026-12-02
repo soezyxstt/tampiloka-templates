@@ -8,7 +8,7 @@ import { COMPATIBILITY_DATE } from './config.mjs';
 const commitHash = /^[0-9a-f]{40}$/;
 const runtimeRevision = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/;
 const imageExtension = /\.(?:avif|gif|ico|jpg|jpeg|png|svg|webp)$/i;
-const runtimes = ['Dockerfile', 'start.mjs', 'initialize.mjs', 'worker.mjs'];
+const runtimes = ['Dockerfile', 'start.mjs', 'initialize.mjs', 'postgres.mjs', 'worker.mjs'];
 
 async function run(command, args, { cwd, env = buildEnvironment(), input, collect = false, stage }) {
   return await new Promise((resolve, reject) => {
@@ -198,6 +198,7 @@ export async function stageCafeBuild(cafe, target) {
   await writeFile(join(target, 'Dockerfile'), cafe.runtime.get('Dockerfile'));
   await writeFile(join(target, 'tampiloka-start.mjs'), cafe.runtime.get('start.mjs'));
   await writeFile(join(target, 'tampiloka-initialize.mjs'), cafe.runtime.get('initialize.mjs'));
+  await writeFile(join(target, 'tampiloka-postgres.mjs'), cafe.runtime.get('postgres.mjs'));
   await writeFile(join(target, '.dockerignore'), [
     '**/.env*', '**/.dev.vars*', '**/.git', '**/node_modules', '**/.next', '**/.local', '**/.data',
     '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx',

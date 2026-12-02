@@ -76,6 +76,29 @@ test('managed POS uses exact archived source, pinned runtime files, and only exp
   assert.notEqual((await planCafeContainer(project, options, plan)).release, cafe.release);
 });
 
+test('PostgreSQL fingerprint distinguishes column types that SQLite normalizes together', async (t) => {
+  const { directory, project, source } = await fixture(t);
+  const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);
+  const target = join(directory, 'image');
+  await stageCafeBuild(cafe, target);
+  const { equalPostgresDefault, postgresSchemaVersion } = await import(join(target, 'tampiloka-postgres.mjs'));
+  const { schemaVersion } = await import(join(target, 'tampiloka-initialize.mjs'));
+  const snapshot = (type, id) => ({
+    id, tables: { 'public.menu_variants': { columns: { price_idr: { type, notNull: true } } } },
+  });
+  assert.equal(postgresSchemaVersion(snapshot('bigint', 'a')), postgresSchemaVersion(snapshot('bigint', 'b')));
+  assert.notEqual(postgresSchemaVersion(snapshot('bigint', 'a')), postgresSchemaVersion(snapshot('integer', 'a')));
+  assert.match(postgresSchemaVersion(snapshot('bigint', 'a')), /^postgresql:v1:[a-f0-9]{64}$/);
+  assert.notEqual(postgresSchemaVersion(snapshot('bigint', 'a')), schemaVersion(['price_idr INTEGER NOT NULL']));
+  const number = { type: 'double precision', default: -6.9175 };
+  assert.ok(equalPostgresDefault(number, "'-6.9175'::double precision"));
+  assert.ok(equalPostgresDefault(number, "'-6.9175'::numeric"));
+  assert.ok(!equalPostgresDefault(number, "'-6.9176'::double precision"));
+  const json = { type: 'jsonb', default: `'{"allDay":true,"days":[0,1]}'::jsonb` };
+  assert.ok(equalPostgresDefault(json, `'{"days": [0, 1], "allDay": true}'::jsonb`));
+  assert.ok(!equalPostgresDefault(json, `'{"days": [1, 0], "allDay": true}'::jsonb`));
+});
+
 test('container settings keep credentials out of the Wrangler configuration and target an internal binding', async (t) => {
   const { project, source } = await fixture(t);
   const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);
@@ -107,6 +130,11 @@ test('container settings keep credentials out of the Wrangler configuration and 
   assert.equal(upload.UPLOADTHING_TOKEN, env.UPLOADTHING_TOKEN);
   assert.equal(upload.S3_SECRET_ACCESS_KEY, undefined);
   assert.throws(() => cafeRuntimeSettings({ ...cafe, storage: 'uploadthing' }, plan, 'out_test', { ...env, UPLOADTHING_TOKEN: '' }), /UPLOADTHING_TOKEN/);
+  const pg = { ...cafe, database: 'postgresql' };
+  assert.throws(() => cafeRuntimeSettings(pg, plan, 'out_test', env), /DATABASE_URL/);
+  const pgSettings = cafeRuntimeSettings(pg, plan, 'out_test', { ...env, DATABASE_URL: 'postgresql://fixture.example.test/cafe' });
+  assert.equal(pgSettings.variables.DATABASE_PROVIDER, 'postgresql');
+  assert.equal(pgSettings.secrets.TURSO_DATABASE_URL, undefined);
   for (const value of Object.values(settings.secrets)) assert.ok(!JSON.stringify(wrangler).includes(value));
   assert.equal(parseArguments(['deploy', '--cafe-source', source, '--init-database']).options['init-database'], true);
   assert.throws(() => parseArguments(['create', 'kedai', '--cafe-source', source]), /tidak berlaku/);
