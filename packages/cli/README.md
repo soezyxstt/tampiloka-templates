@@ -30,3 +30,77 @@ Generator menyediakan tingkatan berikut, terpisah dari preset usaha dan tema:
 Saat Operations tersedia, wizard akan meminta tingkatan dan tema. Untuk otomatisasi, gunakan `--template operations --level inventory` atau `--template operations --level retail`; tanpa `--level` memakai `inventory`. ID level lama tetap berlaku.
 
 Operations masih `planned`; `create` publik tetap ditolak sampai verifikasi standalone dan rilis selesai. Pilihan ini diuji melalui fixture generator internal, bukan bukti ketersediaan CLI publik. Demo tetap memakai mode lengkap secara default agar semua fitur dapat ditinjau.
+
+## Proyek Cafe dan landing klien
+
+```sh
+tampiloka new-cafe kedai-senja --name 'Kedai Senja' --theme editorial \
+  --color '#8C3B24' --logo https://cdn.example.test/kedai.png \
+  --whatsapp 628123456789 --email halo@example.test --outlets outlets.json --yes
+```
+
+`new-cafe` memilih preset `menu-order-cashier`. Gunakan `--preset` untuk
+paket lain atau `--modules catalog` untuk menu baca-saja. Argumen proyek menjadi
+slug dan folder. `outlets.json` berisi daftar objek `slug`, `name`, `timezone`
+(zona IANA, bawaan `Asia/Jakarta`), dan `address`. Outlet pertama menjadi outlet
+POS. CLI mengirim semua outlet yang terdaftar ke Core. Untuk mengubah judul,
+deskripsi, tautan, tema, warna, dan gaya landing, edit `landing/site.json`
+dan `landing/style.css`. `--landing` bisa membaca JSON awal untuk `headline`,
+`description`, dan `links` (daftar objek `label` dan `url` HTTPS).
+
+## Publikasikan ke Cloudflare staging
+
+Jalankan perintah ini melalui `infisical run` dengan konfigurasi Tampiloka
+staging yang sudah diverifikasi. Tetapkan `TAMPILOKA_IDENTITY_URL`,
+`CLIENT_LANDING_PROVISIONING_KEY`, dan `TAMPILOKA_IDENTITY_ADMIN_TOKEN`
+di environment runtime. Token harus aktif dan berasal dari owner/admin organisasi
+dengan email terverifikasi. Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
+`CLOUDFLARE_API_TOKEN`, `TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID`, dan
+`TAMPILOKA_STAGING_DOMAIN_SUFFIX`. Scope token Cloudflare pada akun dan zona
+staging dengan izin baca zona/DNS serta pengelolaan Worker. Akun memerlukan
+subdomain `workers.dev` untuk smoke versi sebelum memasang domain kustom.
+
+```sh
+tampiloka deploy --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --preflight --json
+```
+
+Preflight membaca ID publik proyek, outlet dan layanan dari Core tanpa mengubah
+Cloudflare atau Identity. Untuk Cafe, buat dan build app Node dari
+[tampiloka-cafe](https://github.com/soezyxstt/tampiloka-cafe) dengan
+`pnpm new-cafe --slug kedai-senja --config /path/kedai-senja/config/cafe.json`.
+Gunakan konfigurasi backend dari hasil preflight, database staging yang sudah
+dimigrasi, dan origin HTTPS untuk menjalankan server POS. Set
+`TAMPILOKA_CAFE_STAGING_ORIGIN` ke origin backend tersebut dan
+`TAMPILOKA_STAGING_PORTAL_ORIGIN` ke origin portal. CLI memeriksa backend
+yang telah dijalankan itu sebelum mengubah routing Cloudflare.
+
+```sh
+tampiloka deploy --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --yes
+```
+
+Terminal interaktif menawarkan pilihan hostname dan meminta pengetikan hostname
+yang dipilih. CI memerlukan `--domain` dan `--yes`. `--dry-run` menghasilkan
+hash build yang deterministik tanpa menghubungi provider. Worker menayangkan
+landing, meneruskan rute POS ke backend Cafe yang telah diperiksa, dan
+menggunakan origin portal yang tepat untuk akses browser. CLI memeriksa TLS,
+hash build, fingerprint konfigurasi Cafe, OAuth, dan snapshot staf yang
+diautentikasi untuk outlet yang dimaksud sebelum melaporkan sukses. `--landing-only` memilih publikasi profil untuk proyek tanpa backend
+POS. Gunakan proyek terpisah untuk jalur itu. Tipe layanan, organisasi dan origin
+yang terdaftar bersifat tetap bagi satu ID proyek.
+
+Jalankan ulang perintah yang sama jika ada respons provider yang hilang. CLI
+memeriksa state Cloudflare/Core dan mengenali versi dari hash build. Jika
+registrasi Core mungkin sudah tersimpan, CLI mempertahankan rute dan melanjutkan
+verifikasi pada pengulangan. Setelah update berhasil, `tampiloka rollback`
+dengan opsi akun, organisasi, dan domain yang sama mengaktifkan versi Worker
+staging sebelumnya dan memeriksa kembali origin portal, snapshot staf untuk outlet yang tepat,
+dan fingerprint konfigurasi yang tersimpan pada versi Worker tujuan.
+Cloudflare tidak memberikan bukti siapa yang membuat suatu attachment domain
+saat operasi upsert, sehingga kegagalan deploy mempertahankan rute staging.
+Database, outlet, registrasi
+Identity dan build pada hosting backend memiliki lifecycle masing-masing.
+Serialkan deployment satu proyek pada satu runner. Jika proses dihentikan
+mendadak, hapus direktori kosong `.tampiloka-deploy.lock` hanya setelah
+memastikan proses sebelumnya sudah berhenti.

@@ -1,0 +1,187 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { COMPATIBILITY_DATE } from './config.mjs';
+
+const api = 'https://api.cloudflare.com/client/v4';
+const versionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const digest = /^[0-9a-f]{64}$/;
+
+export async function request(fetcher, url, init, stage) {
+  try {
+    return await fetcher(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10000) });
+  } catch {
+    throw new Error(`${stage} gagal terhubung atau melebihi waktu tunggu.`);
+  }
+}
+
+export function cloudflare({ accountId, zoneId, token, worker, domain, projectId, fetcher }) {
+  const account = `/accounts/${accountId}/workers`;
+  const script = `${account}/scripts/${worker}`;
+  const owner = `Tampiloka landing ${projectId} ${domain}`;
+
+  async function call(stage, path, { method = 'GET', json, form, optional = false } = {}) {
+    const headers = { authorization: `Bearer ${token}` };
+    if (json) headers['content-type'] = 'application/json';
+    const response = await request(fetcher, api + path, {
+      method, headers, body: form ?? (json && JSON.stringify(json)),
+    }, stage);
+    const payload = await response.json().catch(() => null);
+    const code = payload?.errors?.[0]?.code;
+    if (optional && code === 10007 && [400, 404].includes(response.status)) return null;
+    if (!response.ok || payload?.success !== true) {
+      const suffix = Number.isInteger(code) ? `, kode ${code}` : '';
+      throw new Error(`${stage} gagal (HTTP ${response.status}${suffix}).`);
+    }
+    return payload.result;
+  }
+
+  async function inspectDomain() {
+    const filter = new URLSearchParams({ hostname: domain });
+    const existing = await call('Periksa hostname Cloudflare', `${account}/domains?${filter}`);
+    if (!Array.isArray(existing)) throw new Error('Daftar domain Cloudflare tidak valid.');
+    if (existing.length > 1 || existing.some((route) =>
+      route.hostname !== domain || route.service !== worker || route.zone_id !== zoneId || !route.enabled)) {
+      throw new Error('Hostname digunakan atau konfigurasi rute Cloudflare berubah. Periksa domain staging.');
+    }
+    return existing[0] ?? null;
+  }
+
+  function ownedVersion(version) {
+    const message = version?.annotations?.['workers/message'];
+    const fingerprintPrefix = owner + ' config-sha256=';
+    const configDigest = message?.startsWith(fingerprintPrefix) ? message.slice(fingerprintPrefix.length) : null;
+    if (!versionId.test(version?.id) || (message !== owner && !digest.test(configDigest)) ||
+        !digest.test(version.annotations?.['workers/tag'])) {
+      throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
+    }
+    return { id: version.id, digest: version.annotations['workers/tag'], configDigest };
+  }
+
+  async function current() {
+    const result = await call('Periksa deployment Cloudflare', `${script}/deployments`, { optional: true });
+    if (!result) return null;
+    if (!Array.isArray(result.deployments)) throw new Error('Daftar deployment Cloudflare tidak valid.');
+    const active = result.deployments[0];
+    if (!active) return null;
+    if (!versionId.test(active.id) || active.versions?.length !== 1 || active.versions[0].percentage !== 100 ||
+        !versionId.test(active.versions[0].version_id)) {
+      throw new Error('Worker memakai pembagian trafik atau respons deployment yang tidak didukung.');
+    }
+    const version = ownedVersion(await call('Periksa versi aktif Cloudflare', `${script}/versions/${active.versions[0].version_id}`));
+    return { ...version, deploymentId: active.id };
+  }
+
+  async function findVersions() {
+    const result = await call('Periksa versi Worker', `${script}/versions?per_page=50`, { optional: true });
+    if (!result) return [];
+    if (!Array.isArray(result.items) || !result.items.length) {
+      throw new Error('Worker sudah ada tanpa riwayat versi yang dapat diperiksa.');
+    }
+    return result.items.map(ownedVersion);
+  }
+
+  return {
+    current,
+    async preflight() {
+      const zone = await call('Periksa zona Cloudflare', `/zones/${zoneId}`);
+      if (zone?.id !== zoneId || zone.status !== 'active' || zone.account?.id !== accountId ||
+          !domain.endsWith('.' + zone.name)) {
+        throw new Error('Domain harus subdomain dari zona Cloudflare aktif milik akun staging.');
+      }
+      const route = await inspectDomain();
+      const routes = await call('Periksa cakupan Worker', `${account}/domains?${new URLSearchParams({ service: worker })}`);
+      if (!Array.isArray(routes) || routes.some((item) => item.hostname !== domain)) {
+        throw new Error('Worker sudah tersambung ke hostname lain.');
+      }
+      if (!route) {
+        const records = await call('Periksa DNS staging', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
+        if (!Array.isArray(records) || records.length) throw new Error('Domain sudah memiliki record DNS.');
+      }
+      return { route, previous: await current() };
+    },
+    async prepare(build) {
+      const existing = (await findVersions()).find((version) =>
+        version.digest === build.digest && version.configDigest === (build.configDigest ?? null));
+      if (existing) return existing;
+      const body = new FormData();
+      body.set('metadata', new Blob([JSON.stringify({
+        main_module: 'worker.mjs',
+        compatibility_date: COMPATIBILITY_DATE,
+        annotations: {
+          'workers/message': build.configDigest ? owner + ' config-sha256=' + build.configDigest : owner,
+          'workers/tag': build.digest,
+        },
+      })], { type: 'application/json' }));
+      body.set('worker.mjs', new Blob([build.code], { type: 'application/javascript+module' }), 'worker.mjs');
+      const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form: body });
+      if (!versionId.test(version?.id)) throw new Error('Cloudflare belum mengembalikan ID versi Worker. Ulangi deploy.');
+      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null };
+    },
+    async enablePreview(version) {
+      await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {
+        method: 'POST', json: { enabled: false, previews_enabled: true },
+      });
+      const settings = await call('Baca URL verifikasi versi', `${script}/subdomain`);
+      const suffix = settings?.preview_url_suffix;
+      if (!settings?.previews_enabled || typeof suffix !== 'string' ||
+          !new RegExp(`^-${worker}\\.[a-z0-9-]+\\.workers\\.dev$`).test(suffix)) {
+        throw new Error('URL verifikasi versi tidak tersedia. Periksa subdomain workers.dev akun staging.');
+      }
+      return `https://${version.id.slice(0, 8)}${suffix}`;
+    },
+    async disablePreview() {
+      await call('Nonaktifkan URL verifikasi versi', `${script}/subdomain`, {
+        method: 'POST', json: { enabled: false, previews_enabled: false },
+      });
+    },
+    async release(version) {
+      const result = await call('Terapkan versi Worker staging', `${script}/deployments`, {
+        method: 'POST',
+        json: { strategy: 'percentage', versions: [{ percentage: 100, version_id: version.id }] },
+      });
+      if (!versionId.test(result?.id) || result.versions?.[0]?.version_id !== version.id) {
+        throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+      }
+      return result.id;
+    },
+    async attach() {
+      if (await inspectDomain()) return;
+      const records = await call('Periksa DNS sebelum memasang domain', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
+      if (!Array.isArray(records) || records.length) throw new Error('Domain sudah memiliki record DNS.');
+      const route = await call('Pasang domain Worker', `${account}/domains`, {
+        method: 'PUT', json: { hostname: domain, service: worker, zone_id: zoneId, enabled: true, previews_enabled: false },
+      });
+      if (!route?.id || route.hostname !== domain || route.service !== worker || route.zone_id !== zoneId || !route.enabled) {
+        throw new Error('Cloudflare belum mengonfirmasi domain staging yang tepat.');
+      }
+    },
+    async previous(active) {
+      const result = await call('Baca riwayat deployment Cloudflare', `${script}/deployments`);
+      const previous = result?.deployments?.find((entry) =>
+        entry.versions?.length === 1 && entry.versions[0].percentage === 100 &&
+        entry.versions[0].version_id !== active.id);
+      if (!versionId.test(previous?.versions[0].version_id)) throw new Error('Belum ada versi staging sebelumnya.');
+      return ownedVersion(await call('Periksa versi sebelumnya', `${script}/versions/${previous.versions[0].version_id}`));
+    },
+  };
+}
+
+export async function smokeLanding(fetcher, origin, projectId, expected, wait = delay) {
+  for (const interval of [0, 1000, 2000, 4000, 8000, 16000]) {
+    if (interval) await wait(interval);
+    try {
+      const [health, home, style] = await Promise.all([
+        request(fetcher, origin + '/health', {}, 'Health landing'),
+        request(fetcher, origin + '/', {}, 'Beranda landing'),
+        request(fetcher, origin + '/style.css', {}, 'CSS landing'),
+      ]);
+      const payload = await health.json();
+      if (health.ok && payload?.ok === true && payload.projectId === projectId && payload.build === expected &&
+          home.ok && home.headers.get('x-tampiloka-build') === expected &&
+          home.headers.get('content-type')?.startsWith('text/html') &&
+          style.ok && style.headers.get('content-type')?.startsWith('text/css')) return;
+    } catch {
+      // New routes and certificates can take time to propagate.
+    }
+  }
+  throw new Error(`Smoke landing gagal di ${origin}.`);
+}

@@ -143,6 +143,11 @@ pnpm build:cafe
 
 ## Deploy
 
+`tampiloka new-cafe` membuat proyek Cafe/POS dan landing bermerek sendiri.
+`tampiloka deploy` menerbitkan Worker staging, memasang domain yang dipilih,
+menghubungkan backend Cafe HTTPS yang sudah berjalan, dan memverifikasi
+registrasi Core. Lihat [panduan CLI](packages/cli/README.md#publikasikan-ke-cloudflare-staging).
+
 Cloudflare Workers menjalankan Commerce, School, dan Booking. Tiap demo memakai satu database Turso libSQL. Proyek klien memakai database milik klien dan `DEMO_MODE=false`. Jalankan migrasi dengan URL dan token khusus database di lingkungan server. Development lokal dan tes memakai SQLite. Lihat [panduan pemindahan data dan rilis](docs/turso-cutover.md).
 
 Cafe tetap memakai proyek Pages dan domain demo yang sudah ada. Konfigurasi build setelah migrasi harus menunjuk `templates/cafe` atau menjalankan `pnpm build:cafe` dari root. Hasilnya berada di `templates/cafe/dist-demos`.
