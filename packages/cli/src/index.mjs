@@ -14,8 +14,8 @@ import { deployLanding } from './landing/deploy.mjs';
 
 const VERSION = '1.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
-const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'help', 'version']);
-const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org']);
+const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'init-database', 'help', 'version']);
+const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org','cafe-source','cafe-ref','cafe-runtime-revision']);
 const HELP = `Tampiloka ${VERSION}
 
 Usage:
@@ -28,6 +28,10 @@ Usage:
                                             Deploy landing dan hubungkan backend Cafe staging
   --preflight     Periksa ID yang diperlukan backend Cafe tanpa perubahan provider
   --landing-only  Terbitkan landing Cafe tanpa registrasi layanan POS
+  --cafe-source <path> Build dan deploy Cafe Node ke Cloudflare Containers
+  --cafe-ref <sha> Checkout Cafe yang tepat (bawaan HEAD)
+  --cafe-runtime-revision <id> Ganti ketika konfigurasi rahasia rilis berubah
+  --init-database  Inisialisasi skema dan katalog pada Turso staging kosong
   tampiloka rollback --org <id> [--dir <path>] [--domain <hostname>] [--yes]
                                             Kembalikan versi landing staging sebelumnya
 
@@ -104,9 +108,9 @@ export function parseArguments(argv) {
   if(positionals.length>(['create','presets'].includes(command)?1:0))throw new Error('Terlalu banyak argumen. Lihat --help.');
   const deployKeys = ['dir','domain','org','yes','json','help','version'];
   const allowed = {
-    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only'].includes(key))),
+    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','init-database'].includes(key))),
     doctor: new Set(['dir','json','help','version']),
-    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight']),
+    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight','cafe-source','cafe-ref','cafe-runtime-revision','init-database']),
     rollback: new Set([...deployKeys,'landing-only']),
   }[command] ?? new Set(['template','json','help','version']);
   for(const key of Object.keys(options))if(!allowed.has(key))throw new Error(`--${key} tidak berlaku untuk ${command}.`);
@@ -511,7 +515,7 @@ export async function main(argv) {
       ? `Rencana Core ${result.origin} · layanan ${result.serviceId} · outlet ${result.outletId ?? '—'}`
       : result.dryRun
       ? `Rencana staging ${result.origin} · ${result.worker} · build ${result.build}`
-      : `Landing staging terverifikasi: ${result.origin} · versi ${result.versionId}${result.cafeBackend === 'connected' ? ' · koneksi backend POS terverifikasi' : ''}`;
+      : `Landing staging terverifikasi: ${result.origin} · versi ${result.versionId}${result.cafeBackend === 'connected' ? ' · koneksi backend POS terverifikasi' : result.cafeBackend ? ' · Container POS terverifikasi' : ''}`;
     emit(options, result, message);
     return result;
   }

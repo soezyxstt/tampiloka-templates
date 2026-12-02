@@ -5,6 +5,8 @@ import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
+import { cafeRuntimeSettings, deployCafeContainer, planCafeContainer } from './cafe-container.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const accountIdentifier = /^[a-f0-9]{32}$/i;
 
@@ -74,7 +76,7 @@ async function coreState(fetcher, plan, env, { site, outletId } = {}) {
   return result;
 }
 
-async function smokeCafe(fetcher, base, plan, outletId, expectedConfig) {
+async function smokeCafe(fetcher, base, plan, outletId, { configDigest, release } = {}) {
   const response = await request(fetcher, base + '/api/v1/deployment', {}, 'Readiness backend Cafe');
   const status = await response.json().catch(() => null);
   if (!response.ok || status?.ready !== true || status.projectId !== plan.projectId ||
@@ -84,7 +86,8 @@ async function smokeCafe(fetcher, base, plan, outletId, expectedConfig) {
       status.databaseTenantId !== `tenant_${plan.slug}` ||
       status.databaseOutletId !== `outlet_${plan.primaryOutletSlug}` ||
       !/^[a-f0-9]{64}$/.test(status.configDigest) ||
-      (expectedConfig && status.configDigest !== expectedConfig)) {
+      (configDigest && status.configDigest !== configDigest) ||
+      (release && response.headers.get('x-tampiloka-cafe-release') !== release)) {
     throw new Error('Backend POS belum siap atau konfigurasi dan binding tenant, outlet, layanan, atau Identity tidak cocok.');
   }
   const snapshot = base + '/api/v1/snapshot?' + new URLSearchParams({ outlet: plan.primaryOutletSlug });
@@ -94,6 +97,18 @@ async function smokeCafe(fetcher, base, plan, outletId, expectedConfig) {
     throw new Error('Backend POS harus menolak snapshot staf tanpa token Identity.');
   }
   return status;
+}
+
+async function waitForCafeRelease(fetcher, base, plan, outletId, expected, wait = delay) {
+  for (const interval of [0, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+    if (interval) await wait(interval);
+    try {
+      return await smokeCafe(fetcher, base, plan, outletId, expected);
+    } catch {
+      // Cloudflare may still be provisioning or starting the selected backend.
+    }
+  }
+  throw new Error('Backend POS belum siap pada rilis staging yang diharapkan.');
 }
 
 async function smokeStaff(fetcher, plan, outletId, portal, token, backend) {
@@ -187,23 +202,35 @@ export async function deployLanding(options, {
     clientId: `tampiloka-landing-${projectId}`,
     redirectUri: `${origin}/auth/callback`,
   };
+  const containerOptions = ['cafe-ref', 'cafe-runtime-revision', 'init-database'];
+  if ((options['cafe-source'] && serviceType !== 'cafe') ||
+      (containerOptions.some((key) => options[key]) && !options['cafe-source'])) {
+    throw new Error('Opsi container hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
+  }
   if (options.preflight) {
     const identity = await coreState(fetcher, plan, env);
     return { ...plan, preflight: true, outletId: identity.outletId, registered: identity.registered };
   }
   let cafe = null;
+  let container = null;
+  const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   if (serviceType === 'cafe' && !options.rollback) {
-    const backendSetting = 'TAMPILOKA_CAFE_STAGING_ORIGIN';
-    const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
-    const backend = configuredOrigin(setting(env, backendSetting), backendSetting);
     const portal = configuredOrigin(setting(env, portalSetting), portalSetting);
-    if (backend === origin || backend === issuer || backend === portal || portal === origin || portal === issuer) {
-      throw new Error('Gunakan origin backend POS, landing, portal, dan Identity yang terpisah.');
+    if (portal === origin || portal === issuer) throw new Error('Gunakan origin portal, landing, dan Identity yang terpisah.');
+    if (options['cafe-source']) {
+      container = await planCafeContainer(directory, options, plan);
+      cafe = { container: container.worker, portal };
+    } else {
+      const backendSetting = 'TAMPILOKA_CAFE_STAGING_ORIGIN';
+      const backend = configuredOrigin(setting(env, backendSetting), backendSetting);
+      if ([origin, issuer, portal].includes(backend)) throw new Error('Gunakan origin backend POS HTTPS yang terpisah.');
+      cafe = { backend, portal };
     }
-    cafe = { backend, portal, configDigest: await cafeConfigDigest(directory) };
+    cafe.configDigest = await cafeConfigDigest(directory);
   }
   const build = await buildLanding(project, origin, issuer, cafe);
-  if (plan.dryRun) return { ...plan, build: build.digest };
+  const backendReport = container ? { cafeSourceCommit: container.sourceCommit, cafeRelease: container.release, cafeWorker: container.worker } : {};
+  if (plan.dryRun) return { ...plan, ...backendReport, build: build.digest };
 
   const accountId = setting(env, 'CLOUDFLARE_ACCOUNT_ID');
   const zoneId = setting(env, 'TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID');
@@ -221,12 +248,22 @@ export async function deployLanding(options, {
 
   try {
     const identity = await coreState(fetcher, plan, env);
-    if (cafe) await smokeCafe(fetcher, cafe.backend, plan, identity.outletId, cafe.configDigest);
+    if (cafe?.backend) await smokeCafe(fetcher, cafe.backend, plan, identity.outletId, cafe);
     const { route, previous } = await cloud.preflight();
     if (options.rollback) {
       if (!identity.registered || !route || !previous) throw new Error('Deploy staging sebelumnya belum tercatat.');
       const version = await cloud.previous(previous);
       return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env, wait });
+    }
+    let containerDeployed = false;
+    if (container) {
+      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, env);
+      if (!await cloud.cafeContainerExists(container)) {
+        report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
+        await deployCafeContainer(container, runtime, env);
+        containerDeployed = true;
+      }
+      await cloud.assertCafeContainerPrivate(container);
     }
 
     let version = previous;
@@ -237,11 +274,12 @@ export async function deployLanding(options, {
     try {
       if (previous?.digest !== build.digest || previous.configDigest !== (build.configDigest ?? null)) {
         report('Unggah dan periksa versi Worker staging.');
-        version = await cloud.prepare(build);
+        version = await cloud.prepare(build, container?.worker);
         previewsMayBeEnabled = true;
         const previewUrl = await cloud.enablePreview(version);
         await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
-        if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe.configDigest);
+        if (container) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, { ...cafe, release: container.release }, wait);
+        else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
         const active = await cloud.current();
         if (active?.deploymentId !== previous?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
         releaseId = await cloud.release(version);
@@ -253,7 +291,9 @@ export async function deployLanding(options, {
         await cloud.attach();
       }
       await smokeLanding(fetcher, origin, projectId, build.digest, wait);
-      const backend = cafe && await smokeCafe(fetcher, origin, plan, identity.outletId, cafe.configDigest);
+      const backend = container
+        ? await waitForCafeRelease(fetcher, origin, plan, identity.outletId, { ...cafe, release: container.release }, wait)
+        : cafe && await smokeCafe(fetcher, origin, plan, identity.outletId, cafe);
       if (previewsMayBeEnabled || previous?.digest === build.digest) {
         await cloud.disablePreview();
         previewsMayBeEnabled = false;
@@ -274,7 +314,8 @@ export async function deployLanding(options, {
       });
       await smokeIdentity(fetcher, plan);
       if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
-      return { ...plan, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend: 'connected' }), verified: true };
+      const cafeBackend = container ? (containerDeployed ? 'deployed' : 'reused') : 'connected';
+      return { ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend }), verified: true };
     } catch (error) {
       const cleanupFailed = [];
       if (previewsMayBeEnabled) {
@@ -319,7 +360,7 @@ async function rollbackLanding({ cloud, version, previous, fetcher, plan, outlet
     releaseId = await cloud.release(version);
     await smokeLanding(fetcher, plan.origin, plan.projectId, version.digest, wait);
     if (portal) {
-      const backend = await smokeCafe(fetcher, plan.origin, plan, outletId);
+      const backend = await waitForCafeRelease(fetcher, plan.origin, plan, outletId, {}, wait);
       await smokeStaff(fetcher, plan, outletId, portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
       if (backend.configDigest !== version.configDigest) throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
     }

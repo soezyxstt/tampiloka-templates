@@ -98,7 +98,40 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       }
       return { route, previous: await current() };
     },
-    async prepare(build) {
+    async cafeContainerExists(cafe) {
+      const backend = `${account}/scripts/${cafe.worker}`;
+      const state = await call('Periksa Worker POS', `${backend}/deployments`, { optional: true });
+      if (!state) return false;
+      const active = state?.deployments?.[0]?.versions;
+      if (Array.isArray(state.deployments) && state.deployments.length === 0) {
+        // The provider can return an empty history after an initial upload but before activation.
+        const versions = await call('Periksa kepemilikan Worker POS', `${backend}/versions`, { optional: true });
+        if (!versions) return false;
+        if (versions.items?.length && versions.items.every((version) =>
+          version.annotations?.['workers/message'] === cafe.owner && version.annotations?.['workers/tag'] === cafe.release)) {
+          return false;
+        }
+      }
+      if (active?.length !== 1 || active[0].percentage !== 100 || !versionId.test(active[0].version_id)) {
+        throw new Error('Worker POS memiliki state di luar rilis staging ini.');
+      }
+      const version = await call('Periksa versi Worker POS', `${backend}/versions/${active[0].version_id}`);
+      if (version?.annotations?.['workers/message'] !== cafe.owner || version.annotations?.['workers/tag'] !== cafe.release) {
+        throw new Error('Worker POS memiliki versi di luar rilis staging ini.');
+      }
+      return true;
+    },
+    async assertCafeContainerPrivate(cafe) {
+      const backend = `${account}/scripts/${cafe.worker}`;
+      const subdomain = await call('Periksa akses publik Worker POS', `${backend}/subdomain`);
+      const domainFilter = new URLSearchParams({ service: cafe.worker });
+      const routes = await call('Periksa domain Worker POS', `${account}/domains?${domainFilter}`);
+      if (subdomain?.enabled !== false || subdomain.previews_enabled !== false ||
+          !Array.isArray(routes) || routes.length !== 0) {
+        throw new Error('Worker POS harus privat dan diakses hanya melalui service binding.');
+      }
+    },
+    async prepare(build, cafeBinding) {
       const existing = (await findVersions()).find((version) =>
         version.digest === build.digest && version.configDigest === (build.configDigest ?? null));
       if (existing) return existing;
@@ -106,6 +139,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       body.set('metadata', new Blob([JSON.stringify({
         main_module: 'worker.mjs',
         compatibility_date: COMPATIBILITY_DATE,
+        ...(cafeBinding && { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production' }] }),
         annotations: {
           'workers/message': build.configDigest ? owner + ' config-sha256=' + build.configDigest : owner,
           'workers/tag': build.digest,
