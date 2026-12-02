@@ -42,6 +42,16 @@ jobs:
           pnpm test:cli
           pnpm test:registry
           pnpm catalog:test
+      - name: Set up Bun for the Booking pilot
+        id: setup-bun
+        continue-on-error: true
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.5'
+      - name: Check Booking types with Bun
+        if: steps.setup-bun.outcome == 'success'
+        continue-on-error: true
+        run: bun check --no-script --threads 2 -p templates/booking/tsconfig.json
       - name: Booking domain and production build
         run: |
           pnpm --filter @tampiloka/template-booking typecheck
