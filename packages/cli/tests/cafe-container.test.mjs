@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { cafeRuntimeSettings, cafeWranglerConfig, planCafeContainer, stageCafeBuild } from '../src/landing/cafe-container.mjs';
-import { buildLanding, normalizeSite } from '../src/landing/config.mjs';
+import { buildLanding, cafeConfigDigest, normalizeSite } from '../src/landing/config.mjs';
+import { deployLanding } from '../src/landing/deploy.mjs';
 import { parseArguments } from '../src/index.mjs';
 
 const plan = {
@@ -30,9 +31,10 @@ async function fixture(t) {
   await put(source, 'package.json', { name: 'tampiloka-cafe' });
   await put(source, 'apps/starter/next.config.ts', 'export default createCafeNextConfig(import.meta.dirname);\n');
   await put(source, 'apps/starter/app/api/v1/deployment/route.ts', 'export {}');
+  await put(source, 'packages/cafe-core/routes/api/deployment.ts', 'export const release = process.env.TAMPILOKA_CAFE_BUILD_RELEASE;');
   await put(source, 'apps/starter/content/menu.json', { source: 'upstream' });
   await put(project, 'config/cafe.json', {
-    modules: ['catalog', 'cashier'], venue: { tenantSlug: 'kedai', outletSlug: 'garut' },
+    modules: ['catalog', 'ordering', 'cashier'], venue: { tenantSlug: 'kedai', outletSlug: 'garut' },
   });
   await put(project, 'config/storage.json', { database: 'turso', objectStorage: 's3' });
   await put(project, 'content/menu.json', { source: 'client', sample: false });
@@ -62,11 +64,16 @@ test('managed POS uses exact archived source, pinned runtime files, and only exp
 
   const target = join(directory, 'build');
   await stageCafeBuild(cafe, target);
-  assert.match(await readFile(join(target, 'apps/starter/next.config.mjs'), 'utf8'), new RegExp(cafe.release));
+  const nextConfig = await readFile(join(target, 'apps/starter/next.config.mjs'), 'utf8');
+  assert.ok(nextConfig.includes('TAMPILOKA_CAFE_BUILD_RELEASE: "' + cafe.release + '"'));
   assert.deepEqual(JSON.parse(await readFile(join(target, 'apps/starter/content/menu.json'))), { source: 'client', sample: false });
   assert.equal(await readFile(join(target, 'apps/starter/public/images/menu/client.png'), 'utf8'), 'sample');
   await assert.rejects(readFile(join(target, 'apps/starter/public/images/menu/key.pem')), { code: 'ENOENT' });
   await assert.rejects(readFile(join(target, '.env')), { code: 'ENOENT' });
+  const fingerprint = await cafeConfigDigest(project);
+  await put(project, 'content/menu.json', { source: 'revision', sample: false });
+  assert.equal(await cafeConfigDigest(project), fingerprint);
+  assert.notEqual((await planCafeContainer(project, options, plan)).release, cafe.release);
 });
 
 test('container settings keep credentials out of the Wrangler configuration and target an internal binding', async (t) => {
@@ -77,6 +84,12 @@ test('container settings keep credentials out of the Wrangler configuration and 
     TURSO_DATABASE_URL: 'libsql://fixture.example.test',
     TURSO_AUTH_TOKEN: 'fixture-database-secret',
     TAMPILOKA_INTROSPECTION_API_KEY: 'fixture-identity-secret',
+    CAFE_MEDIA_SECRET: 'fixture-media-secret'.repeat(2),
+    S3_ENDPOINT: 'https://storage.example.test',
+    S3_BUCKET: 'fixture-private-bucket',
+    S3_ACCESS_KEY_ID: 'fixture-storage-id',
+    S3_SECRET_ACCESS_KEY: 'fixture-storage-secret',
+    UPLOADTHING_TOKEN: 'fixture-uploadthing-secret',
     CLOUDFLARE_API_TOKEN: 'fixture-cloudflare-secret',
   };
   const settings = cafeRuntimeSettings(cafe, plan, 'out_test', env);
@@ -86,39 +99,48 @@ test('container settings keep credentials out of the Wrangler configuration and 
   assert.equal(wrangler.containers[0].images.base.dockerfile, 'app/Dockerfile');
   assert.equal(settings.variables.TAMPILOKA_OUTLET_ID, 'out_test');
   assert.equal(settings.variables.CAFE_DEMO_DB, '0');
-  assert.deepEqual(Object.keys(settings.secrets), ['TAMPILOKA_INTROSPECTION_API_KEY', 'TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN']);
-  assert.doesNotMatch(JSON.stringify(wrangler), /fixture-.*-secret|libsql:/);
+  assert.throws(() => cafeRuntimeSettings(cafe, plan, 'out_test', { ...env, CAFE_MEDIA_SECRET: 'short' }), /32 byte/);
+  assert.throws(() => cafeRuntimeSettings(cafe, plan, 'out_test', { ...env, S3_BUCKET: '' }), /S3_BUCKET/);
+  assert.throws(() => cafeRuntimeSettings(cafe, plan, 'out_test', { ...env, S3_ENDPOINT: 'http://storage.example.test' }), /S3_ENDPOINT/);
+  assert.deepEqual(Object.keys(settings.secrets), ['TAMPILOKA_INTROSPECTION_API_KEY', 'CAFE_MEDIA_SECRET', 'TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY']);
+  const upload = cafeRuntimeSettings({ ...cafe, storage: 'uploadthing' }, plan, 'out_test', env).secrets;
+  assert.equal(upload.UPLOADTHING_TOKEN, env.UPLOADTHING_TOKEN);
+  assert.equal(upload.S3_SECRET_ACCESS_KEY, undefined);
+  assert.throws(() => cafeRuntimeSettings({ ...cafe, storage: 'uploadthing' }, plan, 'out_test', { ...env, UPLOADTHING_TOKEN: '' }), /UPLOADTHING_TOKEN/);
+  for (const value of Object.values(settings.secrets)) assert.ok(!JSON.stringify(wrangler).includes(value));
   assert.equal(parseArguments(['deploy', '--cafe-source', source, '--init-database']).options['init-database'], true);
   assert.throws(() => parseArguments(['create', 'kedai', '--cafe-source', source]), /tidak berlaku/);
 
   const portal = 'https://portal.example.test';
   const artifact = await buildLanding({
     projectId: plan.projectId, site: normalizeSite({ name: 'Kedai' }), style: '',
-  }, plan.origin, plan.issuer, { container: cafe.worker, portal });
+  }, plan.origin, plan.issuer, { container: cafe.worker, portal, release: cafe.release, configDigest: 'a'.repeat(64) });
+  assert.equal(artifact.backendRelease, cafe.release);
   const worker = await import('data:text/javascript;base64,' + Buffer.from(artifact.code).toString('base64'));
   const path = '/api/snapshot?surface=staff';
+  const landing = await worker.default.fetch(new Request(plan.origin));
+  assert.match(await landing.text(), /<a href="https:\/\/portal\.example\.test">Buka kasir di Portal Tampiloka<\/a>/);
   const request = new Request(plan.origin + path, { headers: { origin: portal } });
   assert.equal((await worker.default.fetch(request)).status, 503);
   const response = await worker.handleRequest(request, () => assert.fail('Remote fetch with service binding'), {
     CAFE_BACKEND: {
       async fetch(target) {
         assert.equal(target, plan.origin + '/api/v1/snapshot?surface=staff');
-        return Response.json({ fixture: true }, { headers: { 'x-tampiloka-cafe-release': cafe.release } });
+        return Response.json({ fixture: true });
       },
     },
   });
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('x-tampiloka-cafe-release'), cafe.release);
+  assert.deepEqual(await response.json(), { fixture: true });
 });
 
-test('greenfield SQLite initialization is atomic and a retry preserves the same tenant', async () => {
+test('greenfield SQLite ownership is atomic, verified even without init, and rejects different projects and schema versions', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const { initializeCatalog } = await import('../src/landing/container/initialize.mjs');
   const db = new DatabaseSync(':memory:');
   const client = {
     async transaction(mode) {
-      assert.equal(mode, 'write');
-      db.exec('BEGIN IMMEDIATE');
+      db.exec(mode === 'write' ? 'BEGIN IMMEDIATE' : 'BEGIN');
       let open = true;
       return {
         async execute(statement) {
@@ -131,25 +153,97 @@ test('greenfield SQLite initialization is atomic and a retry preserves the same 
     },
   };
   const settings = {
-    tenantSlug: 'kedai', outletSlug: 'garut',
+    ...plan, tenantSlug: 'kedai', outletSlug: 'garut', coreOutletId: 'out_test',
     schema: [
       'CREATE TABLE tenants (id TEXT PRIMARY KEY, slug TEXT NOT NULL)',
-      'CREATE TABLE outlets (tenant_id TEXT NOT NULL, slug TEXT NOT NULL)',
+      'CREATE TABLE outlets (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, slug TEXT NOT NULL)',
     ],
     catalog: [
-      { sql: 'INSERT INTO tenants VALUES (?, ?)', args: ['tenant_test', 'kedai'] },
-      { sql: 'INSERT INTO outlets VALUES (?, ?)', args: ['tenant_test', 'garut'] },
+      { sql: 'INSERT INTO tenants VALUES (?, ?)', args: ['tenant_kedai', 'kedai'] },
+      { sql: 'INSERT INTO outlets VALUES (?, ?, ?)', args: ['outlet_garut', 'tenant_kedai', 'garut'] },
     ],
   };
   try {
-    await assert.rejects(initializeCatalog(client, { ...settings, catalog: [...settings.catalog, 'invalid'] }));
+    await assert.rejects(initializeCatalog(client, settings), /unowned/);
+    await assert.rejects(initializeCatalog(client, settings, () => [...settings.catalog, 'invalid']));
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table'").get().count, 0);
-    await initializeCatalog(client, settings);
+    await initializeCatalog(client, settings, () => settings.catalog);
+    await initializeCatalog(client, settings, () => assert.fail('existing catalog must not be reseeded'));
     await initializeCatalog(client, settings);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM tenants').get().count, 1);
-    await assert.rejects(initializeCatalog(client, { ...settings, tenantSlug: 'other' }), /different client/);
+    await assert.rejects(initializeCatalog(client, { ...settings, projectId: 'different-project' }), /different project/);
+    await assert.rejects(initializeCatalog(client, { ...settings, schema: [...settings.schema, 'changed'] }), /reviewed schema migration/);
+    db.exec('DROP TABLE tampiloka_cafe_owner');
+    await assert.rejects(initializeCatalog(client, settings, () => settings.catalog), /unowned/);
     assert.equal(db.prepare('SELECT slug FROM tenants').get().slug, 'kedai');
   } finally {
     db.close();
   }
+});
+
+test('managed deploy records its release and never activates with a different built app', async (t) => {
+  const { project, source, put } = await fixture(t);
+  await put(project, 'tampiloka.project.json', { projectId: plan.projectId, slug: 'kedai', template: 'cafe' });
+  await put(project, 'landing/site.json', { name: 'Kedai', outlets: [{ slug: 'garut', name: 'Garut' }] });
+  await put(project, 'landing/style.css', '');
+  const env = {
+    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'staging.example.test', TAMPILOKA_IDENTITY_URL: plan.issuer,
+    TAMPILOKA_STAGING_PORTAL_ORIGIN: 'https://portal.example.test', CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
+    TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: '2'.repeat(32), CLOUDFLARE_API_TOKEN: 'fixture',
+    TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'fixture', CLIENT_LANDING_PROVISIONING_KEY: 'fixture',
+    TAMPILOKA_INTROSPECTION_API_KEY: 'fixture', CAFE_MEDIA_SECRET: 'x'.repeat(32), TURSO_AUTH_TOKEN: 'fixture',
+    TURSO_DATABASE_URL: 'libsql://db.example.test', S3_ENDPOINT: 'https://storage.example.test',
+    S3_BUCKET: 'fixture', S3_ACCESS_KEY_ID: 'fixture', S3_SECRET_ACCESS_KEY: 'fixture',
+  };
+  const options = { dir: project, org: plan.organizationId, domain: new URL(plan.origin).hostname, yes: true, 'cafe-source': source };
+  const expected = await deployLanding({ ...options, 'dry-run': true }, { env });
+  const configDigest = await cafeConfigDigest(project);
+  const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
+  const backend = account + '/scripts/' + expected.cafeWorker;
+  const script = account + '/scripts/' + expected.worker;
+  const ok = (result) => Response.json({ success: true, result });
+  const missing = () => Response.json({ errors: [{ code: 10007 }] }, { status: 404 });
+  let upload;
+  let releaseChecks = 0;
+  const fetcher = async (input, init = {}) => {
+    const url = new URL(input);
+    const { pathname } = url;
+    const method = init.method ?? 'GET';
+    if (url.origin === plan.issuer) return Response.json({ ...expected, registered: false, outletId: 'out_fixture' });
+    if (url.hostname.endsWith('.workers.dev')) {
+      if (pathname === '/health') return Response.json({ ok: true, projectId: plan.projectId, build: expected.build });
+      if (pathname === '/') return new Response('', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': expected.build } });
+      if (pathname === '/style.css') return new Response('', { headers: { 'content-type': 'text/css' } });
+      assert.equal(pathname, '/api/v1/deployment');
+      releaseChecks++;
+      return Response.json({
+        ready: true, projectId: plan.projectId, issuer: plan.issuer, organizationId: plan.organizationId,
+        outletId: 'out_fixture', serviceId: expected.serviceId, tenantSlug: 'kedai', outletSlug: 'garut',
+        databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_garut', configDigest,
+        buildRelease: 'f'.repeat(64),
+      }, { headers: { 'x-tampiloka-cafe-release': expected.cafeRelease } });
+    }
+    assert.equal(url.hostname, 'api.cloudflare.com');
+    if (pathname === '/client/v4/zones/' + env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID) {
+      return ok({ id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, status: 'active', name: 'example.test', account: { id: env.CLOUDFLARE_ACCOUNT_ID } });
+    }
+    if (pathname === account + '/domains' || pathname.endsWith('/dns_records')) { assert.equal(method, 'GET'); return ok([]); }
+    if (pathname === backend + '/deployments') return ok({ deployments: [{ versions: [{ percentage: 100, version_id: version }] }] });
+    if (pathname === backend + '/versions/' + version) return ok({ annotations: {
+      'workers/message': `Tampiloka POS ${plan.projectId} ${expected.cafeRelease}`, 'workers/tag': expected.cafeRelease,
+    } });
+    if (pathname === backend + '/subdomain') return ok({ enabled: false, previews_enabled: false });
+    if (pathname === script + '/deployments') { assert.equal(method, 'GET'); return missing(); }
+    if (pathname === script + '/versions' && method === 'GET') return missing();
+    if (pathname === script + '/versions') {
+      upload = JSON.parse(await init.body.get('metadata').text());
+      return ok({ id: version });
+    }
+    assert.equal(pathname, script + '/subdomain');
+    return ok({ previews_enabled: true, preview_url_suffix: `-${expected.worker}.staging.workers.dev` });
+  };
+  await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), /rilis staging yang diharapkan/);
+  assert.ok(releaseChecks > 0);
+  assert.match(upload.annotations['workers/message'], new RegExp(`config-sha256=${configDigest} backend-release=${expected.cafeRelease}$`));
 });

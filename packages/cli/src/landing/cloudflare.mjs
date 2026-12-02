@@ -48,12 +48,22 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   function ownedVersion(version) {
     const message = version?.annotations?.['workers/message'];
     const fingerprintPrefix = owner + ' config-sha256=';
-    const configDigest = message?.startsWith(fingerprintPrefix) ? message.slice(fingerprintPrefix.length) : null;
+    const fingerprint = message?.startsWith(fingerprintPrefix) &&
+      /^([a-f0-9]{64})(?: backend-release=([a-f0-9]{64}))?$/.exec(message.slice(fingerprintPrefix.length));
+    const configDigest = fingerprint?.[1] ?? null;
+    const backendRelease = fingerprint?.[2] ?? null;
     if (!versionId.test(version?.id) || (message !== owner && !digest.test(configDigest)) ||
         !digest.test(version.annotations?.['workers/tag'])) {
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
-    return { id: version.id, digest: version.annotations['workers/tag'], configDigest };
+    const bindings = version.resources?.bindings;
+    const binding = bindings?.find(({ name }) => name === 'CAFE_BACKEND');
+    const missingBackendRelease = Boolean(binding && !backendRelease);
+    if (backendRelease && Array.isArray(bindings) &&
+        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32))) {
+      throw new Error('Binding POS tidak cocok dengan metadata rilis Worker.');
+    }
+    return { id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease, missingBackendRelease };
   }
 
   async function current() {
@@ -133,7 +143,8 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     },
     async prepare(build, cafeBinding) {
       const existing = (await findVersions()).find((version) =>
-        version.digest === build.digest && version.configDigest === (build.configDigest ?? null));
+        version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
+        version.backendRelease === (build.backendRelease ?? null) && !version.missingBackendRelease);
       if (existing) return existing;
       const body = new FormData();
       body.set('metadata', new Blob([JSON.stringify({
@@ -141,14 +152,15 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         compatibility_date: COMPATIBILITY_DATE,
         ...(cafeBinding && { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production' }] }),
         annotations: {
-          'workers/message': build.configDigest ? owner + ' config-sha256=' + build.configDigest : owner,
+          'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
+            (build.backendRelease ? ' backend-release=' + build.backendRelease : ''),
           'workers/tag': build.digest,
         },
       })], { type: 'application/json' }));
       body.set('worker.mjs', new Blob([build.code], { type: 'application/javascript+module' }), 'worker.mjs');
       const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form: body });
       if (!versionId.test(version?.id)) throw new Error('Cloudflare belum mengembalikan ID versi Worker. Ulangi deploy.');
-      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null };
+      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null, backendRelease: build.backendRelease ?? null };
     },
     async enablePreview(version) {
       await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {

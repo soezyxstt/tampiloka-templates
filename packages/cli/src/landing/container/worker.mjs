@@ -8,7 +8,7 @@ const runtimeNames = [
   'CAFE_RUNTIME_MODE', 'CAFE_DEMO_DB', 'DATABASE_PROVIDER', 'DATABASE_URL',
   'TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'TAMPILOKA_INITIALIZE_TURSO', 'TAMPILOKA_PROJECT_ID',
   'TAMPILOKA_IDENTITY_URL', 'TAMPILOKA_ORG_ID', 'TAMPILOKA_SERVICE_INSTANCE_ID',
-  'TAMPILOKA_OUTLET_ID', 'TAMPILOKA_INTROSPECTION_API_KEY', 'OBJECT_STORAGE_PROVIDER',
+  'TAMPILOKA_OUTLET_ID', 'TAMPILOKA_INTROSPECTION_API_KEY', 'OBJECT_STORAGE_PROVIDER', 'CAFE_MEDIA_SECRET',
   'S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY', 'S3_REGION',
   'S3_PUBLIC_URL', 'UPLOADTHING_TOKEN',
 ];
@@ -38,8 +38,8 @@ export class CafeContainer extends DurableObject {
     for (let attempt = 0; attempt < 20; attempt += 1) {
       try {
         const check = await endpoint.fetch('http://container' + readinessPath, { signal: AbortSignal.timeout(2000) });
-        await check.body?.cancel();
-        if (check.ok) return;
+        const readiness = await check.json().catch(() => null);
+        if (check.ok && readiness?.ready === true && readiness.buildRelease === this.env.TAMPILOKA_CAFE_RELEASE_ID) return;
       } catch {
         // Cold starts and database initialization can delay the initial response.
       }
@@ -68,7 +68,6 @@ export class CafeContainer extends DurableObject {
       const headers = new Headers(response.headers);
       const location = headers.get('location');
       if (location?.startsWith('http://container/')) headers.set('location', new URL(location).pathname + new URL(location).search);
-      headers.set('x-tampiloka-cafe-release', this.env.TAMPILOKA_CAFE_RELEASE_ID);
       return new Response(response.body, { status: response.status, headers });
     } catch {
       return new Response(null, { status: 503, headers: { 'cache-control': 'no-store' } });

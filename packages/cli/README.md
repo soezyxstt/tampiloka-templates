@@ -114,7 +114,11 @@ Cloudflare staging yang mendukung Containers, Durable Objects, Workers, dan
 registri image. Siapkan database staging terpisah di Infisical Tampiloka dengan
 `TAMPILOKA_INTROSPECTION_API_KEY` serta `TURSO_DATABASE_URL` dan
 `TURSO_AUTH_TOKEN` untuk Turso, atau `DATABASE_URL` untuk PostgreSQL yang
-sudah dimigrasi. Tetapkan juga `TAMPILOKA_STAGING_PORTAL_ORIGIN`. Gunakan token
+sudah dimigrasi dan memiliki catatan kepemilikan di bawah. Siapkan
+`CAFE_MEDIA_SECRET` minimal 32 byte. Untuk S3 privat, atur `S3_ENDPOINT` (HTTPS),
+`S3_BUCKET`, `S3_ACCESS_KEY_ID` dan `S3_SECRET_ACCESS_KEY`. Untuk UploadThing
+privat, atur `UPLOADTHING_TOKEN` dan izinkan penggantian ACL per unggahan.
+Tetapkan juga `TAMPILOKA_STAGING_PORTAL_ORIGIN`. Gunakan token
 Cloudflare yang berwenang menerbitkan Worker, Container, dan image pada akun itu.
 
 ```sh
@@ -129,14 +133,44 @@ memilih SHA penuh, dengan HEAD checkout sebagai bawaan. CLI mengarsipkan commit
 itu, menambahkan konfigurasi, menu, meja, dan aset publik klien, serta membangun
 image Node dari digest dan lockfile yang dipatok. Periksa isi katalog klien sebelum
 menjalankan `--init-database`. Flag itu membuat skema dan katalog dalam satu
-transaksi pada database Turso staging yang kosong. Deploy ulang melewati
-inisialisasi bila tenant dan outlet yang sama sudah ada. Database yang sudah
-berisi data klien lain ditolak.
+transaksi pada database Turso staging yang kosong, termasuk ruang, meja, token
+QR, dan binding kepemilikan. Pada setiap start, backend memeriksa ID proyek,
+organisasi, layanan, outlet Core, tenant dan outlet database, serta versi skema.
+Deploy ulang mempertahankan data untuk binding dan versi skema yang sama.
+Gunakan katalog, meja, dan token QR milik klien sebelum inisialisasi. Setelah
+verifikasi kesiapan dan izin outlet, operator dapat mengaktifkan pesanan melalui
+database staging yang sudah terikat. Ubah `outlets.accepting_orders` hanya untuk
+ID tenant dan outlet database yang tercatat pada baris `tampiloka_cafe_owner`.
+
+Buka **Buka kasir di Portal Tampiloka** dari landing, masuk dengan Identity, lalu
+pilih bisnis, layanan Cafe, dan outlet utama saat Portal menampilkan pilihan.
+Untuk bisnis dengan beberapa outlet, gunakan versi Portal yang mendukung
+pemilihan outlet. Staf memerlukan penugasan yang tepat di Core. Satu backend
+terikat pada satu outlet. Jalur ini memakai kasir di Portal dan backend
+transaksional Cafe.
+
+**Migrasi database.** Database berisi data yang belum memiliki catatan
+kepemilikan ditolak meski slug cocok. Cadangkan dan uji pemulihan data asal.
+Untuk Turso lama, siapkan database khusus yang kosong melalui
+`--init-database`, lalu impor data yang sudah diverifikasi dengan
+mempertahankan catatan kepemilikan tujuan dan ID tenant/outlet yang tepat.
+Untuk PostgreSQL, operator database harus membuktikan kepemilikan dan skema
+inti Cafe di database khusus sebelum migrasi offline. Dalam transaksi migrasi
+yang ditinjau, buat tabel `tampiloka_cafe_owner` dengan satu baris (`id=1`,
+primary key integer dengan `CHECK (id = 1)`). Isi kolom teks wajib
+`project_id`, `organization_id`, `service_id`, `core_outlet_id`, `tenant_id`,
+`outlet_id` dan `schema_version` dari registrasi Core dan skema persis pada
+image yang diverifikasi. Jalankan image tersebut dengan argumen
+`--schema-version` untuk mencetak fingerprint. Ikuti prosedur backup, uji
+restorasi, dan migrasi yang sama jika fingerprint berubah. Perbarui fingerprint
+hanya setelah migrasi aktual diperiksa. Jika ingin rollback lintas skema, uji
+migrasi balik atau pemulihan database terlebih dahulu di staging.
 
 Backend Container memakai Worker internal per rilis dengan service binding ke
 landing. CLI menjalankan build dan deploy backend sebelum menerbitkan landing,
-kemudian memeriksa rilis POS dan binding Identity pada URL verifikasi sebelum
-mengaktifkan domain. Token dan nilai database hanya dikirim melalui environment
+kemudian memeriksa identitas rilis yang dibangun ke dalam aplikasi Next dan
+binding Identity pada URL verifikasi sebelum mengaktifkan domain. Rollback
+memverifikasi identitas rilis yang tercatat pada versi tujuan. Token dan nilai database hanya dikirim melalui environment
 dan stdin runtime. Setelah rotasi secret, gunakan nilai baru untuk
 `--cafe-runtime-revision` sehingga konfigurasi rilis sebelumnya tetap dapat
 dipakai untuk rollback. Jika deploy backend terputus setelah Worker dibuat tetapi

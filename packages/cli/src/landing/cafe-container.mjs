@@ -90,6 +90,9 @@ export async function planCafeContainer(directory, options, plan) {
   await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/app/api/v1/deployment/route.ts'], {
     stage: 'Periksa kontrak kesiapan Cafe pada revisi tersebut',
   });
+  await run('git', ['-C', source, 'grep', '-q', 'TAMPILOKA_CAFE_BUILD_RELEASE', sourceCommit, '--', 'packages/cafe-core/routes/api/deployment.ts'], {
+    stage: 'Periksa dukungan identitas rilis Cafe pada revisi tersebut',
+  });
   const packageRevision = options['cafe-runtime-revision'] ?? '1';
   if (!runtimeRevision.test(packageRevision)) throw new Error('--cafe-runtime-revision harus berisi maksimal 40 karakter huruf, angka, titik, garis bawah atau hubung.');
   const provider = JSON.parse(await readFile(join(directory, 'config/storage.json'), 'utf8'));
@@ -105,8 +108,8 @@ export async function planCafeContainer(directory, options, plan) {
   }
   const cafe = JSON.parse(files.get('config/cafe.json'));
   if (cafe.venue?.tenantSlug !== plan.slug || cafe.venue?.outletSlug !== plan.primaryOutletSlug ||
-      !cafe.modules?.some((module) => ['cashier', 'ordering', 'kitchen', 'dashboard', 'tables', 'marketing'].includes(module))) {
-    throw new Error('Konfigurasi POS Cafe harus cocok dengan slug, outlet utama, dan modul staf proyek.');
+      !Array.isArray(cafe.modules) || !cafe.modules.includes('cashier') || !cafe.modules.includes('ordering')) {
+    throw new Error('Konfigurasi POS Cafe harus cocok dengan slug dan outlet utama serta mengaktifkan cashier dan ordering.');
   }
 
   const runtime = new Map(await Promise.all(runtimes.map(async (path) =>
@@ -128,18 +131,26 @@ export async function planCafeContainer(directory, options, plan) {
 }
 
 export function cafeRuntimeSettings(cafe, plan, outletId, env) {
-  const required = ['TAMPILOKA_INTROSPECTION_API_KEY'];
+  const required = ['TAMPILOKA_INTROSPECTION_API_KEY', 'CAFE_MEDIA_SECRET'];
   if (cafe.database === 'turso') required.push('TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN');
   else required.push('DATABASE_URL');
+  if (cafe.storage === 's3') required.push('S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY');
+  else required.push('UPLOADTHING_TOKEN');
   for (const name of required) {
-    if (!env[name]) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
+    if (typeof env[name] !== 'string' || !env[name].trim()) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
   }
+  if (Buffer.byteLength(env.CAFE_MEDIA_SECRET) < 32) throw new Error('CAFE_MEDIA_SECRET harus berukuran minimal 32 byte.');
   const urlName = cafe.database === 'turso' ? 'TURSO_DATABASE_URL' : 'DATABASE_URL';
   const schemes = cafe.database === 'turso' ? /^libsql:\/\// : /^postgres(?:ql)?:\/\//;
   if (!schemes.test(env[urlName])) throw new Error(`${urlName} harus menunjuk database server staging.`);
-  const optional = cafe.storage === 's3'
-    ? ['S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY', 'S3_REGION', 'S3_PUBLIC_URL']
-    : ['UPLOADTHING_TOKEN'];
+  if (cafe.storage === 's3') {
+    let endpoint;
+    try { endpoint = new URL(env.S3_ENDPOINT); } catch { /* report the key name only */ }
+    if (endpoint?.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+      throw new Error('S3_ENDPOINT harus berupa URL HTTPS tanpa kredensial.');
+    }
+  }
+  const optional = cafe.storage === 's3' ? ['S3_REGION', 'S3_PUBLIC_URL'] : [];
   return {
     variables: {
       CAFE_RUNTIME_MODE: 'production',
@@ -179,6 +190,7 @@ export async function stageCafeBuild(cafe, target) {
     .replace('@tampiloka/cafe-core/next-config', '../../packages/cafe-core/next-config.mjs')
     .replace(entry, `export default createCafeNextConfig(import.meta.dirname, {
   generateBuildId: async () => "${cafe.release}",
+  env: { TAMPILOKA_CAFE_BUILD_RELEASE: "${cafe.release}" },
   experimental: { cpus: 2 },
 });`);
   await writeFile(join(starter, 'next.config.mjs'), runtimeConfig);

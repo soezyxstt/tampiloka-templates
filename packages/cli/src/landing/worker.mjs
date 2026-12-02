@@ -43,7 +43,7 @@ function home() {
     site.whatsapp && `<a href="https://wa.me/${site.whatsapp}">Hubungi lewat WhatsApp</a>`,
     site.email && `<a href="mailto:${escapeHtml(encodeURIComponent(site.email))}">Kirim email</a>`,
     cafe && '<a href="/menu">Lihat menu</a>',
-    cafe && `<a href="${cafe.portal}">Ruang staf</a>`,
+    cafe && `<a href="${escapeHtml(cafe.portal)}">Buka kasir di Portal Tampiloka</a>`,
     '<a href="/auth/sign-in">Masuk dengan Tampiloka</a>',
   ].filter(Boolean).join('');
   const outlets = site.outlets.map(({ name, address }) =>
