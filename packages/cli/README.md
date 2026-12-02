@@ -186,5 +186,13 @@ backend yang masih aktif. Rilis backend sebelumnya tetap ada untuk rollback
 Worker. Kelola retensi image dan aplikasi Container di akun staging setelah rilis
 lama keluar dari jendela rollback.
 
+Tambahkan `--native-pos` pada deploy proyek Cafe untuk mengizinkan kasir di
+aplikasi native Tampiloka. Sertakan flag pada setiap deploy yang memerlukan
+akses native. Worker hanya membuka GET dan POST snapshot staf untuk origin
+Capacitor dan Tauri yang terdaftar di Core. Aplikasi mengirim access token
+workspace serta ID outlet dan layanan tanpa cookie. Backend Cafe tetap
+memverifikasi token dan penugasan staf untuk outlet yang terikat pada proyek.
+Portal web tetap memakai URL dan konfigurasi asalnya.
+
 Untuk proyek dengan server Node yang sudah berjalan, gunakan
 `TAMPILOKA_CAFE_STAGING_ORIGIN` tanpa `--cafe-source`.

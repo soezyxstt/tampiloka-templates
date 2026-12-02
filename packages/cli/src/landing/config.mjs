@@ -4,6 +4,11 @@ import { join, resolve } from 'node:path';
 
 export const LANDING_CONFIG = 'landing/site.json';
 export const LANDING_SCOPES = 'openid profile';
+// Mirrors Identity's NATIVE_WEBVIEW_ORIGINS. These origins are shared by the
+// bundled apps, so neither an origin nor a preflight grants staff access.
+export const NATIVE_WEBVIEW_ORIGINS = Object.freeze([
+  'https://localhost', 'capacitor://localhost', 'http://tauri.localhost', 'tauri://localhost',
+]);
 export const COMPATIBILITY_DATE = '2026-12-01';
 const layouts = ['warm', 'minimal', 'editorial'];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -167,7 +172,9 @@ export async function cafeConfigDigest(directory) {
 
 export async function buildLanding({ projectId, site, style }, origin, issuer, cafe = null) {
   const worker = await readFile(new URL('./worker.mjs', import.meta.url), 'utf8');
-  const snapshot = { projectId, site, origin, issuer, style, scopes: LANDING_SCOPES, cafe };
+  const snapshot = { projectId, site, origin, issuer, style, scopes: LANDING_SCOPES, cafe,
+    ...(cafe?.nativePos && { nativeOrigins: NATIVE_WEBVIEW_ORIGINS }),
+  };
   const digest = createHash('sha256').update(worker).update(COMPATIBILITY_DATE).update(JSON.stringify(snapshot)).digest('hex');
   const code = `const config = ${JSON.stringify({ ...snapshot, digest })};\n${worker}`;
   if (Buffer.byteLength(code) > 256 * 1024) throw new Error('Landing melebihi batas ukuran build 256 KiB.');
