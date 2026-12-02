@@ -223,6 +223,28 @@ test('native POS opt-in permits only credentialless staff snapshot calls', async
     assert.equal(res.headers.has('access-control-allow-credentials'), false);
     assert.equal(res.headers.has('set-cookie'), false);
   }
+
+  const post = (body) => request('/api/v1/snapshot', { method: 'POST', body, duplex: 'half' });
+  const stream = (...chunks) => new ReadableStream({
+    pull(controller) {
+      if (chunks.length) controller.enqueue(chunks.shift());
+      else controller.close();
+    },
+  });
+  const json = Buffer.from(' { "surface":"staff", "payload":{"outletSlug":"utama","note":"café"} } ');
+  const split = json.indexOf(Buffer.from('é')) + 1;
+  const bounded = await worker.handleRequest(post(stream(json.subarray(0, split), json.subarray(split))), async (_target, init) => {
+    assert.equal(init.headers.get('authorization'), authorization);
+    assert.deepEqual(Buffer.from(init.body), json);
+    return new Response(null, { status: 200 });
+  });
+  assert.equal(bounded.status, 200);
+  const overflow = post(stream(new Uint8Array(worker.NATIVE_POS_BODY_LIMIT), Uint8Array.of(32)));
+  assert.equal(overflow.headers.has('content-length'), false);
+  const tooLarge = await worker.handleRequest(overflow, forbid);
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get('access-control-allow-origin'), nativeOrigin);
+  assert.equal((await worker.handleRequest(post(stream(Buffer.from('{'))), forbid)).status, 403);
 });
 
 test('a definite Core rejection preserves a Cloudflare attachment with unprovable ownership', async (t) => {

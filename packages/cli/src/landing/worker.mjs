@@ -121,6 +121,31 @@ function isCafeRoute(path) {
 }
 
 const cafeHeaders = ['authorization', 'content-type', 'x-tampiloka-outlet-id', 'x-tampiloka-service-id'];
+// Allow a 50-line Cafe quote with UTF-8 notes and modifier IDs.
+export const NATIVE_POS_BODY_LIMIT = 128 * 1024;
+
+async function readNativePosBody(stream, cors) {
+  if (!stream) return new Response(null, { status: 403, headers: cors });
+  const reader = stream.getReader();
+  const bytes = new Uint8Array(NATIVE_POS_BODY_LIMIT);
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return bytes.subarray(0, length);
+      if (value.byteLength > bytes.length - length) {
+        void reader.cancel().catch(() => {});
+        return new Response(null, { status: 413, headers: cors });
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+  } catch {
+    return new Response(null, { status: 403, headers: cors });
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 function hasWorkspaceToken(authorization) {
   const token = /^Bearer ([\w-]+)\.([\w-]+)\.[\w-]+$/i.exec(authorization ?? '');
@@ -167,10 +192,14 @@ async function nativePosGate(request, url, cors) {
     if (headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
       return new Response(null, { status: 415, headers: cors });
     }
-    const command = await request.clone().json().catch(() => null);
+    const bytes = await readNativePosBody(request.body, cors);
+    if (bytes instanceof Response) return bytes;
+    let command;
+    try { command = JSON.parse(new TextDecoder().decode(bytes)); } catch { /* Reject malformed JSON below. */ }
     if (command?.surface !== 'staff' || command.payload?.outletSlug !== outletSlug) {
       return new Response(null, { status: 403, headers: cors });
     }
+    return bytes;
   }
   return null;
 }
@@ -185,9 +214,11 @@ async function proxyCafe(request, url, fetcher, binding) {
   }
   const allowedMethods = ['GET', 'HEAD', 'POST'];
   const cors = crossOrigin ? { 'access-control-allow-origin': incomingOrigin, vary: 'Origin' } : {};
+  let body = request.body;
   if (native) {
-    const rejection = await nativePosGate(request, url, { ...cors, 'cache-control': 'private, no-store' });
-    if (rejection) return rejection;
+    const result = await nativePosGate(request, url, { ...cors, 'cache-control': 'private, no-store' });
+    if (result instanceof Response) return result;
+    body = result;
   } else if (request.method === 'OPTIONS') {
     const requestedMethod = request.headers.get('access-control-request-method');
     const headerList = request.headers.get('access-control-request-headers');
@@ -223,7 +254,7 @@ async function proxyCafe(request, url, fetcher, binding) {
     const response = await forward(target.href, {
       method: request.method,
       headers,
-      body: request.body,
+      body,
       redirect: 'manual',
       ...(native && { credentials: 'omit' }),
     });
