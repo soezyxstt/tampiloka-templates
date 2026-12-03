@@ -222,10 +222,18 @@ perintah. Jangan hapus receipt atau kredensial untuk membuka lock. Lock lokal
 Jika Turso membuat database sebelum CLI sempat menyimpan receipt, deploy akan
 berhenti saat menemukan nama tersebut. Periksa riwayat dan ID database di
 Turso. Setelah kepemilikan diverifikasi, database itu dapat dipakai melalui
-jalur database yang disiapkan terpisah. Jika receipt sudah tersimpan, ulangi
-perintah yang sama untuk melanjutkan. Token yang responsnya hilang sebelum
-disimpan tidak dapat diambil kembali dari Turso. Periksa lewat pengelolaan
-kredensial Turso sebelum rotasi karena rotasi dapat membatalkan token aktif.
+jalur database yang disiapkan terpisah. Jika receipt sudah tersimpan dan
+operasi terakhir hanya membaca status, ulangi perintah yang sama.
+
+Setelah permintaan penerbitan token dikirim, respons gagal (termasuk HTTP
+502, 503, atau 504) atau respons sukses tanpa JWT yang valid membuat CLI
+menahan lock. Jalankan ulang hanya setelah operator memeriksa riwayat Turso
+untuk ID database di receipt dan memastikan status kredensial SQL. Token
+yang responsnya hilang sebelum disimpan tidak dapat diambil kembali.
+Jika penerbitan belum dapat dipastikan, selesaikan pengelolaan kredensial
+pada database itu sebelum melepas lock. Rotasi dapat membatalkan token
+yang masih dipakai, sehingga perlu konfirmasi pengguna database terlebih
+dahulu. Periksa metadata operasi tanpa menyalin nilai token ke log atau berkas.
 
 Pengujian lokal memakai respons Turso dan Infisical sintetis. Jalankan
 `node --test packages/cli/tests/turso-provisioning.test.mjs packages/cli/tests/cafe-container.test.mjs`

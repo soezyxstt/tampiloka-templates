@@ -22,7 +22,11 @@ const env = {
   INFISICAL_TOKEN: 'unrelated-ambient-token',
 };
 const target = planTursoDatabase(plan, env);
-const sqlToken = 'fixture.sql-access.signature';
+const sqlToken = [
+  Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT' })).toString('base64url'),
+  Buffer.from(JSON.stringify({ sub: 'fixture' })).toString('base64url'),
+  'synthetic-signature',
+].join('.');
 const lease = 'TAMPILOKA_TURSO_PROVISION_LOCK';
 const receipt = 'TAMPILOKA_TURSO_DATABASE_RECEIPT';
 const managedCredentials = 'TAMPILOKA_TURSO_DATABASE_CREDENTIALS';
@@ -35,7 +39,7 @@ function fixture(secretPath = env.TAMPILOKA_INFISICAL_CAFE_PATH) {
   const scopedEnv = { ...env, TAMPILOKA_INFISICAL_CAFE_PATH: secretPath };
   const state = new Map();
   const calls = [];
-  const f = { state, calls, database: null, loseCreate: false, failMint: false, failProbe: false, loseSecretResponse: false, badOwner: false };
+  const f = { state, calls, database: null, issuedTokens: 0 };
   async function run(args, runtime, options = {}) {
     assert.equal(runtime.INFISICAL_TOKEN, env.TAMPILOKA_INFISICAL_ACCESS_TOKEN);
     assert.equal(runtime.TAMPILOKA_TURSO_PLATFORM_TOKEN, undefined);
@@ -89,7 +93,10 @@ function fixture(secretPath = env.TAMPILOKA_INFISICAL_CAFE_PATH) {
     }
     assert.equal(url.hostname, 'api.turso.tech');
     assert.equal(init.headers.authorization, 'Bearer ' + env.TAMPILOKA_TURSO_PLATFORM_TOKEN);
-    if (init.method === 'GET') return f.database ? Response.json({ database: f.database }) : new Response(null, { status: 404 });
+    if (init.method === 'GET') {
+      if (f.database && f.failLookup) return new Response('fixture-platform-private', { status: 503 });
+      return f.database ? Response.json({ database: f.database }) : new Response(null, { status: 404 });
+    }
     if (url.pathname.endsWith('/databases')) {
       calls.push('create-db');
       assert.deepEqual(JSON.parse(init.body), { name: target.name, group: target.group });
@@ -101,7 +108,8 @@ function fixture(secretPath = env.TAMPILOKA_INFISICAL_CAFE_PATH) {
     assert.ok(url.pathname.endsWith('/' + target.name + '/auth/tokens'));
     assert.equal(url.searchParams.get('authorization'), 'full-access');
     calls.push('mint-sql');
-    return f.failMint ? new Response('fixture-platform-private', { status: 503 }) : Response.json({ jwt: sqlToken });
+    f.issuedTokens++;
+    return f.mintResponse?.() ?? Response.json({ jwt: sqlToken });
   }
   f.provision = (runtime = scopedEnv) => provisionTurso(target, plan, outletId, runtime, { fetcher, run });
   return f;
@@ -137,18 +145,49 @@ test('atomic Infisical lock admits one concurrent provisioner and a lost secret-
   assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
 });
 
-test('resumes after receipt without recreating the database and keeps provider errors private', async () => {
+test('resumes a failed read after receipt before any token mint was attempted', async () => {
   const f = fixture();
-  f.failMint = true;
+  f.failLookup = true;
   await assert.rejects(f.provision(), (error) =>
     /HTTP 503/.test(error.message) && !error.message.includes(env.TAMPILOKA_TURSO_PLATFORM_TOKEN));
   assert.ok(f.state.has(receipt));
   assert.equal(f.state.has(lease), false);
   assert.equal(f.state.has(managedCredentials), false);
-  f.failMint = false;
+  assert.deepEqual(f.calls, ['create-db']);
+  f.failLookup = false;
   assert.equal((await f.provision()).TURSO_AUTH_TOKEN, sqlToken);
-  assert.deepEqual(f.calls, ['create-db', 'mint-sql', 'mint-sql']);
+  assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
 });
+
+for (const status of [502, 503, 504]) {
+  test(`keeps the lock when Turso commits a mint before a gateway returns HTTP ${status}`, async () => {
+    const f = fixture();
+    f.mintResponse = () => new Response('fixture-platform-private', { status });
+    await assert.rejects(f.provision(), (error) => error.message.includes(`HTTP ${status}`) &&
+      /TAMPILOKA_TURSO_PROVISION_LOCK dipertahankan/.test(error.message) &&
+      !error.message.includes(env.TAMPILOKA_TURSO_PLATFORM_TOKEN));
+    assert.ok(f.state.has(receipt));
+    assert.equal(f.state.has(managedCredentials), false);
+    await assert.rejects(f.provision(), /Folder sedang ditahan/);
+    assert.equal(f.issuedTokens, 1);
+    assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
+  });
+}
+
+for (const [label, body] of [['missing JWT', {}], ['invalid JWT', { jwt: 'fixture.invalid.token' }]]) {
+  test(`keeps the lock when a successful mint response has a ${label}`, async () => {
+    const f = fixture();
+    f.mintResponse = () => Response.json(body);
+    await assert.rejects(f.provision(), (error) => /format token database yang tidak valid/.test(error.message) &&
+      /TAMPILOKA_TURSO_PROVISION_LOCK dipertahankan/.test(error.message) &&
+      !error.message.includes('fixture.invalid.token'));
+    assert.ok(f.state.has(receipt));
+    assert.equal(f.state.has(managedCredentials), false);
+    await assert.rejects(f.provision(), /Folder sedang ditahan/);
+    assert.equal(f.issuedTokens, 1);
+    assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
+  });
+}
 
 test('fails closed for an unknown database, including a request interrupted before its receipt', async () => {
   const f = fixture();

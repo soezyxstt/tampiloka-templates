@@ -138,12 +138,24 @@ function databaseReceipt(binding, database) {
   return pack({ version: 1, binding, id: database.DbId, hostname: database.Hostname });
 }
 
+function isDatabaseJwt(value) {
+  if (typeof value !== 'string' || !jwt.test(value)) return false;
+  try {
+    const [header, claims] = value.split('.').slice(0, 2).map((segment) =>
+      JSON.parse(Buffer.from(segment, 'base64url').toString()));
+    return typeof header?.alg === 'string' && Boolean(header.alg) && header.alg !== 'none' &&
+      claims !== null && typeof claims === 'object' && !Array.isArray(claims);
+  } catch {
+    return false;
+  }
+}
+
 function storedCredentials(raw) {
   if (raw === undefined) return {};
   let value;
   try { value = JSON.parse(Buffer.from(raw, 'base64url').toString()); } catch { /* report only the key */ }
   if (typeof value?.[urlKey] !== 'string' || typeof value?.[tokenKey] !== 'string' ||
-      !jwt.test(value[tokenKey]) || pack({ [urlKey]: value[urlKey], [tokenKey]: value[tokenKey] }) !== raw) {
+      !isDatabaseJwt(value[tokenKey]) || pack({ [urlKey]: value[urlKey], [tokenKey]: value[tokenKey] }) !== raw) {
     throw new Error(`${credentialsKey} tidak valid.`);
   }
   return value;
@@ -217,6 +229,21 @@ async function createState(store, key, value, stage) {
   }
 }
 
+async function mintDatabaseToken(fetcher, endpoint, platformToken) {
+  try {
+    const { jwt: value } = await api(fetcher, endpoint + '/auth/tokens?authorization=full-access', platformToken, {
+      method: 'POST', stage: 'Terbitkan token database Turso',
+    });
+    if (!isDatabaseJwt(value)) {
+      throw new Error('Turso mengembalikan format token database yang tidak valid.');
+    }
+    return value;
+  } catch (error) {
+    // Once minting is requested, a failed or malformed response cannot prove no token was issued.
+    throw Object.assign(error, { uncertainWrite: true });
+  }
+}
+
 async function provisionLocked(target, plan, outletId, env, platformToken, fetcher, store) {
   const state = await store.read();
   const path = `https://api.turso.tech/v1/organizations/${target.organization}/databases`;
@@ -258,10 +285,7 @@ async function provisionLocked(target, plan, outletId, env, platformToken, fetch
 
   const expectedUrl = `libsql://${database.Hostname}`;
   if (url !== undefined && url !== expectedUrl) throw new Error('URL database Turso pada folder Infisical tidak cocok.');
-  const sqlToken = authToken ?? (await api(fetcher, endpoint + '/auth/tokens?authorization=full-access', platformToken, {
-    method: 'POST', stage: 'Terbitkan token database Turso', mutation: true,
-  })).jwt;
-  if (typeof sqlToken !== 'string' || !jwt.test(sqlToken)) throw new Error('Turso mengembalikan format token database yang tidak valid.');
+  const sqlToken = authToken ?? await mintDatabaseToken(fetcher, endpoint, platformToken);
   const values = { [urlKey]: expectedUrl, [tokenKey]: sqlToken };
   // Store the pair in one key. Infisical CLI creates multiple input keys sequentially.
   if (!authToken) await createState(store, credentialsKey, pack(values), 'Simpan kredensial database Turso');
