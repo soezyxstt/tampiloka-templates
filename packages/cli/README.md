@@ -51,10 +51,20 @@ dan `landing/style.css`. `--landing` bisa membaca JSON awal untuk `headline`,
 ## Publikasikan ke Cloudflare staging
 
 Jalankan perintah ini melalui `infisical run` dengan konfigurasi Tampiloka
-staging yang sudah diverifikasi. Tetapkan `TAMPILOKA_IDENTITY_URL`,
-`CLIENT_LANDING_PROVISIONING_KEY`, dan `TAMPILOKA_IDENTITY_ADMIN_TOKEN`
-di environment runtime. Token harus aktif dan berasal dari owner/admin organisasi
-dengan email terverifikasi. Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
+staging yang sudah diverifikasi. Tetapkan `TAMPILOKA_IDENTITY_URL=https://auth-staging.tampiloka.site`
+dan sediakan `CLIENT_LANDING_PROVISIONING_KEY` melalui Infisical. Core staging
+harus sudah mendaftarkan klien publik `tampiloka-deploy-cli`.
+
+CLI membuka browser default pada perangkat yang sama. Masuk dengan akun
+owner/admin organisasi tujuan yang memiliki email terverifikasi, lalu setujui
+permintaan akses. CLI menerima callback lewat port loopback sementara dan
+menukar kode dengan PKCE S256. Access token berlaku paling lama 15 menit dan
+tetap di memori proses. Jika token hampir habis saat deployment masih berjalan,
+CLI membuka browser lagi. `--dry-run` tidak memerlukan login. Pemanggil
+otomasi yang sudah memiliki access token OAuth berdurasi singkat dapat
+meneruskannya sebagai `TAMPILOKA_IDENTITY_ADMIN_TOKEN` hanya untuk proses CLI.
+
+Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
 `CLOUDFLARE_API_TOKEN`, `TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID`, dan
 `TAMPILOKA_STAGING_DOMAIN_SUFFIX`. Scope token Cloudflare pada akun dan zona
 staging dengan izin baca zona/DNS serta pengelolaan Worker. Akun memerlukan

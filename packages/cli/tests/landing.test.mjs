@@ -116,6 +116,47 @@ test('deploy dry-run makes no provider requests and confirms explicit CI target'
   await assert.rejects(deployLanding({ ...options, 'dry-run': false }, deps), /--domain.*--yes/);
 });
 
+test('authenticated preflight consumes the browser token only in the Core request', async (t) => {
+  const { directory, projectId } = await project(t);
+  const stagingIssuer = 'https://auth-staging.tampiloka.site';
+  const accessToken = 'test-token-in-memory';
+  const provisioningKey = 'test-provisioning-key';
+  const env = {
+    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
+    TAMPILOKA_IDENTITY_URL: stagingIssuer,
+    CLIENT_LANDING_PROVISIONING_KEY: provisioningKey,
+  };
+  const reports = [];
+  let signIns = 0;
+  let requests = 0;
+  const plan = await deployLanding({ dir: directory, org: organizationId, domain, preflight: true, json: true }, {
+    env,
+    report: message => reports.push(message),
+    async signIn(options) {
+      signIns++;
+      assert.equal(options.issuer, stagingIssuer);
+      return { token: accessToken, expiresAt: Date.now() + 900_000 };
+    },
+    async fetcher(url, options) {
+      requests++;
+      assert.equal(new URL(url).origin, stagingIssuer);
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.authorization === 'Bearer ' + accessToken, true);
+      assert.equal(options.headers['x-tampiloka-landing-key'] === provisioningKey, true);
+      return Response.json({
+        projectId, organizationId, origin, registered: false, serviceType: 'landing',
+        clientId: 'tampiloka-landing-' + projectId, redirectUri: origin + '/auth/callback',
+        serviceId: 'svc_landing_' + projectId,
+      });
+    },
+  });
+  assert.equal(signIns, 1);
+  assert.equal(requests, 1);
+  assert.equal(plan.preflight, true);
+  const output = JSON.stringify({ reports, plan, env });
+  assert.equal(output.includes(accessToken), false);
+});
+
 test('Cafe Worker routes the existing portal API to the configured backend with exact CORS', async (t) => {
   const { directory } = await project(t);
   const backend = 'https://pos.staging.example.test';
