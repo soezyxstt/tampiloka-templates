@@ -7,6 +7,7 @@ import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCO
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, planCafeContainer } from './cafe-container.mjs';
 import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
+import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const accountIdentifier = /^[a-f0-9]{32}$/i;
@@ -38,9 +39,7 @@ async function selectDomain(options, env, slug) {
   }
 }
 
-async function coreState(fetcher, plan, env, { site, outletId } = {}) {
-  const token = setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN');
-  const key = setting(env, 'CLIENT_LANDING_PROVISIONING_KEY');
+async function coreState(fetcher, plan, { token, key }, { site, outletId } = {}) {
   const path = `/v1/organizations/${encodeURIComponent(plan.organizationId)}/client-landings/${plan.projectId}`;
   const query = new URLSearchParams({
     origin: plan.origin,
@@ -62,7 +61,10 @@ async function coreState(fetcher, plan, env, { site, outletId } = {}) {
     body: body ? JSON.stringify(body) : undefined,
   }, 'Registrasi Core Identity');
   if (!response.ok) {
-    const error = new Error(`Registrasi Core Identity gagal (HTTP ${response.status}).`);
+    const detail = response.status === 403
+      ? ' Gunakan akun owner/admin organisasi tujuan dengan email terverifikasi.'
+      : '';
+    const error = new Error(`Registrasi Core Identity gagal (HTTP ${response.status}).` + detail);
     error.definitive = [400, 401, 403, 409, 413].includes(response.status);
     throw error;
   }
@@ -175,8 +177,10 @@ async function smokeIdentity(fetcher, plan) {
 }
 
 export async function deployLanding(options, {
-  env = process.env, fetcher = fetch, wait, infisical, report = (message) => stderr.write(message + '\n'),
+  env = process.env, fetcher = fetch, wait, infisical, signIn = signInDeployCli,
+  report = (message) => stderr.write(message + '\n'),
 } = {}) {
+  const { TAMPILOKA_IDENTITY_ADMIN_TOKEN: suppliedToken, ...providerEnv } = env;
   const directory = resolve(options.dir || process.cwd());
   if (options.preflight && options['dry-run']) throw new Error('Pilih --preflight atau --dry-run.');
   const project = await loadLanding(directory);
@@ -211,9 +215,22 @@ export async function deployLanding(options, {
       (containerOptions.some((key) => options[key]) && !options['cafe-source'])) {
     throw new Error('Opsi container hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
   }
+  let cliSession;
+  async function adminToken() {
+    if (suppliedToken) return suppliedToken;
+    if (!cliSession || cliSession.expiresAt - Date.now() < 30_000) {
+      report('Lanjutkan otorisasi Tampiloka staging di browser.');
+      cliSession = await signIn({ issuer, fetcher });
+    }
+    return cliSession.token;
+  }
+  const credentials = async () => ({
+    key: setting(providerEnv, 'CLIENT_LANDING_PROVISIONING_KEY'),
+    token: await adminToken(),
+  });
   if (options.preflight) {
     if (options['provision-turso']) throw new Error('Gunakan --dry-run untuk melihat rencana --provision-turso.');
-    const identity = await coreState(fetcher, plan, env);
+    const identity = await coreState(fetcher, plan, await credentials());
     return { ...plan, preflight: true, outletId: identity.outletId, registered: identity.registered };
   }
   let cafe = null;
@@ -257,21 +274,21 @@ export async function deployLanding(options, {
   });
 
   try {
-    const identity = await coreState(fetcher, plan, env);
+    const identity = await coreState(fetcher, plan, await credentials());
     if (cafe?.backend) await smokeCafe(fetcher, cafe.backend, plan, identity.outletId, cafe);
     const { route, previous } = await cloud.preflight();
     if (options.rollback) {
       if (!identity.registered || !route || !previous) throw new Error('Deploy staging sebelumnya belum tercatat.');
       const version = await cloud.previous(previous);
-      return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env, wait });
+      return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env: providerEnv, adminToken, wait });
     }
     let containerDeployed = false;
     if (container) {
-      const database = turso ? await provisionTurso(turso, plan, identity.outletId, env, { fetcher, run: infisical }) : {};
-      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, { ...env, ...database });
+      const database = turso ? await provisionTurso(turso, plan, identity.outletId, providerEnv, { fetcher, run: infisical }) : {};
+      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, { ...providerEnv, ...database });
       if (!await cloud.cafeContainerExists(container)) {
         report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
-        await deployCafeContainer(container, runtime, env);
+        await deployCafeContainer(container, runtime, providerEnv);
         containerDeployed = true;
       }
       await cloud.assertCafeContainerPrivate(container);
@@ -313,19 +330,19 @@ export async function deployLanding(options, {
 
       report('Daftarkan origin, outlet, layanan, dan callback di Core Identity.');
       let registered;
+      const authorization = await credentials();
       identityWriteUncertain = true;
       try {
-        registered = await coreState(fetcher, plan, env, { site, outletId: identity.outletId });
+        registered = await coreState(fetcher, plan, authorization, { site, outletId: identity.outletId });
       } catch (error) {
         if (error.definitive) identityWriteUncertain = false;
         throw error;
       }
 
-      await coreState(fetcher, plan, env).then((current) => {
-        if (!current.registered) throw new Error('Core belum mengonfirmasi registrasi landing.');
-      });
+      const current = await coreState(fetcher, plan, await credentials());
+      if (!current.registered) throw new Error('Core belum mengonfirmasi registrasi landing.');
       await smokeIdentity(fetcher, plan);
-      if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
+      if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, await adminToken(), backend);
       const cafeBackend = container ? (containerDeployed ? 'deployed' : 'reused') : 'connected';
       return { ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend }), verified: true };
     } catch (error) {
@@ -358,7 +375,7 @@ export async function deployLanding(options, {
   }
 }
 
-async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, wait }) {
+async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, adminToken, wait }) {
   const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   const portal = plan.serviceType === 'cafe' && configuredOrigin(setting(env, portalSetting), portalSetting);
   if (portal && (!version.configDigest || version.missingBackendRelease)) {
@@ -375,7 +392,7 @@ async function rollbackLanding({ cloud, version, previous, fetcher, plan, outlet
       const backend = await waitForCafeRelease(fetcher, plan.origin, plan, outletId, {
         release: version.backendRelease,
       }, wait);
-      await smokeStaff(fetcher, plan, outletId, portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
+      await smokeStaff(fetcher, plan, outletId, portal, await adminToken(), backend);
       if (backend.configDigest !== version.configDigest) throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
     }
     await smokeIdentity(fetcher, plan);
