@@ -75,7 +75,7 @@ async function projectFiles(directory) {
   return files;
 }
 
-export async function planCafeContainer(directory, options, plan) {
+export async function planCafeContainer(directory, options, plan, turso) {
   const source = resolve(options['cafe-source']);
   const selection = options['cafe-ref'] ?? 'HEAD';
   if (selection !== 'HEAD' && !commitHash.test(selection)) throw new Error('--cafe-ref harus SHA commit Git lengkap.');
@@ -100,8 +100,8 @@ export async function planCafeContainer(directory, options, plan) {
   const storage = provider.objectStorage;
   if (!['turso', 'postgresql'].includes(database)) throw new Error('Deploy container Cafe memerlukan Turso atau PostgreSQL.');
   if (!['s3', 'uploadthing'].includes(storage)) throw new Error('Object storage Cafe tidak dikenal.');
-  const initialize = Boolean(options['init-database']);
-  if (initialize && database !== 'turso') throw new Error('--init-database memerlukan database Turso staging kosong.');
+  const initialize = Boolean(options['init-database'] || turso);
+  if (initialize && database !== 'turso') throw new Error('Inisialisasi atau provisioning otomatis memerlukan database Turso staging.');
   const files = await projectFiles(directory);
   if (initialize && JSON.parse(files.get('content/menu.json')).sample !== false) {
     throw new Error('Verifikasi katalog klien dan tetapkan sample=false sebelum menggunakan --init-database.');
@@ -120,6 +120,7 @@ export async function planCafeContainer(directory, options, plan) {
     sourceCommit, packageRevision, database, storage, initialize,
     projectId: plan.projectId, origin: plan.origin, issuer: plan.issuer,
     organizationId: plan.organizationId, serviceId: plan.serviceId,
+    ...(turso && { turso: [turso.organization, turso.group, turso.name] }),
   }));
   for (const collection of [files, runtime]) {
     for (const [path, bytes] of collection) hash.update(JSON.stringify([path, bytes.length])).update(bytes);

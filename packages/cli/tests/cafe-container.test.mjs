@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { cafeRuntimeSettings, cafeWranglerConfig, planCafeContainer, stageCafeBuild } from '../src/landing/cafe-container.mjs';
 import { buildLanding, cafeConfigDigest, normalizeSite } from '../src/landing/config.mjs';
@@ -48,6 +49,45 @@ async function fixture(t) {
   git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Cafe source']);
   return { directory, project, source, put, commit: git(['rev-parse', 'HEAD']) };
 }
+
+test('normal CLI dry run plans named Turso without network, Infisical, or a project write', async (t) => {
+  const { project, source, put, commit } = await fixture(t);
+  await put(project, 'tampiloka.project.json', { projectId: plan.projectId, slug: 'kedai', template: 'cafe' });
+  await put(project, 'landing/site.json', { name: 'Kedai', outlets: [{ slug: 'garut', name: 'Garut' }] });
+  await put(project, 'landing/style.css', '');
+  const env = {
+    PATH: process.env.PATH,
+    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'staging.example.test',
+    TAMPILOKA_IDENTITY_URL: plan.issuer,
+    TAMPILOKA_STAGING_PORTAL_ORIGIN: 'https://portal.example.test',
+    TAMPILOKA_TURSO_ORG: 'fixture-company', TAMPILOKA_TURSO_GROUP: 'fixture-staging',
+    TAMPILOKA_TURSO_PLATFORM_TOKEN: 'fake-platform-secret',
+    TAMPILOKA_INFISICAL_ACCESS_TOKEN: 'fake.infisical.secret',
+    TURSO_AUTH_TOKEN: 'fake.sql.secret',
+  };
+  const options = {
+    dir: project, domain: 'kedai.staging.example.test', org: plan.organizationId,
+    'cafe-source': source, 'cafe-ref': commit, 'provision-turso': true, 'dry-run': true,
+  };
+  const dependencies = {
+    env, fetcher: () => assert.fail('dry run contacted a provider'),
+    infisical: () => assert.fail('dry run invoked Infisical'),
+  };
+  const result = await deployLanding(options, dependencies);
+  assert.match(result.tursoDatabaseName, /^tl-stg-kedai-[a-f0-9]{20}$/);
+  const bin = fileURLToPath(new URL('../bin/tampiloka.mjs', import.meta.url));
+  const stdout = execFileSync(process.execPath, [
+    bin, 'deploy', '--dir', project, '--domain', options.domain, '--org', plan.organizationId,
+    '--cafe-source', source, '--cafe-ref', commit, '--provision-turso', '--dry-run', '--yes', '--json',
+  ], { env, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(stdout), JSON.parse(JSON.stringify(result)));
+  for (const name of ['TAMPILOKA_TURSO_PLATFORM_TOKEN', 'TAMPILOKA_INFISICAL_ACCESS_TOKEN', 'TURSO_AUTH_TOKEN']) {
+    assert.equal(stdout.includes(env[name]), false);
+  }
+  await assert.rejects(readFile(join(project, '.tampiloka-deploy.lock')), { code: 'ENOENT' });
+  await put(project, 'config/storage.json', { database: 'postgresql', objectStorage: 's3' });
+  await assert.rejects(deployLanding(options, dependencies), /memerlukan database Turso staging/);
+});
 
 test('managed POS uses exact archived source, pinned runtime files, and only explicit client content', async (t) => {
   const { directory, project, source, put, commit } = await fixture(t);
