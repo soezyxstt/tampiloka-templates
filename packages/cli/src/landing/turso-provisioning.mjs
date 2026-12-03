@@ -31,19 +31,53 @@ export function planTursoDatabase(plan, env) {
   return { organization, group, name, binding };
 }
 
-function runInfisical(args, env, { input, collect = false } = {}) {
+const pipeToInfisical = `
+# Use a real anonymous pipe for /dev/stdin and keep the pipeline in its own job.
+set -m
+cancelled=0
+trap 'cancelled=1' TERM
+cat | "$@" &
+job=$!
+group=$(jobs -p %%)
+stop() {
+  trap '' TERM
+  if [[ -n "$group" ]]; then
+    kill -KILL -- "-$group" 2>/dev/null || :
+  else
+    kill -KILL -- "$job" 2>/dev/null || :
+  fi
+  wait "$job" 2>/dev/null || :
+  exit 124
+}
+trap stop TERM
+(( cancelled == 0 )) || stop
+wait "$job"
+`;
+
+export function runInfisical(args, env, { input, collect = false, timeout = 30_000 } = {}) {
   return new Promise((resolve, reject) => {
-    // cat supplies an OS pipe that the CLI can reopen through /dev/stdin.
-    const command = input === undefined ? 'infisical' : '/bin/sh';
-    const commandArgs = input === undefined ? args : ['-c', 'cat | "$@"', 'tampiloka-infisical', 'infisical', ...args];
+    const piped = input !== undefined;
+    const command = piped ? '/bin/bash' : 'infisical';
+    const commandArgs = piped ? ['-c', pipeToInfisical, 'tampiloka-infisical', 'infisical', ...args] : args;
     const child = spawn(command, commandArgs, {
-      env, stdio: [input === undefined ? 'ignore' : 'pipe', collect ? 'pipe' : 'ignore', 'ignore'],
-      signal: AbortSignal.timeout(30_000),
+      env, stdio: [piped ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', 'ignore'],
     });
     let output = '';
+    let timedOut = false;
+    let failed = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill(piped ? 'SIGTERM' : 'SIGKILL');
+    }, timeout);
     child.stdout?.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
-    child.on('error', reject);
-    child.on('close', (code) => code === 0 ? resolve(output) : reject(new Error('Infisical CLI gagal.')));
+    child.on('error', () => { failed = true; });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      // For stdin writes, the shell handles termination and waits for both pipeline children.
+      if (timedOut) reject(new Error('Waktu Infisical CLI habis. Periksa status operasi sebelum melanjutkan.'));
+      else if (failed || code !== 0) reject(new Error('Infisical CLI gagal.'));
+      else resolve(output);
+    });
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
@@ -61,7 +95,7 @@ function infisicalStore(env, run) {
     ...Object.fromEntries(inherited.filter((key) => env[key]).map((key) => [key, env[key]])),
     INFISICAL_TOKEN: token, INFISICAL_DISABLE_TELEMETRY: '1',
   };
-  const flags = ['--domain', domain, '--projectId', projectId, '--env', 'staging', '--path', path, '--silent'];
+  const flags = ['--domain', domain, '--projectId', projectId, '--env', 'staging', '--path', path, '--silent', '--log-level=error'];
   const exec = (subcommand, args, options) =>
     run(['secrets-manager', 'secrets', subcommand, ...flags, ...args], runtime, options);
   return {
@@ -115,7 +149,7 @@ function storedCredentials(raw) {
   return value;
 }
 
-async function api(fetcher, url, token, { method = 'GET', body, stage, missing = false }) {
+async function api(fetcher, url, token, { method = 'GET', body, stage, missing = false, mutation = false }) {
   let response;
   try {
     response = await fetcher(url, {
@@ -124,12 +158,14 @@ async function api(fetcher, url, token, { method = 'GET', body, stage, missing =
       ...(body && { body: JSON.stringify(body) }),
     });
   } catch {
-    throw new Error(`${stage} gagal terhubung atau hasilnya belum pasti.`);
+    throw Object.assign(new Error(`${stage} gagal terhubung atau hasilnya belum pasti.`), { uncertainWrite: mutation });
   }
   if (missing && response.status === 404) return null;
   if (!response.ok) throw new Error(`${stage} gagal (HTTP ${response.status}).`);
   const result = await response.json().catch(() => null);
-  if (!result || typeof result !== 'object') throw new Error(`${stage} mengembalikan respons tidak valid.`);
+  if (!result || typeof result !== 'object') {
+    throw Object.assign(new Error(`${stage} mengembalikan respons tidak valid.`), { uncertainWrite: mutation });
+  }
   return result;
 }
 
@@ -173,9 +209,11 @@ async function createState(store, key, value, stage) {
     await store.create(key, value);
   } catch {
     // A response can be lost after an atomic create commits.
-    const state = await store.read();
-    if (state[key] === value) return;
-    throw new Error(`${stage} gagal. Periksa folder Infisical staging sebelum mencoba lagi.`);
+    const state = await store.read().catch(() => null);
+    if (state?.[key] === value) return;
+    throw Object.assign(new Error(`${stage} gagal. Periksa folder Infisical staging sebelum mencoba lagi.`), {
+      uncertainWrite: state?.[key] === undefined,
+    });
   }
 }
 
@@ -208,7 +246,7 @@ async function provisionLocked(target, plan, outletId, env, platformToken, fetch
   } else {
     if (state[receiptKey] !== undefined) throw new Error('Database pada receipt Turso tidak ditemukan. Pulihkan target yang sudah tercatat.');
     const created = await api(fetcher, path, platformToken, {
-      method: 'POST', body: { name: target.name, group: target.group }, stage: 'Buat database Turso',
+      method: 'POST', body: { name: target.name, group: target.group }, stage: 'Buat database Turso', mutation: true,
     });
     const receipt = verifyDatabase(created.database, target, { created: true });
     await createState(store, receiptKey, databaseReceipt(binding, receipt), 'Simpan receipt Turso');
@@ -221,7 +259,7 @@ async function provisionLocked(target, plan, outletId, env, platformToken, fetch
   const expectedUrl = `libsql://${database.Hostname}`;
   if (url !== undefined && url !== expectedUrl) throw new Error('URL database Turso pada folder Infisical tidak cocok.');
   const sqlToken = authToken ?? (await api(fetcher, endpoint + '/auth/tokens?authorization=full-access', platformToken, {
-    method: 'POST', stage: 'Terbitkan token database Turso',
+    method: 'POST', stage: 'Terbitkan token database Turso', mutation: true,
   })).jwt;
   if (typeof sqlToken !== 'string' || !jwt.test(sqlToken)) throw new Error('Turso mengembalikan format token database yang tidak valid.');
   const values = { [urlKey]: expectedUrl, [tokenKey]: sqlToken };
@@ -241,10 +279,16 @@ export async function provisionTurso(target, plan, outletId, env, { fetcher = fe
   const state = await store.read();
   if (Object.hasOwn(state, leaseKey)) throw new Error(`Folder sedang ditahan oleh ${leaseKey}. Periksa pemilik dan waktu lock sebelum pemulihan.`);
   await createState(store, leaseKey, lease, `Ambil lock ${leaseKey}`);
+  let release = true;
   try {
     return await provisionLocked(target, plan, outletId, env, platformToken, fetcher, store);
+  } catch (error) {
+    // A killed client can leave a provider write in flight. Do not grant a second lease.
+    release = !error.uncertainWrite;
+    if (!release) throw new Error(`${error.message} ${leaseKey} dipertahankan sampai hasil operasi diperiksa.`);
+    throw error;
   } finally {
-    if ((await store.read())[leaseKey] === lease) {
+    if (release && (await store.read())[leaseKey] === lease) {
       try { await store.release(); } catch { throw new Error(`Lepaskan ${leaseKey} gagal. Periksa lock sebelum mencoba lagi.`); }
     }
   }

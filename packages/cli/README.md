@@ -161,7 +161,7 @@ dan POS. Hanya token SQL yang dikirim ke Container Cafe.
 Konfirmasikan instance HTTPS, UUID proyek, dan folder outlet staging dari
 pengaturan proyek Tampiloka. Tetapkan `TAMPILOKA_INFISICAL_DOMAIN`,
 `TAMPILOKA_INFISICAL_PROJECT_ID`, dan `TAMPILOKA_INFISICAL_CAFE_PATH`.
-Gunakan Infisical CLI 0.45.15 atau versi yang mendukung
+Gunakan Bash dan Infisical CLI 0.45.15 atau versi yang mendukung
 `secrets-manager secrets create --file /dev/stdin`. Sediakan access token
 machine identity **khusus Tampiloka** lewat environment
 `TAMPILOKA_INFISICAL_ACCESS_TOKEN`. Identity tersebut memerlukan baca nilai dan
@@ -189,13 +189,20 @@ dikonfirmasi, jalankan dengan variabel runtime deploy yang diperlukan di
 folder yang sama.
 
 ```sh
-INFISICAL_TOKEN="$TAMPILOKA_INFISICAL_ACCESS_TOKEN" infisical run \
-  --domain "$TAMPILOKA_INFISICAL_DOMAIN" --projectId "$TAMPILOKA_INFISICAL_PROJECT_ID" \
-  --env staging --path "$TAMPILOKA_INFISICAL_CAFE_PATH" \
-  --include-imports=false --secret-overriding=false --expand=false -- \
-  tampiloka deploy --dir ./kedai-senja --org org_contoh \
-    --domain kedai-senja.clients-staging.example.test --yes \
-    --cafe-source ../tampiloka-cafe --provision-turso
+(
+  set +x
+  unset DEBUG GODEBUG INFISICAL_DEBUG INFISICAL_LOG_LEVEL LOG_LEVEL LOG_FORMAT LOG_DESTINATION
+  unset NODE_DEBUG NODE_DEBUG_NATIVE NODE_OPTIONS
+  INFISICAL_TOKEN="$TAMPILOKA_INFISICAL_ACCESS_TOKEN" infisical run \
+    --silent --log-level=error --log-destination=stderr \
+    --domain "$TAMPILOKA_INFISICAL_DOMAIN" --projectId "$TAMPILOKA_INFISICAL_PROJECT_ID" \
+    --env staging --path "$TAMPILOKA_INFISICAL_CAFE_PATH" \
+    --include-imports=false --secret-overriding=false --expand=false -- \
+    env -u DEBUG -u NODE_DEBUG -u NODE_DEBUG_NATIVE -u NODE_OPTIONS \
+    tampiloka deploy --dir ./kedai-senja --org org_contoh \
+      --domain kedai-senja.clients-staging.example.test --yes \
+      --cafe-source ../tampiloka-cafe --provision-turso
+)
 ```
 
 CLI mengikat nama dan ID database Turso pada scope Identity dan Infisical.
@@ -205,10 +212,10 @@ keduanya ditulis bersama. CLI memakai kembali pasangan yang valid dan
 meneruskannya ke Container lewat pipe. Simpan kedua key tersebut untuk deploy
 ulang.
 
-Jika runner berhenti mendadak, periksa `TAMPILOKA_TURSO_PROVISION_LOCK` pada
+Jika runner berhenti mendadak atau hasil write provider belum pasti, periksa `TAMPILOKA_TURSO_PROVISION_LOCK` pada
 folder staging yang sama. Nilai Base64URL memuat ID operasi, waktu mulai UTC,
-nama runner, PID, dan nama database. Konfirmasikan bahwa operasi sudah
-berhenti, lalu hapus hanya key lock itu melalui Infisical CLI dan ulangi
+nama runner, PID, dan nama database. Konfirmasikan bahwa runner sudah berhenti
+dan hasil write provider sudah diketahui, lalu hapus hanya key lock itu melalui Infisical CLI dan ulangi
 perintah. Jangan hapus receipt atau kredensial untuk membuka lock. Lock lokal
 `.tampiloka-deploy.lock` mengikuti prosedur di atas.
 
