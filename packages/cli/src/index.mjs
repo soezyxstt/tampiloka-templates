@@ -15,7 +15,7 @@ import { deployLanding } from './landing/deploy.mjs';
 const VERSION = '1.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'init-database', 'provision-turso', 'native-pos', 'help', 'version']);
-const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','evidence']);
+const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','turso-generation','evidence']);
 const HELP = `Tampiloka ${VERSION}
 
 Usage:
@@ -34,6 +34,7 @@ Usage:
   --cafe-runtime-revision <id> Ganti ketika konfigurasi rahasia rilis berubah
   --init-database  Inisialisasi skema dan katalog pada Turso staging kosong
   --provision-turso  Buat database Turso staging khusus outlet dan simpan tokennya di Infisical
+  --turso-generation <outlet-id>:<id> Pilih generasi Turso tetap untuk provisioning Cafe Workers staging
   --native-pos    Izinkan POS native Tampiloka untuk proyek Cafe ini
   tampiloka adopt-turso --org <id> [--dir <path>] --domain <hostname> --evidence <file> --yes
                                             Pulihkan receipt Turso staging dari bukti deploy sebelumnya
@@ -113,9 +114,9 @@ export function parseArguments(argv) {
   if(positionals.length>(['create','presets'].includes(command)?1:0))throw new Error('Terlalu banyak argumen. Lihat --help.');
   const deployKeys = ['dir','domain','org','yes','json','help','version'];
   const allowed = {
-    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','native-pos','evidence'].includes(key))),
+    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','turso-generation','native-pos','evidence'].includes(key))),
     doctor: new Set(['dir','json','help','version']),
-    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','native-pos']),
+    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','turso-generation','native-pos']),
     'adopt-turso': new Set([...deployKeys, 'evidence']),
     rollback: new Set([...deployKeys,'landing-only']),
   }[command] ?? new Set(['template','json','help','version']);

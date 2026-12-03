@@ -262,6 +262,23 @@ keduanya ditulis bersama. CLI memakai kembali pasangan yang valid dan
 meneruskannya ke Container lewat pipe. Simpan kedua key tersebut untuk deploy
 ulang.
 
+Untuk provisioning Cafe Workers staging dengan nama database yang berbeda,
+tambahkan `--cafe-runtime workers --turso-generation <outlet-id>:<id>` ke
+perintah `deploy --provision-turso`. Ambil ID outlet Core dari
+`deploy --preflight`. ID generasi berisi 1–32 huruf kecil, angka, atau tanda
+hubung dan diawali huruf atau angka. Gunakan opsi dan scope Infisical yang
+sama untuk dry run, deploy, dan setiap percobaan ulang. Dry run menampilkan
+generasi, ID outlet, dan nama database yang akan dipakai.
+
+CLI membuat database generasi ini bila nama tujuan belum ada dan folder
+outlet belum memiliki receipt atau kredensial database. Percobaan ulang
+memakai receipt dan kredensial yang cocok dari folder dan lock yang sama.
+Untuk layanan atau Worker aktif, rilis Workers serta receipt dan
+kredensial database harus sudah cocok. Jika nama tujuan sudah ada tanpa
+receipt atau hasil pembuatan belum dapat dipastikan, hentikan dan periksa
+operasi yang sama sebelum mencoba lagi. Gunakan ID generasi yang sama pada
+percobaan ulang.
+
 Jika runner berhenti mendadak atau hasil write provider belum pasti, periksa `TAMPILOKA_TURSO_PROVISION_LOCK` pada
 folder staging yang sama. Nilai Base64URL memuat ID operasi, waktu mulai UTC,
 nama runner, PID, dan nama database. Konfirmasikan bahwa runner sudah berhenti

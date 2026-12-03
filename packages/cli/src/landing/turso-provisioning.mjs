@@ -28,13 +28,24 @@ function setting(env, name, pattern) {
   return value;
 }
 
-export function planTursoDatabase(plan, env) {
+export function planTursoDatabase(plan, env, selection) {
   const organization = setting(env, 'TAMPILOKA_TURSO_ORG', slug);
   const group = setting(env, 'TAMPILOKA_TURSO_GROUP', slug);
   const binding = [plan.environment, plan.issuer, plan.organizationId, plan.projectId, plan.serviceId, plan.primaryOutletSlug];
-  const suffix = createHash('sha256').update(JSON.stringify(binding)).digest('hex').slice(0, 20);
+  let nameBinding = binding;
+  let generation;
+  let outletId;
+  let scope;
+  if (selection !== undefined) {
+    const match = typeof selection === 'string' && /^(out_[a-zA-Z0-9_-]{1,96}):([a-z0-9][a-z0-9-]{0,31})$/.exec(selection);
+    if (!match || match[0] !== selection) throw new Error('--turso-generation harus <outlet-id>:<id> dengan ID generasi 1–32 huruf kecil, angka, atau tanda hubung.');
+    [, outletId, generation] = match;
+    scope = infisicalScope(env);
+    nameBinding = [...binding, outletId, organization, group, ...scope, generation];
+  }
+  const suffix = createHash('sha256').update(JSON.stringify(nameBinding)).digest('hex').slice(0, 20);
   const name = `tl-stg-${plan.slug.slice(0, 12).replace(/-+$/, '')}-${suffix}`;
-  return { organization, group, name, binding };
+  return { organization, group, name, binding, ...(generation && { generation, outletId, scope }) };
 }
 
 const pipeToInfisical = `
@@ -89,12 +100,17 @@ export function runInfisical(args, env, { input, collect = false, timeout = 30_0
   });
 }
 
-function infisicalStore(env, run) {
+function infisicalScope(env) {
   const domain = configuredOrigin(env.TAMPILOKA_INFISICAL_DOMAIN, 'TAMPILOKA_INFISICAL_DOMAIN');
   const projectId = setting(env, 'TAMPILOKA_INFISICAL_PROJECT_ID', uuid);
   const path = setting(env, 'TAMPILOKA_INFISICAL_CAFE_PATH', /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/);
+  return [domain, projectId, 'staging', path];
+}
+
+function infisicalStore(env, run) {
+  const scope = infisicalScope(env);
+  const [domain, projectId, , path] = scope;
   const token = setting(env, 'TAMPILOKA_INFISICAL_ACCESS_TOKEN', jwt);
-  const scope = [domain, projectId, 'staging', path];
   const inherited = ['PATH', 'HOME', 'LANG', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
     'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy'];
   const runtime = {
@@ -145,7 +161,19 @@ function databaseReceipt(binding, database) {
 }
 
 function databaseBinding(target, outletId, store) {
-  return [...target.binding, outletId, target.organization, target.group, target.name, ...store.scope];
+  const binding = [...target.binding, outletId, target.organization, target.group, target.name, ...store.scope];
+  if (target.generation) binding.push(target.generation);
+  return binding;
+}
+
+function checkReceipt(raw, binding) {
+  if (raw === undefined) return;
+  let receipt;
+  try { receipt = JSON.parse(Buffer.from(raw, 'base64url').toString()); } catch { /* report only the key */ }
+  if (typeof receipt?.id !== 'string' || !uuid.test(receipt.id) || !isTursoHostname(receipt.hostname) ||
+      databaseReceipt(binding, { DbId: receipt.id, Hostname: receipt.hostname }) !== raw) {
+    throw new Error('Receipt Turso tidak cocok dengan database, outlet, atau scope Infisical. Gunakan kembali pilihan generasi pada deploy awal.');
+  }
 }
 
 function databaseCollection(target) {
@@ -258,8 +286,9 @@ async function mintDatabaseToken(fetcher, endpoint, platformToken) {
   }
 }
 
-async function provisionLocked(target, plan, outletId, env, platformToken, fetcher, store) {
+async function provisionLocked(target, plan, outletId, env, platformToken, fetcher, store, lease, requireExisting) {
   const state = await store.read();
+  if (state[leaseKey] !== lease) throw new Error(`Folder tidak memiliki lock ${leaseKey} milik proses ini.`);
   const path = databaseCollection(target);
   const endpoint = `${path}/${target.name}`;
   const binding = databaseBinding(target, outletId, store);
@@ -273,23 +302,35 @@ async function provisionLocked(target, plan, outletId, env, platformToken, fetch
     if (env[key] !== undefined && env[key] !== credentials[key]) throw new Error(`Nilai runtime ${key} tidak cocok dengan folder Infisical tujuan.`);
   }
   if (authToken && !state[receiptKey]) throw new Error('Kredensial Turso tidak memiliki receipt provisioning.');
+  const existingReceipt = state[receiptKey];
+  checkReceipt(existingReceipt, binding);
+  if (requireExisting && (!existingReceipt || !authToken)) {
+    throw new Error('Worker aktif memerlukan receipt dan kredensial Turso yang sudah tersimpan untuk generasi ini.');
+  }
 
   const current = await api(fetcher, endpoint, platformToken, { stage: 'Periksa database Turso', missing: true });
   let database;
   if (current) {
-    if (!state[receiptKey]) {
+    if (!existingReceipt) {
       throw new Error('Database Turso dengan nama ini sudah ada tanpa receipt. Verifikasi kepemilikan sebelum memakai jalur database yang sudah disiapkan.');
     }
     database = verifyDatabase(current.database, target);
-    if (databaseReceipt(binding, database) !== state[receiptKey]) {
+    if (databaseReceipt(binding, database) !== existingReceipt) {
       throw new Error('Receipt Turso tidak cocok dengan database, outlet, atau scope Infisical.');
     }
   } else {
-    if (state[receiptKey] !== undefined) throw new Error('Database pada receipt Turso tidak ditemukan. Pulihkan target yang sudah tercatat.');
-    const created = await api(fetcher, path, platformToken, {
-      method: 'POST', body: { name: target.name, group: target.group }, stage: 'Buat database Turso', mutation: true,
-    });
-    const receipt = verifyDatabase(created.database, target, { created: true });
+    if (existingReceipt !== undefined) throw new Error('Database pada receipt Turso tidak ditemukan. Pulihkan target yang sudah tercatat.');
+    let receipt;
+    try {
+      const created = await api(fetcher, path, platformToken, {
+        method: 'POST', body: { name: target.name, group: target.group }, stage: 'Buat database Turso', mutation: true,
+      });
+      receipt = verifyDatabase(created.database, target, { created: true });
+    } catch (error) {
+      // For a selected generation, require reconciliation for every unproved create result.
+      if (target.generation) error.uncertainWrite = true;
+      throw error;
+    }
     await createState(store, receiptKey, databaseReceipt(binding, receipt), 'Simpan receipt Turso');
     database = verifyDatabase((await api(fetcher, endpoint, platformToken, { stage: 'Konfirmasi database Turso baru' })).database, target);
     if (database.DbId !== receipt.DbId || database.Hostname !== receipt.Hostname) {
@@ -304,7 +345,7 @@ async function provisionLocked(target, plan, outletId, env, platformToken, fetch
   // Store the pair in one key. Infisical CLI creates multiple input keys sequentially.
   if (!authToken) await createState(store, credentialsKey, pack(values), 'Simpan kredensial database Turso');
   await verifyCatalog(fetcher, database.Hostname, sqlToken, plan, outletId);
-  return values;
+  return { ...values, ...(target.generation && { tursoDatabaseId: database.DbId }) };
 }
 
 async function withProvisioningLease(target, store, operation) {
@@ -330,13 +371,20 @@ async function withProvisioningLease(target, store, operation) {
   }
 }
 
-export async function provisionTurso(target, plan, outletId, env, { fetcher = fetch, run = runInfisical } = {}) {
+export async function provisionTurso(target, plan, outletId, env, {
+  fetcher = fetch, run = runInfisical, requireExisting = false,
+} = {}) {
   const store = infisicalStore(env, run);
+  if (target.generation && (target.outletId !== outletId || !store.scope.every((value, index) => value === target.scope[index]))) {
+    throw new Error('Scope outlet Core atau Infisical berbeda dari rencana --turso-generation.');
+  }
   const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
-  return withProvisioningLease(target, store, () => provisionLocked(target, plan, outletId, env, platformToken, fetcher, store));
+  return withProvisioningLease(target, store, (lease) =>
+    provisionLocked(target, plan, outletId, env, platformToken, fetcher, store, lease, requireExisting));
 }
 
 export async function adoptTurso(target, plan, outletId, evidence, env, { fetcher = fetch, run = runInfisical } = {}) {
+  if (target.generation) throw new Error('adopt-turso hanya menerima target Turso standar.');
   const store = infisicalStore(env, run);
   const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
   const [infisicalDomain, infisicalProjectId, environment, infisicalPath] = store.scope;

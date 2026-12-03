@@ -60,11 +60,11 @@ function recoveryEvidence() {
   };
 }
 
-function fixture(secretPath = env.TAMPILOKA_INFISICAL_CAFE_PATH) {
+function fixture(secretPath = env.TAMPILOKA_INFISICAL_CAFE_PATH, selected = target) {
   const scopedEnv = { ...env, TAMPILOKA_INFISICAL_CAFE_PATH: secretPath };
   const state = new Map();
   const calls = [];
-  const f = { state, calls, database: null, createMetadata: meta, issuedTokens: 0 };
+  const f = { state, calls, database: null, createMetadata: meta, issuedTokens: 0, lookups: 0 };
   async function run(args, runtime, options = {}) {
     assert.equal(runtime.INFISICAL_TOKEN, env.TAMPILOKA_INFISICAL_ACCESS_TOKEN);
     assert.equal(runtime.TAMPILOKA_TURSO_PLATFORM_TOKEN, undefined);
@@ -121,29 +121,31 @@ function fixture(secretPath = env.TAMPILOKA_INFISICAL_CAFE_PATH) {
     assert.equal(url.hostname, 'api.turso.tech');
     assert.equal(init.headers.authorization, 'Bearer ' + env.TAMPILOKA_TURSO_PLATFORM_TOKEN);
     assert.ok(state.has(lease));
-    const collection = `/v1/organizations/${target.organization}/databases`;
+    const collection = `/v1/organizations/${selected.organization}/databases`;
     if (init.method === 'GET') {
-      assert.equal(url.pathname, collection + '/' + target.name);
+      f.lookups++;
+      assert.equal(url.pathname, collection + '/' + selected.name);
       if (f.database && f.failLookup) return new Response('fixture-platform-private', { status: 503 });
       return f.database ? Response.json({ database: f.database }) : new Response(null, { status: 404 });
     }
     if (url.pathname === collection) {
       calls.push('create-db');
-      assert.deepEqual(JSON.parse(init.body), { name: target.name, group: target.group });
+      assert.deepEqual(JSON.parse(init.body), { name: selected.name, group: selected.group });
       f.database = { ...f.createMetadata };
       if (f.loseCreate) throw new Error('lost response including fixture-platform-private');
+      if (f.createStatus) return new Response(null, { status: f.createStatus });
       const { group, ...created } = f.database;
       return Response.json({ database: { ...created, Hostname: f.createResponseHostname ?? created.Hostname } });
     }
-    assert.ok(url.pathname.endsWith('/' + target.name + '/auth/tokens'));
+    assert.ok(url.pathname.endsWith('/' + selected.name + '/auth/tokens'));
     assert.equal(url.searchParams.get('authorization'), 'full-access');
     calls.push('mint-sql');
     f.issuedTokens++;
     return f.mintResponse?.() ?? Response.json({ jwt: sqlToken });
   }
-  f.provision = (runtime = scopedEnv) => provisionTurso(target, plan, outletId, runtime, { fetcher, run });
+  f.provision = (runtime = scopedEnv) => provisionTurso(selected, plan, outletId, runtime, { fetcher, run });
   f.adopt = (evidence = recoveryEvidence(), runtime = scopedEnv) =>
-    adoptTurso(target, plan, outletId, evidence, runtime, { fetcher, run });
+    adoptTurso(selected, plan, outletId, evidence, runtime, { fetcher, run });
   f.deps = { fetcher, run };
   return f;
 }
@@ -174,6 +176,93 @@ test('provisions the provider regional hostname for HTTPS and libsql', async () 
   assert.equal((await f.provision()).TURSO_DATABASE_URL, expectedUrl);
   assert.equal((await f.provision()).TURSO_DATABASE_URL, expectedUrl);
   assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
+});
+
+const selectGeneration = (generation = '2') => planTursoDatabase(plan, env, `${outletId}:${generation}`);
+
+test('generation selects a stable database for the exact outlet and provider scope', () => {
+  const selected = selectGeneration();
+  assert.deepEqual(selectGeneration(), selected);
+  assert.notEqual(selected.name, target.name);
+  assert.notEqual(selected.name, selectGeneration('3').name);
+  for (const [key, value] of Object.entries({
+    organizationId: 'org_other', projectId: 'other-project', serviceId: 'other-service',
+    primaryOutletSlug: 'other-outlet', issuer: 'https://other.example.test',
+  })) {
+    assert.notEqual(planTursoDatabase({ ...plan, [key]: value }, env, `${outletId}:2`).name, selected.name, key);
+  }
+  for (const [key, value] of Object.entries({
+    TAMPILOKA_TURSO_ORG: 'other-org', TAMPILOKA_TURSO_GROUP: 'other-group',
+    TAMPILOKA_INFISICAL_CAFE_PATH: '/outlets/other',
+    TAMPILOKA_INFISICAL_PROJECT_ID: 'cf78566a-50ae-4d43-8c09-3167309d2234',
+  })) {
+    assert.notEqual(planTursoDatabase(plan, { ...env, [key]: value }, `${outletId}:2`).name, selected.name, key);
+  }
+  assert.notEqual(planTursoDatabase(plan, env, 'out_other:2').name, selected.name);
+  for (const selection of ['', '2', 'out_:2', 'out_garut:', 'out_garut:UPPER', 'out_garut:2\n']) {
+    assert.throws(() => planTursoDatabase(plan, env, selection), /--turso-generation harus/);
+  }
+});
+
+test('a generated receipt can only be reused with its exact selector and cannot overwrite credentials', async () => {
+  const selected = selectGeneration();
+  const f = fixture(env.TAMPILOKA_INFISICAL_CAFE_PATH, selected);
+  f.createMetadata = { ...regionalMeta, Name: selected.name, Hostname: regionalMeta.Hostname.replace(target.name, selected.name) };
+  const provision = (selection, options = {}, envOverride = env, id = outletId) =>
+    provisionTurso(selection, plan, id, envOverride, { ...f.deps, ...options });
+  await assert.rejects(provision(selected, { requireExisting: true }), /Worker aktif memerlukan receipt/);
+  await assert.rejects(provision(selected, {}, env, 'out_other'), /berbeda dari rencana/);
+  assert.equal(f.state.size, 0);
+  assert.equal(f.lookups, 0);
+  const generated = await f.provision();
+  assert.equal(generated.tursoDatabaseId, f.createMetadata.DbId);
+  assert.equal(generated.TURSO_DATABASE_URL, 'libsql://' + f.createMetadata.Hostname);
+  const saved = [...f.state];
+  const receiptValue = JSON.parse(Buffer.from(f.state.get(receipt), 'base64url').toString());
+  assert.deepEqual(receiptValue.binding, [...selected.binding, outletId, selected.organization, selected.group,
+    selected.name, ...selected.scope, selected.generation]);
+  const lookups = f.lookups;
+  for (const selection of [target, selectGeneration('3')]) {
+    await assert.rejects(provision(selection), /Receipt Turso tidak cocok/);
+    assert.deepEqual([...f.state], saved);
+  }
+  assert.equal(f.lookups, lookups);
+  await assert.rejects(f.adopt(), /adopt-turso hanya menerima target Turso standar/);
+  assert.deepEqual(await provision(selectGeneration(), { requireExisting: true }), generated);
+  assert.deepEqual([...f.state].sort(), saved.sort());
+  assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
+});
+
+test('blocks a new generation when the outlet already holds a different receipt or separate credentials', async () => {
+  const f = fixture();
+  const selected = selectGeneration();
+  await f.provision();
+  const saved = [...f.state];
+  const lookups = f.lookups;
+  const provision = () => provisionTurso(selected, plan, outletId, env, f.deps);
+  await assert.rejects(provision(), /Receipt Turso tidak cocok/);
+  assert.deepEqual([...f.state], saved);
+  f.state.clear();
+  f.state.set('TURSO_DATABASE_URL', 'libsql://other.turso.io');
+  await assert.rejects(provision(), /kredensial Turso yang disiapkan terpisah/);
+  assert.deepEqual([...f.state], [['TURSO_DATABASE_URL', 'libsql://other.turso.io']]);
+  assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
+  assert.equal(f.lookups, lookups);
+});
+
+test('does not choose another generation after an uncertain create or adopt its unreceipted name', async () => {
+  const selected = selectGeneration();
+  const f = fixture(env.TAMPILOKA_INFISICAL_CAFE_PATH, selected);
+  f.createMetadata = { ...regionalMeta, Name: selected.name, Hostname: regionalMeta.Hostname.replace(target.name, selected.name) };
+  f.createStatus = 503;
+  await assert.rejects(f.provision(), /HTTP 503.*TAMPILOKA_TURSO_PROVISION_LOCK dipertahankan/);
+  for (const selection of [selected, selectGeneration('3'), target]) {
+    await assert.rejects(provisionTurso(selection, plan, outletId, env, f.deps), /Folder sedang ditahan/);
+  }
+  f.state.delete(lease); // Operator has verified the provider request settled.
+  await assert.rejects(f.provision(), /sudah ada tanpa receipt/);
+  assert.deepEqual(f.calls, ['create-db']);
+  assert.equal(f.state.size, 0);
 });
 
 test('rejects unsafe Turso authorities before writing a receipt or minting', async () => {

@@ -196,6 +196,11 @@ export async function deployLanding(options, {
   if (options.adoptTurso && (!options.evidence || !options.domain || !options.yes)) {
     throw new Error('Gunakan adopt-turso dengan --evidence <file>, --domain <hostname>, dan --yes.');
   }
+  const generation = options['turso-generation'];
+  if (generation !== undefined && (options.adoptTurso || options.rollback || options.preflight ||
+      !options['provision-turso'] || options['cafe-runtime'] !== 'workers')) {
+    throw new Error('--turso-generation memerlukan deploy dengan --provision-turso dan --cafe-runtime workers.');
+  }
   if (options.preflight && options['dry-run']) throw new Error('Pilih --preflight atau --dry-run.');
   const project = await loadLanding(directory);
   const { projectId, slug, site } = project;
@@ -272,7 +277,7 @@ export async function deployLanding(options, {
   }
   let cafe = null;
   let managedCafe = null;
-  const turso = options['provision-turso'] ? planTursoDatabase(plan, env) : null;
+  const turso = options['provision-turso'] ? planTursoDatabase(plan, env, generation) : null;
   const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   if (serviceType === 'cafe' && !options.rollback) {
     const portal = configuredOrigin(setting(env, portalSetting), portalSetting);
@@ -297,6 +302,7 @@ export async function deployLanding(options, {
     cafeSourceCommit: managedCafe.sourceCommit, cafeRelease: managedCafe.release, cafeWorker: managedCafe.worker,
     ...(managedCafe.workers && { cafeRuntime: 'workers' }),
     ...(turso && { tursoDatabaseName: turso.name }),
+    ...(turso?.generation && { tursoDatabaseGeneration: turso.generation, outletId: turso.outletId }),
   } : {};
   if (plan.dryRun) return { ...plan, ...backendReport, build: build.digest };
 
@@ -312,6 +318,9 @@ export async function deployLanding(options, {
 
   try {
     const identity = await coreState(fetcher, plan, await credentials());
+    if (turso?.generation && identity.outletId !== turso.outletId) {
+      throw new Error('ID outlet Core berbeda dari rencana --turso-generation.');
+    }
     if (cafe?.backend) await smokeCafe(fetcher, cafe.backend, plan, identity.outletId, cafe);
     const { route, previous } = await cloud.preflight();
     if (options.rollback) {
@@ -320,7 +329,14 @@ export async function deployLanding(options, {
       return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env: providerEnv, adminToken, wait });
     }
     let managedCafeDeployed = false;
+    let tursoDatabaseId;
     if (managedCafe) {
+      const active = Boolean(identity.registered || route || previous);
+      if (turso?.generation && active && (
+        previous?.backendRelease !== managedCafe.release || previous.backendEntrypoint !== CAFE_WORKERS_ENTRYPOINT
+      )) {
+        throw new Error('--turso-generation tidak dapat mengganti database pada layanan atau Worker aktif.');
+      }
       const receipt = managedCafe.workers ? cafeWorkerReceipt(accountId, managedCafe.release, env) : null;
       const reuse = await cloud.cafeBackendExists(managedCafe, await receipt?.read());
       if (reuse) await cloud.assertCafeBackendPrivate(managedCafe);
@@ -328,7 +344,12 @@ export async function deployLanding(options, {
         await cloud.assertCafeBackendRoutesClear(managedCafe);
         await receipt.prepare();
       }
-      const database = turso ? await provisionTurso(turso, plan, identity.outletId, providerEnv, { fetcher, run: infisical }) : {};
+      const { tursoDatabaseId: databaseId, ...database } = turso
+        ? await provisionTurso(turso, plan, identity.outletId, providerEnv, {
+          fetcher, run: infisical, requireExisting: Boolean(turso.generation && (active || reuse)),
+        })
+        : {};
+      tursoDatabaseId = databaseId;
       const runtime = cafeRuntimeSettings(managedCafe, plan, identity.outletId, { ...providerEnv, ...database });
       if (!reuse) {
         if (receipt) {
@@ -403,7 +424,10 @@ export async function deployLanding(options, {
       await smokeIdentity(fetcher, plan);
       if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, await adminToken(), backend);
       const cafeBackend = managedCafe ? (managedCafeDeployed ? 'deployed' : 'reused') : 'connected';
-      return { ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend }), verified: true };
+      return {
+        ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId,
+        ...(tursoDatabaseId && { tursoDatabaseId }), ...(cafe && { cafeBackend }), verified: true,
+      };
     } catch (error) {
       const cleanupFailed = [];
       let restored = false;

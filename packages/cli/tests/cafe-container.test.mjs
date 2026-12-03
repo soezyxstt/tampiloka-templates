@@ -81,6 +81,9 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
     TAMPILOKA_IDENTITY_URL: plan.issuer,
     TAMPILOKA_STAGING_PORTAL_ORIGIN: 'https://portal.example.test',
     TAMPILOKA_TURSO_ORG: 'fixture-company', TAMPILOKA_TURSO_GROUP: 'fixture-staging',
+    TAMPILOKA_INFISICAL_DOMAIN: 'https://vault.example.test',
+    TAMPILOKA_INFISICAL_PROJECT_ID: 'dbc021cf-7b12-4bb4-ad3c-8518ac0e1b4d',
+    TAMPILOKA_INFISICAL_CAFE_PATH: '/clients/kedai/garut/secrets',
     TAMPILOKA_TURSO_PLATFORM_TOKEN: 'fake-platform-secret',
     TAMPILOKA_INFISICAL_ACCESS_TOKEN: 'fake.infisical.secret',
     TURSO_AUTH_TOKEN: 'fake.sql.secret',
@@ -112,6 +115,62 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
   assert.equal(workers.tursoDatabaseName, result.tursoDatabaseName);
   assert.deepEqual(JSON.parse(execFileSync(process.execPath, [...args, '--cafe-runtime', 'workers'], { env, encoding: 'utf8' })),
     JSON.parse(JSON.stringify(workers)));
+  const selection = 'out_test:2';
+  const generatedOptions = { ...options, 'cafe-runtime': 'workers', 'turso-generation': selection };
+  const generated = await deployLanding(generatedOptions, dependencies);
+  assert.equal(generated.outletId, 'out_test');
+  assert.equal(generated.tursoDatabaseGeneration, '2');
+  for (const key of ['build', 'cafeRelease', 'cafeWorker', 'tursoDatabaseName']) assert.notEqual(generated[key], workers[key], key);
+  assert.equal(generated.worker, workers.worker);
+  const generatedArgs = [...args, '--cafe-runtime', 'workers', '--turso-generation', selection];
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, generatedArgs, { env, encoding: 'utf8' })), generated);
+  assert.deepEqual(await deployLanding(generatedOptions, dependencies), generated);
+  await assert.rejects(deployLanding({ ...generatedOptions, 'provision-turso': false }, dependencies), /memerlukan deploy dengan --provision-turso/);
+  await assert.rejects(deployLanding({ ...generatedOptions, 'cafe-runtime': 'containers' }, dependencies), /--cafe-runtime workers/);
+  for (const command of ['create', 'rollback', 'adopt-turso']) {
+    assert.throws(() => parseArguments([command, '--turso-generation', selection]), /tidak berlaku/);
+  }
+
+  const liveOptions = { ...generatedOptions, 'dry-run': false, yes: true };
+  const zone = '2'.repeat(32);
+  const account = '1'.repeat(32);
+  const liveEnv = { ...env, CLOUDFLARE_ACCOUNT_ID: account, TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: zone,
+    CLOUDFLARE_API_TOKEN: 'fixture-cloudflare', CLIENT_LANDING_PROVISIONING_KEY: 'fixture-key',
+    TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'fixture-identity' };
+  let liveOutletId = 'out_other';
+  let registered = true;
+  let cloudReads = 0;
+  const fetcher = async (url, init) => {
+    assert.equal(init.method, 'GET');
+    const { origin, pathname } = new URL(url);
+    if (origin === plan.issuer) return Response.json({ ...generated, outletId: liveOutletId, registered });
+    assert.equal(origin, 'https://api.cloudflare.com');
+    cloudReads++;
+    const base = '/client/v4';
+    const success = (result) => Response.json({ success: true, result });
+    if (pathname === `${base}/zones/${zone}`) {
+      return success({ id: zone, name: 'example.test', status: 'active', account: { id: account } });
+    }
+    if (pathname.endsWith('/domains') || pathname.endsWith('/dns_records')) return success([]);
+    const landing = `${base}/accounts/${account}/workers/scripts/${generated.worker}`;
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    if (pathname === landing + '/deployments') return success({ deployments: registered ? [] : [
+      { id, versions: [{ version_id: id, percentage: 100 }] },
+    ] });
+    if (pathname === landing + '/versions/' + id) return success({ id, annotations: {
+      'workers/tag': workers.build,
+      'workers/message': `Tampiloka landing ${generated.projectId} ${generated.domain} config-sha256=${'a'.repeat(64)} backend-release=${workers.cafeRelease}`,
+    }, resources: { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: workers.cafeWorker, entrypoint: 'CafeBackend' }] } });
+    assert.fail(`Unexpected provider read: ${pathname}`);
+  };
+  const live = () => deployLanding(liveOptions, { ...dependencies, env: liveEnv, fetcher });
+  await assert.rejects(live(), /ID outlet Core berbeda/);
+  assert.equal(cloudReads, 0);
+  liveOutletId = 'out_test';
+  await assert.rejects(live(), /tidak dapat mengganti database/);
+  registered = false;
+  await assert.rejects(live(), /tidak dapat mengganti database/);
+
   assert.equal(parseArguments(['deploy', '--cafe-runtime', 'workers']).options['cafe-runtime'], 'workers');
   await assert.rejects(deployLanding({ ...options, 'cafe-source': undefined, 'cafe-runtime': 'workers' }, dependencies), /--cafe-source/);
   await assert.rejects(deployLanding({ ...options, 'cafe-runtime': 'unknown' }, dependencies), /containers atau workers/);
