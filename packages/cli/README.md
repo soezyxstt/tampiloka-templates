@@ -269,11 +269,70 @@ dan hasil write provider sudah diketahui, lalu hapus hanya key lock itu melalui 
 perintah. Jangan hapus receipt atau kredensial untuk membuka lock. Lock lokal
 `.tampiloka-deploy.lock` mengikuti prosedur di atas.
 
-Jika Turso membuat database sebelum CLI sempat menyimpan receipt, deploy akan
-berhenti saat menemukan nama tersebut. Periksa riwayat dan ID database di
-Turso. Setelah kepemilikan diverifikasi, database itu dapat dipakai melalui
-jalur database yang disiapkan terpisah. Jika receipt sudah tersimpan dan
-operasi terakhir hanya membaca status, ulangi perintah yang sama.
+Jika deploy staging terisolasi membuat database lalu berhenti sebelum menulis
+receipt, cocokkan catatan HTTP 404 persis sebelum deploy dengan catatan HTTP 200
+persis sesudahnya untuk database yang sama. Catat UUID dan hostname dari
+respons sesudah deploy. Pastikan kedua pemeriksaan menunjukkan folder outlet
+tanpa key provisioning maupun kredensial SQL dan pastikan tidak ada runner
+atau penulis lain yang dapat membuat database atau meminta token. Tinjau log
+dan urutan operasi pada revisi CLI yang dijalankan untuk memastikan kegagalan
+terjadi sebelum penyimpanan receipt dan sebelum permintaan token pertama.
+Simpan catatan asli bersama berkas bukti operator. Jika asal database atau
+status penerbitan token belum pasti, hentikan pemulihan receipt.
+
+Buat berkas JSON privat seperti contoh berikut. Nilai `isolatedPreReceiptFailure`
+adalah konfirmasi operator atas rangkaian bukti tersebut. Isi scope Identity
+dengan hasil preflight Core dan scope Infisical dengan folder staging yang
+dipakai saat deploy. Daftar `provisioningKeys` mencakup lock, receipt,
+kredensial terkelola, serta `TURSO_DATABASE_URL` dan `TURSO_AUTH_TOKEN`.
+Berkas bukti hanya memuat metadata.
+
+```json
+{
+  "version": 1,
+  "isolatedPreReceiptFailure": true,
+  "before": { "http": 404, "provisioningKeys": [] },
+  "after": { "http": 200, "provisioningKeys": [] },
+  "binding": {
+    "environment": "staging",
+    "origin": "https://kedai-senja.clients-staging.example.test",
+    "issuer": "https://auth-staging.tampiloka.site",
+    "organizationId": "org_contoh",
+    "projectId": "<ID proyek dari preflight>",
+    "serviceId": "<ID layanan dari preflight>",
+    "outletSlug": "utama",
+    "outletId": "<ID outlet dari preflight>",
+    "infisicalDomain": "https://app.infisical.com",
+    "infisicalProjectId": "<UUID proyek Infisical>",
+    "infisicalPath": "/clients/kedai-senja/utama/secrets"
+  },
+  "database": {
+    "organization": "tampiloka",
+    "group": "staging",
+    "name": "<nama database dari rencana deploy>",
+    "id": "<UUID database dari respons Turso setelah deploy>",
+    "hostname": "<hostname DNS dari respons Turso setelah deploy>"
+  }
+}
+```
+
+Dalam runtime Infisical staging yang sama, gunakan perintah berikut dengan
+akun owner atau admin organisasi yang sama. Nonaktifkan pelacakan shell
+seperti pada contoh deploy di atas.
+
+```sh
+tampiloka adopt-turso --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --evidence /path/to/turso-evidence.json --yes
+```
+
+CLI memeriksa binding Core dan mengambil lease Infisical. Di bawah lease, CLI
+mencocokkan UUID, nama, grup, hostname, dan status akses Turso terkini dengan
+target dan bukti, lalu membuat receipt standar di folder yang masih kosong
+dari state provisioning. Operasi ini hanya menyimpan receipt. Setelah sukses,
+ulang perintah deploy semula dengan `--provision-turso`. Deploy memeriksa
+kembali identitas database dari receipt sebelum menerbitkan dan menyimpan
+token SQL. Jika receipt sudah tersimpan dan operasi terakhir hanya membaca
+status, ulangi perintah deploy yang sama.
 
 Setelah permintaan penerbitan token dikirim, respons gagal (termasuk HTTP
 502, 503, atau 504) atau respons sukses tanpa JWT yang valid membuat CLI

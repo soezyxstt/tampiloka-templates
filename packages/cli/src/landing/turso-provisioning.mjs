@@ -12,7 +12,13 @@ const stateKeys = new Set([leaseKey, receiptKey, credentialsKey, urlKey, tokenKe
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const slug = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const jwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
-const tursoHostname = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.turso\.io$/;
+const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isTursoHostname(value) {
+  // Validate the raw authority before constructing either the HTTPS or libsql URL.
+  return typeof value === 'string' && value.length <= 253 && value.endsWith('.turso.io') &&
+    value.split('.').every((label) => dnsLabel.test(label));
+}
 
 function setting(env, name, pattern) {
   const value = env[name];
@@ -138,6 +144,14 @@ function databaseReceipt(binding, database) {
   return pack({ version: 1, binding, id: database.DbId, hostname: database.Hostname });
 }
 
+function databaseBinding(target, outletId, store) {
+  return [...target.binding, outletId, target.organization, target.group, target.name, ...store.scope];
+}
+
+function databaseCollection(target) {
+  return `https://api.turso.tech/v1/organizations/${target.organization}/databases`;
+}
+
 function isDatabaseJwt(value) {
   if (typeof value !== 'string' || !jwt.test(value)) return false;
   try {
@@ -182,8 +196,8 @@ async function api(fetcher, url, token, { method = 'GET', body, stage, missing =
 }
 
 function verifyDatabase(database, { name, group }, { created = false } = {}) {
-  if (database?.Name !== name || !uuid.test(database.DbId) ||
-      !tursoHostname.test(database.Hostname) ||
+  if (database?.Name !== name || typeof database.DbId !== 'string' || !uuid.test(database.DbId) ||
+      !isTursoHostname(database.Hostname) ||
       (!created && (database.group !== group || database.block_reads || database.block_writes))) {
     throw new Error('Identitas database Turso, grup, atau hostname tidak cocok.');
   }
@@ -246,9 +260,9 @@ async function mintDatabaseToken(fetcher, endpoint, platformToken) {
 
 async function provisionLocked(target, plan, outletId, env, platformToken, fetcher, store) {
   const state = await store.read();
-  const path = `https://api.turso.tech/v1/organizations/${target.organization}/databases`;
+  const path = databaseCollection(target);
   const endpoint = `${path}/${target.name}`;
-  const binding = [...target.binding, outletId, target.organization, target.group, target.name, ...store.scope];
+  const binding = databaseBinding(target, outletId, store);
   if (state[urlKey] !== undefined || state[tokenKey] !== undefined) {
     throw new Error('Folder berisi kredensial Turso yang disiapkan terpisah. Gunakan deploy tanpa --provision-turso.');
   }
@@ -293,9 +307,7 @@ async function provisionLocked(target, plan, outletId, env, platformToken, fetch
   return values;
 }
 
-export async function provisionTurso(target, plan, outletId, env, { fetcher = fetch, run = runInfisical } = {}) {
-  const store = infisicalStore(env, run);
-  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
+async function withProvisioningLease(target, store, operation) {
   const lease = pack({
     id: randomUUID(), createdAt: new Date().toISOString(), database: target.name,
     runner: runnerHostname(), pid: process.pid,
@@ -305,7 +317,7 @@ export async function provisionTurso(target, plan, outletId, env, { fetcher = fe
   await createState(store, leaseKey, lease, `Ambil lock ${leaseKey}`);
   let release = true;
   try {
-    return await provisionLocked(target, plan, outletId, env, platformToken, fetcher, store);
+    return await operation(lease);
   } catch (error) {
     // A killed client can leave a provider write in flight. Do not grant a second lease.
     release = !error.uncertainWrite;
@@ -316,4 +328,49 @@ export async function provisionTurso(target, plan, outletId, env, { fetcher = fe
       try { await store.release(); } catch { throw new Error(`Lepaskan ${leaseKey} gagal. Periksa lock sebelum mencoba lagi.`); }
     }
   }
+}
+
+export async function provisionTurso(target, plan, outletId, env, { fetcher = fetch, run = runInfisical } = {}) {
+  const store = infisicalStore(env, run);
+  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
+  return withProvisioningLease(target, store, () => provisionLocked(target, plan, outletId, env, platformToken, fetcher, store));
+}
+
+export async function adoptTurso(target, plan, outletId, evidence, env, { fetcher = fetch, run = runInfisical } = {}) {
+  const store = infisicalStore(env, run);
+  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
+  const [infisicalDomain, infisicalProjectId, environment, infisicalPath] = store.scope;
+  const expected = {
+    environment, origin: plan.origin, issuer: plan.issuer, organizationId: plan.organizationId,
+    projectId: plan.projectId, serviceId: plan.serviceId, outletSlug: plan.primaryOutletSlug, outletId,
+    infisicalDomain, infisicalProjectId, infisicalPath,
+  };
+  const { id, hostname, organization, group, name } = evidence?.database ?? {};
+  if (plan.environment !== environment || evidence?.version !== 1 || evidence.isolatedPreReceiptFailure !== true ||
+      evidence.before?.http !== 404 || evidence.after?.http !== 200 ||
+      ![evidence.before, evidence.after].every(({ provisioningKeys }) => Array.isArray(provisioningKeys) && !provisioningKeys.length) ||
+      !Object.entries(expected).every(([key, value]) => typeof value === 'string' && value && evidence.binding?.[key] === value) ||
+      organization !== target.organization || group !== target.group || name !== target.name ||
+      typeof id !== 'string' || !uuid.test(id) || !isTursoHostname(hostname)) {
+    throw new Error('Bukti pemulihan Turso tidak cocok dengan database, proyek, outlet, atau scope Infisical.');
+  }
+  if (env[urlKey] !== undefined || env[tokenKey] !== undefined) {
+    throw new Error('Pemulihan receipt Turso memerlukan runtime tanpa kredensial SQL terpisah.');
+  }
+  return withProvisioningLease(target, store, async (lease) => {
+    const state = await store.read();
+    if (state[leaseKey] !== lease || [receiptKey, credentialsKey, urlKey, tokenKey].some((key) => Object.hasOwn(state, key))) {
+      throw new Error('Pemulihan receipt Turso memerlukan lock milik proses ini dan folder tanpa receipt atau kredensial SQL.');
+    }
+    const current = await api(fetcher, `${databaseCollection(target)}/${target.name}`, platformToken, {
+      stage: 'Konfirmasi database untuk pemulihan Turso', missing: true,
+    });
+    if (!current) throw new Error('Database untuk pemulihan Turso tidak ditemukan.');
+    const database = verifyDatabase(current.database, target);
+    if (database.DbId !== id || database.Hostname !== hostname || database.block_reads !== false || database.block_writes !== false) {
+      throw new Error('Metadata database Turso saat ini berbeda dari bukti pemulihan.');
+    }
+    await createState(store, receiptKey, databaseReceipt(databaseBinding(target, outletId, store), database), 'Simpan receipt Turso');
+    return { tursoDatabaseName: target.name, tursoDatabaseId: id };
+  });
 }

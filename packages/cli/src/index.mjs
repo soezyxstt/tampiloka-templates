@@ -15,7 +15,7 @@ import { deployLanding } from './landing/deploy.mjs';
 const VERSION = '1.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'init-database', 'provision-turso', 'native-pos', 'help', 'version']);
-const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime']);
+const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','evidence']);
 const HELP = `Tampiloka ${VERSION}
 
 Usage:
@@ -35,6 +35,8 @@ Usage:
   --init-database  Inisialisasi skema dan katalog pada Turso staging kosong
   --provision-turso  Buat database Turso staging khusus outlet dan simpan tokennya di Infisical
   --native-pos    Izinkan POS native Tampiloka untuk proyek Cafe ini
+  tampiloka adopt-turso --org <id> [--dir <path>] --domain <hostname> --evidence <file> --yes
+                                            Pulihkan receipt Turso staging dari bukti deploy sebelumnya
   tampiloka rollback --org <id> [--dir <path>] [--domain <hostname>] [--yes]
                                             Kembalikan versi landing staging sebelumnya
 
@@ -107,13 +109,14 @@ export function parseArguments(argv) {
     options.template = 'cafe';
     if (!options.modules) options.preset ??= 'menu-order-cashier';
   }
-  if(!['create','list','presets','doctor','deploy','rollback','help'].includes(command))throw new Error(`Perintah tidak dikenal: ${command}.`);
+  if(!['create','list','presets','doctor','deploy','adopt-turso','rollback','help'].includes(command))throw new Error(`Perintah tidak dikenal: ${command}.`);
   if(positionals.length>(['create','presets'].includes(command)?1:0))throw new Error('Terlalu banyak argumen. Lihat --help.');
   const deployKeys = ['dir','domain','org','yes','json','help','version'];
   const allowed = {
-    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','native-pos'].includes(key))),
+    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','native-pos','evidence'].includes(key))),
     doctor: new Set(['dir','json','help','version']),
     deploy: new Set([...deployKeys,'dry-run','landing-only','preflight','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','native-pos']),
+    'adopt-turso': new Set([...deployKeys, 'evidence']),
     rollback: new Set([...deployKeys,'landing-only']),
   }[command] ?? new Set(['template','json','help','version']);
   for(const key of Object.keys(options))if(!allowed.has(key))throw new Error(`--${key} tidak berlaku untuk ${command}.`);
@@ -512,6 +515,11 @@ export async function main(argv) {
   const {command,target,options}=parseArguments(argv);
   if(options.version){stdout.write(`${VERSION}\n`);return;}
   if(options.help||command==='help'){stdout.write(HELP);return;}
+  if (command === 'adopt-turso') {
+    const result = await deployLanding({ ...options, adoptTurso: true }, options.json ? { report: () => {} } : undefined);
+    emit(options, result, `Receipt Turso staging tersimpan untuk ${result.tursoDatabaseName} · outlet ${result.outletId}`);
+    return result;
+  }
   if (command === 'deploy' || command === 'rollback') {
     const result = await deployLanding({ ...options, rollback: command === 'rollback' }, options.json ? { report: () => {} } : undefined);
     const message = result.preflight

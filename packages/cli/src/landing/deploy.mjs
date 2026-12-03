@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, rmdir } from 'node:fs/promises';
+import { mkdir, readFile, rmdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
@@ -7,7 +7,7 @@ import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCO
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
 import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerReceipt, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
-import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
+import { adoptTurso, planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
 import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -16,6 +16,15 @@ const accountIdentifier = /^[a-f0-9]{32}$/i;
 function setting(env, name) {
   if (!env[name]) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
   return env[name];
+}
+
+async function acquireDeployLock(directory) {
+  const lock = join(directory, '.tampiloka-deploy.lock');
+  await mkdir(lock).catch((error) => {
+    if (error.code === 'EEXIST') throw new Error('Deploy lokal sedang berjalan atau lock tertinggal dari proses yang berhenti.');
+    throw error;
+  });
+  return lock;
 }
 
 async function selectDomain(options, env, slug) {
@@ -184,6 +193,9 @@ export async function deployLanding(options, {
 } = {}) {
   const { TAMPILOKA_IDENTITY_ADMIN_TOKEN: suppliedToken, ...providerEnv } = env;
   const directory = resolve(options.dir || process.cwd());
+  if (options.adoptTurso && (!options.evidence || !options.domain || !options.yes)) {
+    throw new Error('Gunakan adopt-turso dengan --evidence <file>, --domain <hostname>, dan --yes.');
+  }
   if (options.preflight && options['dry-run']) throw new Error('Pilih --preflight atau --dry-run.');
   const project = await loadLanding(directory);
   const { projectId, slug, site } = project;
@@ -204,7 +216,7 @@ export async function deployLanding(options, {
   // Leave enough space for the eight-character version prefix and hyphen in a DNS label.
   const worker = `tl-stg-${slug.slice(0, 29).replace(/-+$/, '')}-${workerSuffix}`;
   const plan = {
-    command: options.rollback ? 'rollback' : 'deploy',
+    command: options.adoptTurso ? 'adopt-turso' : options.rollback ? 'rollback' : 'deploy',
     dryRun: Boolean(options['dry-run']),
     environment: 'staging', domain, worker, origin, issuer, organizationId, projectId, slug, serviceType,
     primaryOutletSlug, serviceId: `svc_${serviceType}_${projectId}`,
@@ -233,6 +245,26 @@ export async function deployLanding(options, {
     key: setting(providerEnv, 'CLIENT_LANDING_PROVISIONING_KEY'),
     token: await adminToken(),
   });
+  if (options.adoptTurso) {
+    if (serviceType !== 'cafe' || JSON.parse(await readFile(join(directory, 'config/storage.json'), 'utf8')).database !== 'turso') {
+      throw new Error('adopt-turso hanya berlaku untuk proyek POS Cafe staging dengan database Turso.');
+    }
+    let evidence;
+    try {
+      evidence = JSON.parse(await readFile(resolve(options.evidence), 'utf8'));
+    } catch {
+      throw new Error('Gagal membaca JSON --evidence untuk pemulihan Turso.');
+    }
+    const target = planTursoDatabase(plan, providerEnv);
+    const lock = await acquireDeployLock(directory);
+    try {
+      const identity = await coreState(fetcher, plan, await credentials());
+      const database = await adoptTurso(target, plan, identity.outletId, evidence, providerEnv, { fetcher, run: infisical });
+      return { ...plan, outletId: identity.outletId, ...database };
+    } finally {
+      await rmdir(lock);
+    }
+  }
   if (options.preflight) {
     if (options['provision-turso']) throw new Error('Gunakan --dry-run untuk melihat rencana --provision-turso.');
     const identity = await coreState(fetcher, plan, await credentials());
@@ -276,11 +308,7 @@ export async function deployLanding(options, {
   const cloud = cloudflare({
     accountId, zoneId, domain, worker, projectId, fetcher, token: setting(env, 'CLOUDFLARE_API_TOKEN'),
   });
-  const lock = join(directory, '.tampiloka-deploy.lock');
-  await mkdir(lock).catch((error) => {
-    if (error.code === 'EEXIST') throw new Error('Deploy lokal sedang berjalan atau lock tertinggal dari proses yang berhenti.');
-    throw error;
-  });
+  const lock = await acquireDeployLock(directory);
 
   try {
     const identity = await coreState(fetcher, plan, await credentials());
