@@ -117,13 +117,23 @@ memastikan proses sebelumnya sudah berhenti.
 
 ### Deploy POS staging di Cloudflare Workers
 
-Gunakan `--cafe-runtime workers` dengan `--cafe-source` dan commit Cafe yang
-memuat `apps/starter/wrangler.pos.jsonc`. Pilih `database: "turso"` dan
+Gunakan `--cafe-runtime workers` dengan `--cafe-source` dan SHA commit Cafe yang
+memuat `apps/starter/wrangler.pos.jsonc` dan entrypoint privat `CafeBackend`.
+Pilih `database: "turso"` dan
 `objectStorage: "s3"` dengan bucket R2 privat. CLI memasang dependensi dari
 lockfile Cafe, memverifikasi kepemilikan database sebelum upload, dan
-menerbitkan Worker privat yang terhubung ke landing lewat service binding.
-Jalur ini ditujukan untuk Cloudflare Workers Free. Batas CPU 10 ms berlaku
-pada runtime Cloudflare.
+menerbitkan backend yang hanya melayani lewat service binding `CafeBackend`.
+CLI memeriksa `workers.dev`, preview URL, custom domain, dan Workers Routes.
+Token harus dapat membaca daftar zona akun staging dan route pada zona tujuan
+serta setiap zona akun yang terlihat dalam daftar itu. Gunakan izin zona yang
+sudah tersedia. Jika pemeriksaan gagal, CLI menghentikan deploy. Entrypoint
+HTTP mengembalikan 404 untuk setiap permintaan langsung, termasuk dari route
+di luar cakupan token.
+
+Jalur ini ditujukan untuk Cloudflare Workers Free. Verifikasi staging dibatasi
+pada satu pesanan kasir. Gunakan hasil uji workerd lokal untuk membandingkan
+jumlah subrequest dengan batas 50. Ukur CPU terhadap batas 10 ms pada runtime
+Cloudflare sebelum memperluas cakupan.
 
 ```sh
 tampiloka deploy --dir ./kedai-senja --org org_contoh \

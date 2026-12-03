@@ -95,11 +95,13 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
     stage: 'Periksa dukungan identitas rilis Cafe pada revisi tersebut',
   });
   if (workers) {
-    await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/wrangler.pos.jsonc'], {
+    const config = await run('git', ['-C', source, 'show', sourceCommit + ':apps/starter/wrangler.pos.jsonc'], {
       stage: 'Periksa dukungan Cafe Workers pada revisi tersebut',
+      collect: true,
     });
-    await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/worker/index.ts'], {
-      stage: 'Periksa entry point Cafe Workers pada revisi tersebut',
+    if (JSON.parse(config).main !== 'worker/entry.mjs') throw new Error('Konfigurasi Cafe Workers harus memakai entrypoint privat.');
+    await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/worker/entry.mjs'], {
+      stage: 'Periksa entrypoint privat Cafe Workers pada revisi tersebut',
     });
   }
   const packageRevision = options['cafe-runtime-revision'] ?? '1';

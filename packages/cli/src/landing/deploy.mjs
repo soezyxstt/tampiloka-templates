@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
-import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
+import { CAFE_WORKERS_ENTRYPOINT, cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
 import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
 import { signInDeployCli } from './identity-auth.mjs';
@@ -245,7 +245,10 @@ export async function deployLanding(options, {
     if (portal === origin || portal === issuer) throw new Error('Gunakan origin portal, landing, dan Identity yang terpisah.');
     if (options['cafe-source']) {
       managedCafe = await planCafeBackend(directory, options, plan, turso, portal);
-      cafe = { binding: managedCafe.worker, portal, release: managedCafe.release };
+      cafe = {
+        binding: managedCafe.worker, portal, release: managedCafe.release,
+        ...(managedCafe.workers && { bindingEntrypoint: CAFE_WORKERS_ENTRYPOINT }),
+      };
     } else {
       const backendSetting = 'TAMPILOKA_CAFE_STAGING_ORIGIN';
       const backend = configuredOrigin(setting(env, backendSetting), backendSetting);
@@ -288,19 +291,23 @@ export async function deployLanding(options, {
     }
     let managedCafeDeployed = false;
     if (managedCafe) {
+      const reuse = await cloud.cafeBackendExists(managedCafe);
+      if (reuse) await cloud.assertCafeBackendPrivate(managedCafe);
+      else if (managedCafe.workers) await cloud.assertCafeBackendRoutesClear(managedCafe);
       const database = turso ? await provisionTurso(turso, plan, identity.outletId, providerEnv, { fetcher, run: infisical }) : {};
       const runtime = cafeRuntimeSettings(managedCafe, plan, identity.outletId, { ...providerEnv, ...database });
-      if (!await cloud.cafeBackendExists(managedCafe)) {
+      if (!reuse) {
         if (managedCafe.workers) {
           report('Build dan deploy POS Cafe ke Cloudflare Workers staging.');
           await deployCafeWorker(managedCafe, runtime, providerEnv);
+          if (!await cloud.cafeBackendExists(managedCafe)) throw new Error('Versi Worker POS belum aktif.');
         } else {
           report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
           await deployCafeContainer(managedCafe, runtime, providerEnv);
         }
         managedCafeDeployed = true;
+        await cloud.assertCafeBackendPrivate(managedCafe);
       }
-      await cloud.assertCafeBackendPrivate(managedCafe);
     }
 
     let version = previous;
@@ -310,9 +317,10 @@ export async function deployLanding(options, {
     let identityWriteUncertain = false;
     try {
       if (previous?.digest !== build.digest || previous.configDigest !== (build.configDigest ?? null) ||
-          previous.backendRelease !== (build.backendRelease ?? null) || previous.missingBackendRelease) {
+          previous.backendRelease !== (build.backendRelease ?? null) || previous.missingBackendRelease ||
+          (cafe?.bindingEntrypoint && previous.backendEntrypoint !== cafe.bindingEntrypoint)) {
         report('Unggah dan periksa versi Worker staging.');
-        version = await cloud.prepare(build, managedCafe?.worker);
+        version = await cloud.prepare(build, managedCafe?.worker, cafe?.bindingEntrypoint);
         previewsMayBeEnabled = true;
         const previewUrl = await cloud.enablePreview(version);
         await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
@@ -389,6 +397,12 @@ async function rollbackLanding({ cloud, version, previous, fetcher, plan, outlet
   const portal = plan.serviceType === 'cafe' && configuredOrigin(setting(env, portalSetting), portalSetting);
   if (portal && (!version.configDigest || version.missingBackendRelease)) {
     throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi atau rilis backend. Rollback dihentikan.');
+  }
+  if (version.backendEntrypoint === CAFE_WORKERS_ENTRYPOINT) {
+    const release = version.backendRelease;
+    const backend = { workers: true, release, worker: 'tl-pos-stg-' + release.slice(0, 32), owner: `Tampiloka POS ${plan.projectId} ${release}` };
+    if (!await cloud.cafeBackendExists(backend)) throw new Error('Versi Worker POS untuk rollback belum aktif.');
+    await cloud.assertCafeBackendPrivate(backend);
   }
   const attempted = await cloud.current();
   if (attempted?.deploymentId !== previous.deploymentId) throw new Error('Deployment staging berubah sebelum rollback.');

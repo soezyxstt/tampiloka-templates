@@ -8,6 +8,7 @@ import test from 'node:test';
 import { cafeRuntimeSettings, cafeWranglerConfig, planCafeBackend, stageCafeBuild } from '../src/landing/cafe-container.mjs';
 import { buildLanding, cafeConfigDigest, normalizeSite } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
+import { cloudflare } from '../src/landing/cloudflare.mjs';
 import { parseArguments } from '../src/index.mjs';
 
 const plan = {
@@ -34,7 +35,8 @@ async function fixture(t) {
   await put(source, 'apps/starter/app/api/v1/deployment/route.ts', 'export {}');
   await put(source, 'packages/cafe-core/routes/api/deployment.ts', 'export const release = process.env.TAMPILOKA_CAFE_BUILD_RELEASE;');
   await put(source, 'apps/starter/content/menu.json', { source: 'upstream' });
-  await put(source, 'apps/starter/wrangler.pos.jsonc', { main: 'worker/index.ts', compatibility_date: '2026-12-03' });
+  await put(source, 'apps/starter/wrangler.pos.jsonc', { main: 'worker/entry.mjs', compatibility_date: '2026-12-03' });
+  await put(source, 'apps/starter/worker/entry.mjs', 'export { default } from "./index.ts";');
   await put(source, 'apps/starter/worker/index.ts', 'export default { fetch: () => new Response() };');
   await put(project, 'config/cafe.json', {
     modules: ['catalog', 'ordering', 'cashier'], venue: { tenantSlug: 'kedai', outletSlug: 'garut' },
@@ -78,10 +80,11 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
   const result = await deployLanding(options, dependencies);
   assert.match(result.tursoDatabaseName, /^tl-stg-kedai-[a-f0-9]{20}$/);
   const bin = fileURLToPath(new URL('../bin/tampiloka.mjs', import.meta.url));
-  const stdout = execFileSync(process.execPath, [
+  const args = [
     bin, 'deploy', '--dir', project, '--domain', options.domain, '--org', plan.organizationId,
     '--cafe-source', source, '--cafe-ref', commit, '--provision-turso', '--dry-run', '--yes', '--json',
-  ], { env, encoding: 'utf8' });
+  ];
+  const stdout = execFileSync(process.execPath, args, { env, encoding: 'utf8' });
   assert.deepEqual(JSON.parse(stdout), JSON.parse(JSON.stringify(result)));
   for (const name of ['TAMPILOKA_TURSO_PLATFORM_TOKEN', 'TAMPILOKA_INFISICAL_ACCESS_TOKEN', 'TURSO_AUTH_TOKEN']) {
     assert.equal(stdout.includes(env[name]), false);
@@ -91,10 +94,12 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
   assert.equal(workers.cafeRuntime, 'workers');
   assert.notEqual(workers.cafeRelease, result.cafeRelease);
   assert.equal(workers.tursoDatabaseName, result.tursoDatabaseName);
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, [...args, '--cafe-runtime', 'workers'], { env, encoding: 'utf8' })),
+    JSON.parse(JSON.stringify(workers)));
   assert.equal(parseArguments(['deploy', '--cafe-runtime', 'workers']).options['cafe-runtime'], 'workers');
   await assert.rejects(deployLanding({ ...options, 'cafe-source': undefined, 'cafe-runtime': 'workers' }, dependencies), /--cafe-source/);
   await assert.rejects(deployLanding({ ...options, 'cafe-runtime': 'unknown' }, dependencies), /containers atau workers/);
-    await put(project, 'config/storage.json', { database: 'postgresql', objectStorage: 's3' });
+  await put(project, 'config/storage.json', { database: 'postgresql', objectStorage: 's3' });
   await assert.rejects(deployLanding(options, dependencies), /memerlukan database Turso staging/);
 });
 
@@ -308,21 +313,25 @@ test('greenfield SQLite ownership is atomic, verified even without init, and rej
   }
 });
 
-test('managed deploy records its release and never activates with a different built app', async (t) => {
+test('Workers reuse logs in with an in-memory owner token and never activates a mismatched build', async (t) => {
   const { project, source, put } = await fixture(t);
   await put(project, 'tampiloka.project.json', { projectId: plan.projectId, slug: 'kedai', template: 'cafe' });
   await put(project, 'landing/site.json', { name: 'Kedai', outlets: [{ slug: 'garut', name: 'Garut' }] });
   await put(project, 'landing/style.css', '');
+  const issuer = 'https://auth-staging.tampiloka.site';
   const env = {
-    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'staging.example.test', TAMPILOKA_IDENTITY_URL: plan.issuer,
+    TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'staging.example.test', TAMPILOKA_IDENTITY_URL: issuer,
     TAMPILOKA_STAGING_PORTAL_ORIGIN: 'https://portal.example.test', CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
     TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: '2'.repeat(32), CLOUDFLARE_API_TOKEN: 'fixture',
-    TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'fixture', CLIENT_LANDING_PROVISIONING_KEY: 'fixture',
+    CLIENT_LANDING_PROVISIONING_KEY: 'fixture',
     TAMPILOKA_INTROSPECTION_API_KEY: 'fixture', CAFE_MEDIA_SECRET: 'x'.repeat(32), TURSO_AUTH_TOKEN: 'fixture',
     TURSO_DATABASE_URL: 'libsql://db.example.test', S3_ENDPOINT: 'https://storage.example.test',
     S3_BUCKET: 'fixture', S3_ACCESS_KEY_ID: 'fixture', S3_SECRET_ACCESS_KEY: 'fixture',
   };
-  const options = { dir: project, org: plan.organizationId, domain: new URL(plan.origin).hostname, yes: true, 'cafe-source': source };
+  const options = {
+    dir: project, org: plan.organizationId, domain: new URL(plan.origin).hostname, yes: true,
+    'cafe-source': source, 'cafe-runtime': 'workers', 'native-pos': true,
+  };
   const expected = await deployLanding({ ...options, 'dry-run': true }, { env });
   const configDigest = await cafeConfigDigest(project);
   const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -333,11 +342,15 @@ test('managed deploy records its release and never activates with a different bu
   const missing = () => Response.json({ errors: [{ code: 10007 }] }, { status: 404 });
   let upload;
   let releaseChecks = 0;
+  let signIns = 0;
   const fetcher = async (input, init = {}) => {
     const url = new URL(input);
     const { pathname } = url;
     const method = init.method ?? 'GET';
-    if (url.origin === plan.issuer) return Response.json({ ...expected, registered: false, outletId: 'out_fixture' });
+    if (url.origin === issuer) {
+      assert.equal(init.headers.authorization, 'Bearer fixture-oauth-access');
+      return Response.json({ ...expected, registered: false, outletId: 'out_fixture' });
+    }
     if (url.hostname.endsWith('.workers.dev')) {
       if (pathname === '/health') return Response.json({ ok: true, projectId: plan.projectId, build: expected.build });
       if (pathname === '/') return new Response('', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': expected.build } });
@@ -345,7 +358,7 @@ test('managed deploy records its release and never activates with a different bu
       assert.equal(pathname, '/api/v1/deployment');
       releaseChecks++;
       return Response.json({
-        ready: true, projectId: plan.projectId, issuer: plan.issuer, organizationId: plan.organizationId,
+        ready: true, projectId: plan.projectId, issuer, organizationId: plan.organizationId,
         outletId: 'out_fixture', serviceId: expected.serviceId, tenantSlug: 'kedai', outletSlug: 'garut',
         databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_garut', configDigest,
         buildRelease: 'f'.repeat(64),
@@ -355,11 +368,17 @@ test('managed deploy records its release and never activates with a different bu
     if (pathname === '/client/v4/zones/' + env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID) {
       return ok({ id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, status: 'active', name: 'example.test', account: { id: env.CLOUDFLARE_ACCOUNT_ID } });
     }
+    if (pathname.endsWith('/workers/routes')) return ok([]);
+    if (pathname === '/client/v4/zones') return Response.json({
+      success: true, result: [{ id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, account: { id: env.CLOUDFLARE_ACCOUNT_ID } }],
+      result_info: { count: 1, total_count: 1, total_pages: 1, page: 1, per_page: 50 },
+    });
     if (pathname === account + '/domains' || pathname.endsWith('/dns_records')) { assert.equal(method, 'GET'); return ok([]); }
     if (pathname === backend + '/deployments') return ok({ deployments: [{ versions: [{ percentage: 100, version_id: version }] }] });
-    if (pathname === backend + '/versions/' + version) return ok({ annotations: {
-      'workers/message': `Tampiloka POS ${plan.projectId} ${expected.cafeRelease}`, 'workers/tag': expected.cafeRelease,
-    } });
+    if (pathname === backend + '/versions/' + version) return ok({
+      annotations: { 'workers/message': `Tampiloka POS ${plan.projectId} ${expected.cafeRelease}`, 'workers/tag': expected.cafeRelease },
+      resources: { script: { named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
+    });
     if (pathname === backend + '/subdomain') return ok({ enabled: false, previews_enabled: false });
     if (pathname === script + '/deployments') { assert.equal(method, 'GET'); return missing(); }
     if (pathname === script + '/versions' && method === 'GET') return missing();
@@ -370,7 +389,60 @@ test('managed deploy records its release and never activates with a different bu
     assert.equal(pathname, script + '/subdomain');
     return ok({ previews_enabled: true, preview_url_suffix: `-${expected.worker}.staging.workers.dev` });
   };
-  await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), /rilis staging yang diharapkan/);
+  const signIn = async (input) => {
+    assert.deepEqual(input, { issuer, fetcher });
+    signIns++;
+    return { token: 'fixture-oauth-access', expiresAt: Date.now() + 60000 };
+  };
+  await assert.rejects(deployLanding(options, { env, fetcher, signIn, wait: async () => {} }), /rilis staging yang diharapkan/);
+  assert.equal(signIns, 1);
   assert.ok(releaseChecks > 0);
   assert.match(upload.annotations['workers/message'], new RegExp(`config-sha256=${configDigest} backend-release=${expected.cafeRelease}$`));
+  assert.deepEqual(upload.bindings, [{
+    name: 'CAFE_BACKEND', type: 'service', service: expected.cafeWorker, environment: 'production', entrypoint: 'CafeBackend',
+  }]);
+});
+
+test('Worker backend privacy checks the target and all visible zone pages and fails closed', async () => {
+  const accountId = '1'.repeat(32);
+  const zoneId = '2'.repeat(32);
+  const otherZone = '3'.repeat(32);
+  const cafe = { worker: 'tl-pos-stg-' + 'a'.repeat(32), workers: true };
+  const ok = (result) => Response.json({ success: true, result });
+  const verify = async (failure, fresh = false) => {
+    const calls = [];
+    const fetcher = async (input, { method }) => {
+      assert.equal(method, 'GET');
+      const url = new URL(input);
+      const { pathname } = url;
+      if (pathname.endsWith('/subdomain')) return ok({ enabled: false, previews_enabled: failure === 'preview' });
+      if (pathname.endsWith('/domains')) return ok(failure === 'domain' ? [{ hostname: 'bad.example.test' }] : []);
+      if (pathname.endsWith('/workers/routes')) {
+        const id = pathname.split('/')[4];
+        calls.push(id);
+        if (failure === 'scope' && id === otherZone) return new Response(null, { status: 403 });
+        if ((failure === 'target' && id === zoneId) || (failure === 'other' && id === otherZone)) {
+          return ok([{ pattern: '*.example.test/*', script: cafe.worker }]);
+        }
+        return ok([{ pattern: 'example.test/private/*', script: null }, { pattern: 'example.test/*', script: 'unrelated' }]);
+      }
+      assert.equal(pathname, '/client/v4/zones');
+      assert.equal(url.searchParams.get('account.id'), accountId);
+      const page = Number(url.searchParams.get('page'));
+      return Response.json({
+        success: true, result: [{ id: page === 1 ? zoneId : otherZone, account: { id: accountId } }],
+        result_info: { count: 1, total_count: 2, total_pages: failure === 'pagination' ? 1 : 2, per_page: 1, page },
+      });
+    };
+    const cloud = cloudflare({ accountId, zoneId, fetcher });
+    const check = fresh ? cloud.assertCafeBackendRoutesClear : cloud.assertCafeBackendPrivate;
+    if (failure) await assert.rejects(check(cafe), /privat|Workers Routes/);
+    else {
+      await check(cafe);
+      assert.deepEqual(calls, [zoneId, otherZone]);
+    }
+  };
+  for (const failure of [null, 'target', 'other', 'scope', 'pagination', 'preview', 'domain']) await verify(failure);
+  await verify(null, true);
+  await verify('target', true);
 });

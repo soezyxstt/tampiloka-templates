@@ -4,6 +4,8 @@ import { COMPATIBILITY_DATE } from './config.mjs';
 const api = 'https://api.cloudflare.com/client/v4';
 const versionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const digest = /^[0-9a-f]{64}$/;
+const zoneIdentifier = /^[0-9a-f]{32}$/i;
+export const CAFE_WORKERS_ENTRYPOINT = 'CafeBackend';
 
 export async function request(fetcher, url, init, stage) {
   try {
@@ -18,7 +20,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   const script = `${account}/scripts/${worker}`;
   const owner = `Tampiloka landing ${projectId} ${domain}`;
 
-  async function call(stage, path, { method = 'GET', json, form, optional = false } = {}) {
+  async function call(stage, path, { method = 'GET', json, form, optional = false, paginated = false } = {}) {
     const headers = { authorization: `Bearer ${token}` };
     if (json) headers['content-type'] = 'application/json';
     const response = await request(fetcher, api + path, {
@@ -31,7 +33,52 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       const suffix = Number.isInteger(code) ? `, kode ${code}` : '';
       throw new Error(`${stage} gagal (HTTP ${response.status}${suffix}).`);
     }
-    return payload.result;
+    return paginated ? payload : payload.result;
+  }
+
+  async function assertCafeBackendRoutesClear(cafe) {
+    const stage = 'Periksa Workers Routes backend POS';
+    const checked = new Set();
+    async function checkZone(id) {
+      const routes = await call(stage, `/zones/${id}/workers/routes`);
+      if (!Array.isArray(routes) || routes.some((route) =>
+        typeof route?.pattern !== 'string' || (route.script != null && typeof route.script !== 'string'))) {
+        throw new Error(`${stage}: daftar route tidak valid.`);
+      }
+      if (routes.some(({ script }) => script === cafe.worker)) {
+        throw new Error('Worker POS terpasang pada Workers Routes dan harus dilepas sebelum deploy.');
+      }
+      checked.add(id);
+    }
+
+    // Always check the target directly. Zone listing is limited by token visibility.
+    // For zones outside that scope the pinned worker denies every public request
+    // at its default entrypoint. Only the named service binding serves POS.
+    await checkZone(zoneId);
+    let total;
+    let pages;
+    const seen = new Set();
+    for (let page = 1; page <= (pages ?? 1); page++) {
+      const query = new URLSearchParams({ 'account.id': accountId, page: String(page), per_page: '50' });
+      const { result, result_info: info } = await call(stage, '/zones?' + query, { paginated: true });
+      if (!Array.isArray(result) || info?.page !== page || info.count !== result.length ||
+          !Number.isSafeInteger(info.total_count) || info.total_count < 1 ||
+          !Number.isSafeInteger(info.per_page) || info.per_page < 1 ||
+          info.total_pages !== Math.ceil(info.total_count / info.per_page) ||
+          (pages !== undefined && (info.total_pages !== pages || info.total_count !== total))) {
+        throw new Error(`${stage}: daftar zona tidak lengkap atau berubah.`);
+      }
+      total = info.total_count;
+      pages = info.total_pages;
+      for (const zone of result) {
+        if (!zoneIdentifier.test(zone?.id) || zone?.account?.id !== accountId || seen.has(zone.id)) {
+          throw new Error(`${stage}: daftar zona tidak valid atau berubah.`);
+        }
+        seen.add(zone.id);
+        if (!checked.has(zone.id)) await checkZone(zone.id);
+      }
+    }
+    if (!seen.has(zoneId) || seen.size !== total) throw new Error(`${stage}: cakupan zona tidak lengkap.`);
   }
 
   async function inspectDomain() {
@@ -57,13 +104,19 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
     const bindings = version.resources?.bindings;
-    const binding = bindings?.find(({ name }) => name === 'CAFE_BACKEND');
+    const binding = Array.isArray(bindings) && bindings.find(({ name }) => name === 'CAFE_BACKEND');
     const missingBackendRelease = Boolean(binding && !backendRelease);
+    if (binding?.entrypoint === CAFE_WORKERS_ENTRYPOINT && missingBackendRelease) {
+      throw new Error('Binding Workers POS belum mencatat rilis backend.');
+    }
     if (backendRelease && Array.isArray(bindings) &&
         (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32))) {
       throw new Error('Binding POS tidak cocok dengan metadata rilis Worker.');
     }
-    return { id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease, missingBackendRelease };
+    return {
+      id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease,
+      missingBackendRelease, backendEntrypoint: binding?.entrypoint ?? null,
+    };
   }
 
   async function current() {
@@ -91,6 +144,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
 
   return {
     current,
+    assertCafeBackendRoutesClear,
     async preflight() {
       const zone = await call('Periksa zona Cloudflare', `/zones/${zoneId}`);
       if (zone?.id !== zoneId || zone.status !== 'active' || zone.account?.id !== accountId ||
@@ -129,6 +183,11 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       if (version?.annotations?.['workers/message'] !== cafe.owner || version.annotations?.['workers/tag'] !== cafe.release) {
         throw new Error('Worker POS memiliki versi di luar rilis staging ini.');
       }
+      const named = version.resources?.script?.named_handlers;
+      if (cafe.workers && (!Array.isArray(named) || !named.some((entry) =>
+        entry?.name === CAFE_WORKERS_ENTRYPOINT && Array.isArray(entry.handlers) && entry.handlers.includes('fetch')))) {
+        throw new Error('Versi Worker POS tidak memiliki entrypoint service binding yang diharapkan.');
+      }
       return true;
     },
     async assertCafeBackendPrivate(cafe) {
@@ -140,18 +199,26 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
           !Array.isArray(routes) || routes.length !== 0) {
         throw new Error('Worker POS harus privat dan diakses hanya melalui service binding.');
       }
+      if (cafe.workers) await assertCafeBackendRoutesClear(cafe);
     },
-    async prepare(build, cafeBinding) {
+    async prepare(build, cafeBinding, cafeEntrypoint) {
       const existing = (await findVersions()).find((version) =>
         version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
         version.backendRelease === (build.backendRelease ?? null) && !version.missingBackendRelease);
-      if (existing) return existing;
+      if (existing) {
+        if (!cafeEntrypoint) return existing;
+        const details = ownedVersion(await call('Periksa binding versi POS', `${script}/versions/${existing.id}`));
+        if (details.backendEntrypoint === cafeEntrypoint) return details;
+      }
       const body = new FormData();
       body.set('metadata', new Blob([JSON.stringify({
         main_module: 'worker.mjs',
         compatibility_date: COMPATIBILITY_DATE,
         compatibility_flags: ['fetch_redirect_error'],
-        ...(cafeBinding && { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production' }] }),
+        ...(cafeBinding && { bindings: [{
+          name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production',
+          ...(cafeEntrypoint && { entrypoint: cafeEntrypoint }),
+        }] }),
         annotations: {
           'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
             (build.backendRelease ? ' backend-release=' + build.backendRelease : ''),
@@ -161,7 +228,10 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       body.set('worker.mjs', new Blob([build.code], { type: 'application/javascript+module' }), 'worker.mjs');
       const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form: body });
       if (!versionId.test(version?.id)) throw new Error('Cloudflare belum mengembalikan ID versi Worker. Ulangi deploy.');
-      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null, backendRelease: build.backendRelease ?? null };
+      return {
+        id: version.id, digest: build.digest, configDigest: build.configDigest ?? null,
+        backendRelease: build.backendRelease ?? null, backendEntrypoint: cafeEntrypoint ?? null,
+      };
     },
     async enablePreview(version) {
       await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {

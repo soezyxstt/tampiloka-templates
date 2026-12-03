@@ -518,7 +518,7 @@ export async function main(argv) {
       ? `Rencana Core ${result.origin} · layanan ${result.serviceId} · outlet ${result.outletId ?? '—'}`
       : result.dryRun
       ? `Rencana staging ${result.origin} · ${result.worker} · build ${result.build}${result.tursoDatabaseName ? ` · Turso ${result.tursoDatabaseName}` : ''}`
-      : `Landing staging terverifikasi: ${result.origin} · versi ${result.versionId}${result.cafeBackend === 'connected' ? ' · koneksi backend POS terverifikasi' : result.cafeBackend ? ' · Container POS terverifikasi' : ''}`;
+      : `Landing staging terverifikasi: ${result.origin} · versi ${result.versionId}${result.cafeBackend === 'connected' ? ' · koneksi backend POS terverifikasi' : result.cafeBackend ? ` · POS ${result.cafeRuntime === 'workers' ? 'Workers' : 'Containers'} terverifikasi` : ''}`;
     emit(options, result, message);
     return result;
   }
