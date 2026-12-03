@@ -142,6 +142,88 @@ verifikasi kesiapan dan izin outlet, operator dapat mengaktifkan pesanan melalui
 database staging yang sudah terikat. Ubah `outlets.accepting_orders` hanya untuk
 ID tenant dan outlet database yang tercatat pada baris `tampiloka_cafe_owner`.
 
+#### Buat database Turso saat deploy staging
+
+`--provision-turso` menambahkan pembuatan database dan token ke jalur
+`deploy --cafe-source` untuk proyek dengan `database: "turso"`. Opsi ini
+mengaktifkan initializer Cafe yang sama. Tetapkan `sample: false` setelah
+memeriksa katalog. Deploy tanpa opsi ini tetap menerima URL dan token database
+yang sudah disiapkan. Jalur PostgreSQL tetap memakai migrasi dan adopsi di bawah.
+
+Tentukan organisasi dan grup libSQL staging yang sudah ada dengan
+`TAMPILOKA_TURSO_ORG` dan `TAMPILOKA_TURSO_GROUP`. Admin atau owner organisasi
+menerbitkan token Platform API terbatas ke grup itu dengan scope `read`,
+`db:create`, dan `db:mint-token`. Simpan token Platform API sebagai
+`TAMPILOKA_TURSO_PLATFORM_TOKEN` di Infisical Tampiloka staging. Token SQL yang
+dibuat CLI khusus satu database dan memiliki akses baca-tulis untuk migrasi
+dan POS. Hanya token SQL yang dikirim ke Container Cafe.
+
+Konfirmasikan instance HTTPS, UUID proyek, dan folder outlet staging dari
+pengaturan proyek Tampiloka. Tetapkan `TAMPILOKA_INFISICAL_DOMAIN`,
+`TAMPILOKA_INFISICAL_PROJECT_ID`, dan `TAMPILOKA_INFISICAL_CAFE_PATH`.
+Gunakan Infisical CLI 0.45.15 atau versi yang mendukung
+`secrets-manager secrets create --file /dev/stdin`. Sediakan access token
+machine identity **khusus Tampiloka** lewat environment
+`TAMPILOKA_INFISICAL_ACCESS_TOKEN`. Identity tersebut memerlukan baca nilai dan
+create shared secrets serta delete pada key lock di folder itu. Gunakan folder
+khusus satu binding proyek/outlet. Kredensial konvensional
+`TURSO_DATABASE_URL` dan `TURSO_AUTH_TOKEN` di folder tersebut menandakan jalur
+database yang sudah disiapkan.
+
+Contoh dry run dari checkout monorepo dengan proyek Cafe yang sudah dibuat.
+Ganti nilai contoh dengan target staging yang telah dikonfirmasi.
+
+```sh
+TAMPILOKA_IDENTITY_URL=https://auth-staging.tampiloka.site \
+TAMPILOKA_STAGING_PORTAL_ORIGIN=https://app-staging.tampiloka.site \
+TAMPILOKA_STAGING_DOMAIN_SUFFIX=clients-staging.example.test \
+TAMPILOKA_TURSO_ORG=tampiloka TAMPILOKA_TURSO_GROUP=staging \
+  tampiloka deploy --dir ./kedai-senja --org org_contoh \
+    --domain kedai-senja.clients-staging.example.test --yes \
+    --cafe-source ../tampiloka-cafe --provision-turso --dry-run --json
+```
+
+Dry run hanya membaca konfigurasi lokal dan menampilkan nama database
+deterministik. Untuk uji staging sebenarnya setelah target dan izin
+dikonfirmasi, jalankan dengan variabel runtime deploy yang diperlukan di
+folder yang sama.
+
+```sh
+INFISICAL_TOKEN="$TAMPILOKA_INFISICAL_ACCESS_TOKEN" infisical run \
+  --domain "$TAMPILOKA_INFISICAL_DOMAIN" --projectId "$TAMPILOKA_INFISICAL_PROJECT_ID" \
+  --env staging --path "$TAMPILOKA_INFISICAL_CAFE_PATH" \
+  --include-imports=false --secret-overriding=false --expand=false -- \
+  tampiloka deploy --dir ./kedai-senja --org org_contoh \
+    --domain kedai-senja.clients-staging.example.test --yes \
+    --cafe-source ../tampiloka-cafe --provision-turso
+```
+
+CLI mengikat nama dan ID database Turso pada scope Identity dan Infisical.
+Receipt tersimpan di `TAMPILOKA_TURSO_DATABASE_RECEIPT`. Pasangan URL dan token
+SQL disimpan sebagai satu nilai `TAMPILOKA_TURSO_DATABASE_CREDENTIALS` agar
+keduanya ditulis bersama. CLI memakai kembali pasangan yang valid dan
+meneruskannya ke Container lewat pipe. Simpan kedua key tersebut untuk deploy
+ulang.
+
+Jika runner berhenti mendadak, periksa `TAMPILOKA_TURSO_PROVISION_LOCK` pada
+folder staging yang sama. Nilai Base64URL memuat ID operasi, waktu mulai UTC,
+nama runner, PID, dan nama database. Konfirmasikan bahwa operasi sudah
+berhenti, lalu hapus hanya key lock itu melalui Infisical CLI dan ulangi
+perintah. Jangan hapus receipt atau kredensial untuk membuka lock. Lock lokal
+`.tampiloka-deploy.lock` mengikuti prosedur di atas.
+
+Jika Turso membuat database sebelum CLI sempat menyimpan receipt, deploy akan
+berhenti saat menemukan nama tersebut. Periksa riwayat dan ID database di
+Turso. Setelah kepemilikan diverifikasi, database itu dapat dipakai melalui
+jalur database yang disiapkan terpisah. Jika receipt sudah tersimpan, ulangi
+perintah yang sama untuk melanjutkan. Token yang responsnya hilang sebelum
+disimpan tidak dapat diambil kembali dari Turso. Periksa lewat pengelolaan
+kredensial Turso sebelum rotasi karena rotasi dapat membatalkan token aktif.
+
+Pengujian lokal memakai respons Turso dan Infisical sintetis. Jalankan
+`node --test packages/cli/tests/turso-provisioning.test.mjs packages/cli/tests/cafe-container.test.mjs`
+dari root monorepo.
+
 Buka **Buka kasir di Portal Tampiloka** dari landing, masuk dengan Identity, lalu
 pilih bisnis, layanan Cafe, dan outlet utama saat Portal menampilkan pilihan.
 Untuk bisnis dengan beberapa outlet, gunakan versi Portal yang mendukung

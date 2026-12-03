@@ -6,6 +6,7 @@ import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, planCafeContainer } from './cafe-container.mjs';
+import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const accountIdentifier = /^[a-f0-9]{32}$/i;
@@ -174,7 +175,7 @@ async function smokeIdentity(fetcher, plan) {
 }
 
 export async function deployLanding(options, {
-  env = process.env, fetcher = fetch, wait, report = (message) => stderr.write(message + '\n'),
+  env = process.env, fetcher = fetch, wait, infisical, report = (message) => stderr.write(message + '\n'),
 } = {}) {
   const directory = resolve(options.dir || process.cwd());
   if (options.preflight && options['dry-run']) throw new Error('Pilih --preflight atau --dry-run.');
@@ -205,23 +206,25 @@ export async function deployLanding(options, {
     redirectUri: `${origin}/auth/callback`,
     ...(options['native-pos'] && { nativePos: true }),
   };
-  const containerOptions = ['cafe-ref', 'cafe-runtime-revision', 'init-database'];
+  const containerOptions = ['cafe-ref', 'cafe-runtime-revision', 'init-database', 'provision-turso'];
   if ((options['cafe-source'] && serviceType !== 'cafe') ||
       (containerOptions.some((key) => options[key]) && !options['cafe-source'])) {
     throw new Error('Opsi container hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
   }
   if (options.preflight) {
+    if (options['provision-turso']) throw new Error('Gunakan --dry-run untuk melihat rencana --provision-turso.');
     const identity = await coreState(fetcher, plan, env);
     return { ...plan, preflight: true, outletId: identity.outletId, registered: identity.registered };
   }
   let cafe = null;
   let container = null;
+  const turso = options['provision-turso'] ? planTursoDatabase(plan, env) : null;
   const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   if (serviceType === 'cafe' && !options.rollback) {
     const portal = configuredOrigin(setting(env, portalSetting), portalSetting);
     if (portal === origin || portal === issuer) throw new Error('Gunakan origin portal, landing, dan Identity yang terpisah.');
     if (options['cafe-source']) {
-      container = await planCafeContainer(directory, options, plan);
+      container = await planCafeContainer(directory, options, plan, turso);
       cafe = { container: container.worker, portal, release: container.release };
     } else {
       const backendSetting = 'TAMPILOKA_CAFE_STAGING_ORIGIN';
@@ -233,7 +236,10 @@ export async function deployLanding(options, {
     if (options['native-pos']) cafe.nativePos = { serviceId: plan.serviceId, outletSlug: primaryOutletSlug };
   }
   const build = await buildLanding(project, origin, issuer, cafe);
-  const backendReport = container ? { cafeSourceCommit: container.sourceCommit, cafeRelease: container.release, cafeWorker: container.worker } : {};
+  const backendReport = container ? {
+    cafeSourceCommit: container.sourceCommit, cafeRelease: container.release, cafeWorker: container.worker,
+    ...(turso && { tursoDatabaseName: turso.name }),
+  } : {};
   if (plan.dryRun) return { ...plan, ...backendReport, build: build.digest };
 
   const accountId = setting(env, 'CLOUDFLARE_ACCOUNT_ID');
@@ -261,7 +267,8 @@ export async function deployLanding(options, {
     }
     let containerDeployed = false;
     if (container) {
-      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, env);
+      const database = turso ? await provisionTurso(turso, plan, identity.outletId, env, { fetcher, run: infisical }) : {};
+      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, { ...env, ...database });
       if (!await cloud.cafeContainerExists(container)) {
         report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
         await deployCafeContainer(container, runtime, env);
