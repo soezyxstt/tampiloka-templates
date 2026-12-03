@@ -424,22 +424,28 @@ test('Cafe deploy refuses a stale running configuration before contacting Cloudf
   await assert.rejects(deployLanding(options, { env, fetcher }), /konfigurasi dan binding/);
 });
 
-for (const scenario of [
+const rollbackFailures = [
   { name: 'the wrong outlet', outlet: 'wrong_outlet', fingerprint: 'c', error: /Snapshot staf.*Rollback dibatalkan/ },
-  { name: 'a stale config fingerprint', outlet: 'outlet_utama', fingerprint: 'd', error: /Fingerprint konfigurasi.*Rollback dibatalkan/ },
-  { name: 'missing version fingerprint', outlet: 'outlet_utama', fingerprint: null, error: /belum mencatat fingerprint/ },
-  { name: 'a different backend build with the same Cafe config', outlet: 'outlet_utama', fingerprint: 'c', managed: true, backendRelease: 'e', appRelease: 'f', error: /rilis staging.*Rollback dibatalkan/ },
-  { name: 'a managed binding without a version release', outlet: 'outlet_utama', fingerprint: 'c', managed: true, error: /belum mencatat.*rilis backend/ },
-  { name: 'a named Worker with no local upload proof', outlet: 'outlet_utama', fingerprint: 'c', managed: true, backendRelease: 'e',
+  { name: 'a stale config fingerprint', fingerprint: 'd', error: /Fingerprint konfigurasi.*Rollback dibatalkan/ },
+  { name: 'missing version fingerprint', fingerprint: null, error: /belum mencatat fingerprint/ },
+  { name: 'a different backend build with the same Cafe config', fingerprint: 'c', managed: true, backendRelease: 'e',
+    appRelease: 'f', error: /rilis staging.*Rollback dibatalkan/ },
+  { name: 'a managed binding without a version release', fingerprint: 'c', managed: true, error: /belum mencatat.*rilis backend/ },
+  { name: 'a named Worker with no local upload proof', fingerprint: 'c', managed: true, backendRelease: 'e',
     workers: true, error: /Versi privat Worker POS tidak dapat dibuktikan/ },
-  { name: 'a verified named Worker with a public target-zone route', outlet: 'outlet_utama', fingerprint: 'c', managed: true,
-    backendRelease: 'e', workers: true, recorded: true, error: /terpasang pada Workers Routes/ },
-  { name: 'missing binding details for a named Worker', outlet: 'outlet_utama', fingerprint: 'c', managed: true,
-    backendRelease: 'e', workers: true, missingBindings: true, error: /belum mengonfirmasi binding backend/ },
-]) test(`Cafe rollback rejects ${scenario.name}`, async (t) => {
+  { name: 'a verified named Worker with a public target-zone route', fingerprint: 'c', managed: true, backendRelease: 'e',
+    workers: true, recorded: true, publicRoute: true, error: /terpasang pada Workers Routes/ },
+  { name: 'missing binding details for a named Worker', fingerprint: 'c', managed: true, backendRelease: 'e',
+    workers: true, missingBindings: true, error: /belum mengonfirmasi binding backend/ },
+];
+
+async function cafeReleaseFixture(t, { rollback = true, target = {}, recovery = {} } = {}) {
   const { directory, projectId } = await project(t);
   await writeFile(join(directory, 'tampiloka.project.json'), JSON.stringify({ projectId, slug: 'kedai', template: 'cafe' }));
+  await mkdir(join(directory, 'config'));
+  await writeFile(join(directory, 'config/cafe.json'), JSON.stringify({ venue: { outletSlug: 'utama' } }));
   const portal = 'https://portal.staging.example.test';
+  const external = 'https://pos.staging.example.test';
   const env = {
     XDG_STATE_HOME: join(directory, 'state'),
     TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
@@ -449,56 +455,72 @@ for (const scenario of [
     CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
     TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: '2'.repeat(32),
     CLOUDFLARE_API_TOKEN: 'test-cloudflare',
+    TAMPILOKA_CAFE_STAGING_ORIGIN: external,
     TAMPILOKA_STAGING_PORTAL_ORIGIN: portal,
   };
-  const options = { dir: directory, org: organizationId, domain, yes: true, rollback: true };
+  const options = { dir: directory, org: organizationId, domain, yes: true, rollback };
   const plan = await deployLanding({ ...options, 'dry-run': true }, { env });
   const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
   const script = `${account}/scripts/${plan.worker}`;
   const zone = `/client/v4/zones/${env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID}`;
-  const previousId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const targetId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const activeId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-  const historicalDeployment = '11111111-1111-4111-8111-111111111111';
+  const backendId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const otherBackendId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const currentDeployment = '22222222-2222-4222-8222-222222222222';
-  const attemptedDeployment = '33333333-3333-4333-8333-333333333333';
-  const restoredDeployment = '44444444-4444-4444-8444-444444444444';
-  const backendRelease = scenario.backendRelease?.repeat(64);
-  const backendWorker = 'tl-pos-stg-' + backendRelease?.slice(0, 32);
-  const backend = account + '/scripts/' + backendWorker;
-  if (scenario.recorded) {
-    const receipt = cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, backendRelease, env);
-    await receipt.prepare();
-    await receipt.record(previousId);
+  const previewSuffix = `-${plan.worker}.staging.workers.dev`;
+  const versionSpecs = new Map([
+    [targetId, {
+      digest: rollback ? 'a'.repeat(64) : plan.build,
+      configDigest: rollback ? target.fingerprint?.repeat(64) : await cafeConfigDigest(directory),
+      ...target,
+    }],
+    [activeId, { digest: 'b'.repeat(64), configDigest: recovery.landingOnly ? undefined : 'b'.repeat(64), ...recovery }],
+  ]);
+  const backendSpecs = new Map();
+  for (const spec of versionSpecs.values()) {
+    if (!spec.backendRelease) continue;
+    spec.release = spec.backendRelease.repeat(64);
+    spec.worker = 'tl-pos-stg-' + spec.release.slice(0, 32);
+    backendSpecs.set(spec.worker, spec);
+    if (spec.recorded) {
+      const receipt = cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, spec.release, env);
+      await receipt.prepare();
+      await receipt.record(backendId);
+    }
   }
   const deployments = [
     { id: currentDeployment, versions: [{ version_id: activeId, percentage: 100 }] },
-    { id: historicalDeployment, versions: [{ version_id: previousId, percentage: 100 }] },
+    ...(rollback ? [{ id: randomUUID(), versions: [{ version_id: targetId, percentage: 100 }] }] : []),
   ];
-  const versions = new Map([[activeId, 'b'.repeat(64)], [previousId, 'a'.repeat(64)]]);
   const published = [];
-  const authenticatedOutlets = [];
+  const proof = [];
+  const authenticatedVersions = [];
   const success = (result) => Response.json({ success: true, result });
   const fetcher = async (url, init = {}) => {
     const { origin: base, pathname, searchParams } = new URL(url);
     const method = init.method ?? 'GET';
     if (base === issuer) {
       assert.match(pathname, /client-landings/);
+      if (method === 'PUT') return new Response(null, { status: 409 });
       return Response.json({
         projectId, organizationId, origin, clientId: plan.clientId, redirectUri: plan.redirectUri,
         serviceId: plan.serviceId, serviceType: 'cafe', outletId: 'out_test', registered: true,
       });
     }
-    if (base === origin) {
-      const digest = versions.get(deployments[0].versions[0].version_id);
-      if (pathname === '/health') return Response.json({ ok: true, projectId, build: digest });
-      if (pathname === '/') return new Response('<html></html>', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': digest } });
+    if ([origin, external, `https://aaaaaaaa${previewSuffix}`].includes(base)) {
+      const id = base === origin ? deployments[0].versions[0].version_id : targetId;
+      const spec = versionSpecs.get(id);
+      if (pathname === '/health') return Response.json({ ok: true, projectId, build: spec.digest });
+      if (pathname === '/') return new Response('<html></html>', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': spec.digest } });
       if (pathname === '/style.css') return new Response('', { headers: { 'content-type': 'text/css' } });
       if (pathname === '/api/v1/deployment') return Response.json({
         ready: true, projectId, organizationId, issuer, outletId: 'out_test',
         serviceId: plan.serviceId, tenantSlug: 'kedai', outletSlug: 'utama',
-        databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_utama', configDigest: 'c'.repeat(64),
-        ...(scenario.appRelease && { buildRelease: scenario.appRelease.repeat(64) }),
-      }, { headers: scenario.backendRelease ? { 'x-tampiloka-cafe-release': scenario.backendRelease.repeat(64) } : {} });
+        databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_utama',
+        configDigest: spec.appFingerprint?.repeat(64) ?? (rollback && id === targetId ? 'c'.repeat(64) : spec.configDigest),
+        ...(spec.release && { buildRelease: spec.appRelease?.repeat(64) ?? spec.release }),
+      });
       if (pathname === '/api/v1/snapshot') return Response.json({ error: { code: 'AUTH_TOKEN_REQUIRED' } }, { status: 401 });
       assert.equal(pathname, '/api/snapshot');
       assert.equal(init.headers.origin, portal);
@@ -512,9 +534,9 @@ for (const scenario of [
       }
       assert.equal(init.headers.authorization, 'Bearer test-token');
       assert.equal(init.headers['x-tampiloka-outlet-id'], 'out_test');
-      authenticatedOutlets.push(init.headers['x-tampiloka-outlet-id']);
+      authenticatedVersions.push(id);
       return Response.json({
-        data: { runtime: { demo: false }, outlet: { id: scenario.outlet, tenantId: 'tenant_kedai', slug: 'utama' } },
+        data: { runtime: { demo: false }, outlet: { id: spec.outlet ?? 'outlet_utama', tenantId: 'tenant_kedai', slug: 'utama' } },
       }, { headers: { 'access-control-allow-origin': portal } });
     }
     assert.equal(base, 'https://api.cloudflare.com');
@@ -522,49 +544,142 @@ for (const scenario of [
       id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, status: 'active',
       account: { id: env.CLOUDFLARE_ACCOUNT_ID }, name: 'example.test',
     });
-    if (scenario.workers && pathname === backend + '/deployments') {
-      return success({ deployments: [{ versions: [{ version_id: previousId, percentage: 100 }] }] });
-    }
-    if (scenario.recorded && pathname === backend + '/versions/' + previousId) return success({
-      id: previousId,
-      annotations: { 'workers/message': `Tampiloka POS ${projectId} ${backendRelease}`, 'workers/tag': backendRelease },
-      resources: { script: { handlers: ['fetch'], named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
-    });
-    if (scenario.recorded && pathname === backend + '/subdomain') return success({ enabled: false, previews_enabled: false });
-    if (scenario.recorded && pathname === zone + '/workers/routes') {
-      return success([{ pattern: '*.example.test/*', script: backendWorker }]);
+    if (pathname === zone + '/workers/routes') {
+      proof.push('routes');
+      if (recovery.landingChanged) deployments.unshift({ id: randomUUID(), versions: [{ version_id: activeId, percentage: 100 }] });
+      return success([...backendSpecs.values()].filter(spec => spec.publicRoute).map(spec => ({
+        pattern: '*.example.test/*', script: spec.worker,
+      })));
     }
     if (pathname === account + '/domains') {
-      if (searchParams.get('service') === backendWorker) return success([]);
+      if (backendSpecs.has(searchParams.get('service'))) {
+        proof.push('domains');
+        return success([]);
+      }
       return success([{
         id: 'staging-route', hostname: domain, service: plan.worker,
         zone_id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, enabled: true,
       }]);
     }
+    const backend = [...backendSpecs.values()].find(spec => pathname.startsWith(`${account}/scripts/${spec.worker}/`));
+    if (backend) {
+      assert.equal(method, 'GET');
+      if (pathname.endsWith('/deployments')) {
+        proof.push('deployment');
+        return success({ deployments: [{ versions: [{ version_id: backend.changed ? otherBackendId : backendId, percentage: 100 }] }] });
+      }
+      if (pathname.endsWith('/versions/' + backendId)) {
+        proof.push('handlers');
+        return success({
+          id: backendId,
+          annotations: { 'workers/message': `Tampiloka POS ${projectId} ${backend.release}`, 'workers/tag': backend.release },
+          resources: { script: { handlers: ['fetch'], named_handlers: [{ name: backend.handler ?? 'CafeBackend', handlers: ['fetch'] }] } },
+        });
+      }
+      assert.ok(pathname.endsWith('/subdomain'));
+      proof.push('subdomain');
+      return success({ enabled: false, previews_enabled: false });
+    }
     if (pathname === script + '/deployments') {
       if (method === 'GET') return success({ deployments });
-      const deployment = {
-        id: published.length ? restoredDeployment : attemptedDeployment,
-        ...JSON.parse(init.body),
-      };
+      const deployment = { id: randomUUID(), ...JSON.parse(init.body) };
       deployments.unshift(deployment);
-      published.push(deployment.versions[0].version_id);
+      const id = deployment.versions[0].version_id;
+      if (id === activeId && recovery.workers) assert.deepEqual(proof, ['deployment', 'handlers', 'subdomain', 'domains', 'routes']);
+      published.push(id);
       return success(deployment);
     }
+    if (pathname === script + '/versions') {
+      if (method === 'GET') return success({ items: [landingVersion(activeId)] });
+      assert.equal(method, 'POST');
+      return success({ id: targetId });
+    }
+    if (pathname === script + '/subdomain') return success({ previews_enabled: true, preview_url_suffix: previewSuffix });
     const id = pathname.split('/').at(-1);
     assert.equal(pathname, `${script}/versions/${id}`);
-    const config = scenario.fingerprint ? ' config-sha256=' + scenario.fingerprint.repeat(64) : '';
-    const bindings = scenario.managed ? [{
-      name: 'CAFE_BACKEND', type: 'service', service: backendRelease ? backendWorker : 'tl-pos-stg-' + 'e'.repeat(32),
-      ...(scenario.workers && { entrypoint: 'CafeBackend' }),
-    }] : [];
-    return success({ id, annotations: {
-      'workers/message': `Tampiloka landing ${projectId} ${domain}${config}${backendRelease ? ' backend-release=' + backendRelease : ''}`,
-      'workers/tag': versions.get(id),
-    }, resources: scenario.missingBindings && id === previousId ? {} : { bindings } });
+    return success(landingVersion(id));
   };
-  await assert.rejects(deployLanding(options, { env, fetcher, wait: async () => {} }), scenario.error);
-  const attempted = scenario.fingerprint && !scenario.workers && (!scenario.managed || scenario.backendRelease);
-  assert.deepEqual(authenticatedOutlets, attempted && !scenario.managed ? ['out_test'] : []);
-  assert.deepEqual(published, attempted ? [previousId, activeId] : []);
+
+  function landingVersion(id) {
+    const spec = versionSpecs.get(id);
+    const config = spec.configDigest ? ' config-sha256=' + spec.configDigest : '';
+    const bindings = spec.managed ? [{
+      name: 'CAFE_BACKEND', type: 'service', service: spec.worker ?? 'tl-pos-stg-' + 'e'.repeat(32),
+      ...(spec.workers && { entrypoint: 'CafeBackend' }),
+    }] : [];
+    return { id, annotations: {
+      'workers/message': `Tampiloka landing ${projectId} ${domain}${config}${spec.release ? ' backend-release=' + spec.release : ''}`,
+      'workers/tag': spec.digest,
+    }, resources: spec.missingBindings ? {} : { bindings } };
+  }
+
+  return {
+    targetId, activeId, published, proof, authenticatedVersions, deployments,
+    run: () => deployLanding(options, { env, fetcher, wait: async () => {}, report() {} }),
+  };
+}
+
+for (const target of rollbackFailures) test(`Cafe rollback rejects ${target.name}`, async (t) => {
+  const fixture = await cafeReleaseFixture(t, { target });
+  await assert.rejects(fixture.run(), target.error);
+  const attempted = target.fingerprint && !target.workers && (!target.managed || target.backendRelease);
+  const { targetId, activeId } = fixture;
+  const failedStaff = target.outlet === 'wrong_outlet';
+  assert.deepEqual(fixture.authenticatedVersions, failedStaff ? [targetId, activeId] : attempted ? [activeId] : []);
+  assert.deepEqual(fixture.published, attempted ? [targetId, activeId] : []);
 });
+
+const recoveryCases = [
+  { name: 'refuses a missing receipt', error: /Versi privat Worker POS tidak dapat dibuktikan/, proof: ['deployment'] },
+  { name: 'refuses a changed active backend', recorded: true, changed: true,
+    error: /Versi privat Worker POS tidak dapat dibuktikan/, proof: ['deployment'] },
+  { name: 'refuses a changed handler', recorded: true, handler: 'OtherBackend',
+    error: /Versi privat Worker POS tidak dapat dibuktikan/, proof: ['deployment', 'handlers'] },
+  { name: 'refuses a public backend route', recorded: true, publicRoute: true,
+    error: /terpasang pada Workers Routes/, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
+  { name: 'refuses missing binding details', recorded: true, missingBindings: true,
+    error: /belum mengonfirmasi binding backend/, proof: [] },
+  { name: 'refuses a concurrent landing deployment', recorded: true, landingChanged: true,
+    error: /Deployment staging berubah sebelum pemulihan/, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
+  { name: 'restores a verified Worker', recorded: true, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
+  { name: 'reports a failed runtime check after reactivation', recorded: true, appFingerprint: 'f',
+    error: /telah diaktifkan, tetapi verifikasi pemulihan gagal.*Fingerprint konfigurasi/,
+    reactivated: true, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
+  { name: 'restores a managed Container with the expected release', workers: false, proof: ['deployment', 'handlers', 'subdomain', 'domains'] },
+  { name: 'restores a legacy Cafe with the expected fingerprint', managed: false, workers: false, backendRelease: null, proof: [] },
+  { name: 'restores a landing-only version', managed: false, workers: false, backendRelease: null, landingOnly: true, proof: [] },
+];
+
+for (const rollback of [false, true]) {
+  const command = rollback ? 'rollback' : 'deploy';
+  for (const scenario of recoveryCases) test(`Cafe ${command} recovery ${scenario.name}`, async (t) => {
+    const fixture = await cafeReleaseFixture(t, {
+      rollback, target: { fingerprint: 'c', outlet: 'wrong_outlet' },
+      recovery: { managed: true, workers: true, backendRelease: 'e', ...scenario },
+    });
+    const { targetId, activeId } = fixture;
+    const original = rollback ? /Snapshot staf Cafe/ : /Registrasi Core Identity gagal \(HTTP 409\)/;
+    await assert.rejects(fixture.run(), error => {
+      assert.match(error.cause?.message, original);
+      assert.match(error.message, original);
+      if (scenario.error) {
+        assert.match(error.message, /Periksa .*Cloudflare staging/);
+        assert.match(error.message, scenario.error);
+        if (!scenario.reactivated) assert.match(error.message, /belum dipulihkan/);
+      } else {
+        assert.match(error.message, /dipulihkan/);
+      }
+      return true;
+    });
+    const reactivated = !scenario.error || scenario.reactivated;
+    assert.deepEqual(fixture.proof, scenario.proof);
+    assert.deepEqual(fixture.published, reactivated ? [targetId, activeId] : [targetId]);
+    assert.deepEqual(fixture.authenticatedVersions, [
+      ...(rollback ? [targetId] : []),
+      ...(!scenario.error && !scenario.landingOnly ? [activeId] : []),
+    ]);
+    if (!scenario.landingChanged) {
+      assert.equal(fixture.deployments[0].versions[0].version_id, reactivated ? activeId : targetId);
+    }
+  });
+}

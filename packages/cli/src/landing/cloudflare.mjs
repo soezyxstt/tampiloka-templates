@@ -99,19 +99,29 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
     const bindings = version.resources?.bindings;
-    const binding = Array.isArray(bindings) && bindings.find(({ name }) => name === 'CAFE_BACKEND');
+    const bindingDetails = Array.isArray(bindings);
+    const cafeBindings = bindingDetails ? bindings.filter((binding) => binding?.name === 'CAFE_BACKEND') : [];
+    const [binding] = cafeBindings;
     const missingBackendRelease = Boolean(binding && !backendRelease);
     if (binding?.entrypoint === CAFE_WORKERS_ENTRYPOINT && missingBackendRelease) {
       throw new Error('Binding Workers POS belum mencatat rilis backend.');
     }
-    if (backendRelease && Array.isArray(bindings) &&
-        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32))) {
+    if (cafeBindings.length > 1 || (backendRelease && bindingDetails &&
+        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32) ||
+          (binding.environment != null && binding.environment !== 'production') ||
+          (binding.entrypoint != null && binding.entrypoint !== CAFE_WORKERS_ENTRYPOINT)))) {
       throw new Error('Binding POS tidak cocok dengan metadata rilis Worker.');
     }
     return {
       id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease,
-      missingBackendRelease, backendEntrypoint: binding?.entrypoint ?? null,
+      missingBackendRelease, bindingDetails, backendEntrypoint: binding?.entrypoint ?? null,
     };
+  }
+
+  async function readOwnedVersion(stage, id) {
+    const version = ownedVersion(await call(stage, `${script}/versions/${id}`));
+    if (version.id !== id) throw new Error('Cloudflare mengembalikan detail untuk versi Worker yang berbeda.');
+    return version;
   }
 
   async function current() {
@@ -124,7 +134,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         !versionId.test(active.versions[0].version_id)) {
       throw new Error('Worker memakai pembagian trafik atau respons deployment yang tidak didukung.');
     }
-    const version = ownedVersion(await call('Periksa versi aktif Cloudflare', `${script}/versions/${active.versions[0].version_id}`));
+    const version = await readOwnedVersion('Periksa versi aktif Cloudflare', active.versions[0].version_id);
     return { ...version, deploymentId: active.id };
   }
 
@@ -198,7 +208,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         version.backendRelease === (build.backendRelease ?? null) && !version.missingBackendRelease);
       if (existing) {
         if (!cafeEntrypoint) return existing;
-        const details = ownedVersion(await call('Periksa binding versi POS', `${script}/versions/${existing.id}`));
+        const details = await readOwnedVersion('Periksa binding versi POS', existing.id);
         if (details.backendEntrypoint === cafeEntrypoint) return details;
       }
       const body = new FormData();
@@ -268,12 +278,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         entry.versions?.length === 1 && entry.versions[0].percentage === 100 &&
         entry.versions[0].version_id !== active.id);
       if (!versionId.test(previous?.versions[0].version_id)) throw new Error('Belum ada versi staging sebelumnya.');
-      const details = await call('Periksa versi sebelumnya', `${script}/versions/${previous.versions[0].version_id}`);
-      const version = ownedVersion(details);
-      if (version.backendRelease && !Array.isArray(details.resources?.bindings)) {
-        throw new Error('Cloudflare belum mengonfirmasi binding backend untuk rollback.');
-      }
-      return version;
+      return await readOwnedVersion('Periksa versi sebelumnya', previous.versions[0].version_id);
     },
   };
 }

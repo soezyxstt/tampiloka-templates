@@ -378,71 +378,116 @@ export async function deployLanding(options, {
       return { ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend }), verified: true };
     } catch (error) {
       const cleanupFailed = [];
+      let restored = false;
       if (previewsMayBeEnabled) {
-        try { await cloud.disablePreview(); } catch { cleanupFailed.push('matikan preview Worker'); }
+        try { await cloud.disablePreview(); } catch { cleanupFailed.push('Nonaktifkan preview Worker.'); }
       }
-      if (!identityWriteUncertain) {
-        if (releaseId && previous) {
-          try {
-            const active = await cloud.current();
-            if (active?.deploymentId === releaseId) {
-              await cloud.release(previous);
-              if (route) await smokeLanding(fetcher, origin, projectId, previous.digest, wait);
-            } else if (active?.deploymentId !== previous.deploymentId) {
-              cleanupFailed.push('periksa versi aktif yang telah berubah');
-            }
-          } catch { cleanupFailed.push('pulihkan versi Worker sebelumnya'); }
+      if (!identityWriteUncertain && releaseId && previous) {
+        try {
+          restored = await restoreLanding({
+            cloud, version: previous, releaseId, fetcher, plan, outletId: identity.outletId,
+            env: providerEnv, adminToken, wait, route,
+          });
+        } catch (recoveryError) {
+          cleanupFailed.push(recoveryError.message);
         }
       }
       const status = identityWriteUncertain
         ? ' Registrasi Identity mungkin sudah tersimpan. Jalankan ulang perintah yang sama untuk melanjutkan verifikasi.'
         : ' Jalankan ulang perintah yang sama untuk mencoba lagi.';
-      const cleanup = cleanupFailed.length ? ` Pemulihan perlu diperiksa: ${cleanupFailed.join(', ')}.` : '';
+      const cleanup = cleanupFailed.length ? ` Periksa pemulihan di Cloudflare staging. ${cleanupFailed.join(' ')}` : '';
+      const recovery = restored ? ' Versi Worker sebelumnya dipulihkan.' : '';
       const routing = routingAttempted ? ' Cloudflare mungkin sudah menautkan domain. Rute dipertahankan agar deployment lain tetap aman.' : '';
-      throw new Error(error.message + status + cleanup + routing);
+      throw new Error(error.message + recovery + status + cleanup + routing, { cause: error });
     }
   } finally {
     await rmdir(lock);
   }
 }
 
-async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, adminToken, wait }) {
-  const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
-  const portal = plan.serviceType === 'cafe' && configuredOrigin(setting(env, portalSetting), portalSetting);
-  if (portal && (!version.configDigest || version.missingBackendRelease)) {
+async function assertLandingReleaseBackend(cloud, version, plan, env) {
+  if (version.missingBackendRelease) {
     throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi atau rilis backend. Rollback dihentikan.');
   }
-  if (version.backendEntrypoint === CAFE_WORKERS_ENTRYPOINT) {
-    const release = version.backendRelease;
-    const backend = { workers: true, release, worker: 'tl-pos-stg-' + release.slice(0, 32), owner: `Tampiloka POS ${plan.projectId} ${release}` };
-    const receipt = cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, release, env);
-    if (!await cloud.cafeBackendExists(backend, await receipt.read())) throw new Error('Versi Worker POS untuk rollback belum aktif.');
-    await cloud.assertCafeBackendPrivate(backend);
+  if (version.configDigest && !version.bindingDetails) {
+    throw new Error('Cloudflare belum mengonfirmasi binding backend untuk rollback.');
   }
+  if (!version.backendRelease) return;
+  const release = version.backendRelease;
+  const workers = version.backendEntrypoint === CAFE_WORKERS_ENTRYPOINT;
+  const backend = { workers, release, worker: 'tl-pos-stg-' + release.slice(0, 32), owner: `Tampiloka POS ${plan.projectId} ${release}` };
+  const receipt = workers ? cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, release, env) : null;
+  if (!await cloud.cafeBackendExists(backend, await receipt?.read())) {
+    throw new Error('Versi Worker POS untuk rollback belum aktif.');
+  }
+  await cloud.assertCafeBackendPrivate(backend);
+}
+
+function rollbackPortal(plan, version, env) {
+  const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
+  return plan.serviceType === 'cafe' && version.configDigest && configuredOrigin(setting(env, portalSetting), portalSetting);
+}
+
+async function smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait }) {
+  await smokeLanding(fetcher, plan.origin, plan.projectId, version.digest, wait);
+  if (!portal) return;
+  const backend = await waitForCafeRelease(fetcher, plan.origin, plan, outletId, { release: version.backendRelease }, wait);
+  if (backend.configDigest !== version.configDigest) {
+    throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
+  }
+  await smokeStaff(fetcher, plan, outletId, portal, await adminToken(), backend);
+}
+
+async function restoreLanding({ cloud, version, releaseId, fetcher, plan, outletId, env, adminToken, wait, route }) {
+  if (!releaseId) throw new Error('Cloudflare belum mengonfirmasi deployment yang gagal.');
+  const active = await cloud.current();
+  if (active?.deploymentId === version.deploymentId) return false;
+  if (active?.deploymentId !== releaseId) throw new Error('Deployment staging berubah sebelum pemulihan.');
+  let portal;
+  try {
+    portal = route && rollbackPortal(plan, version, env);
+    await assertLandingReleaseBackend(cloud, version, plan, env);
+    if ((await cloud.current())?.deploymentId !== releaseId) throw new Error('Deployment staging berubah sebelum pemulihan.');
+  } catch (error) {
+    throw new Error(`Versi ${version.id} belum dipulihkan. ${error.message}`, { cause: error });
+  }
+  await cloud.release(version);
+  if (route) {
+    try {
+      await smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait });
+    } catch (error) {
+      throw new Error(`Versi ${version.id} telah diaktifkan, tetapi verifikasi pemulihan gagal. ${error.message}`, { cause: error });
+    }
+  }
+  return true;
+}
+
+async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, adminToken, wait }) {
+  if (plan.serviceType === 'cafe' && !version.configDigest) {
+    throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi atau rilis backend. Rollback dihentikan.');
+  }
+  const portal = rollbackPortal(plan, version, env);
+  await assertLandingReleaseBackend(cloud, version, plan, env);
   const attempted = await cloud.current();
   if (attempted?.deploymentId !== previous.deploymentId) throw new Error('Deployment staging berubah sebelum rollback.');
 
   let releaseId;
   try {
     releaseId = await cloud.release(version);
-    await smokeLanding(fetcher, plan.origin, plan.projectId, version.digest, wait);
-    if (portal) {
-      const backend = await waitForCafeRelease(fetcher, plan.origin, plan, outletId, {
-        release: version.backendRelease,
-      }, wait);
-      await smokeStaff(fetcher, plan, outletId, portal, await adminToken(), backend);
-      if (backend.configDigest !== version.configDigest) throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
-    }
+    await smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait });
     await smokeIdentity(fetcher, plan);
   } catch (error) {
+    let restored;
     try {
-      if (!releaseId || (await cloud.current())?.deploymentId !== releaseId) throw new Error('Deployment staging berubah.');
-      await cloud.release(previous);
-      await smokeLanding(fetcher, plan.origin, plan.projectId, previous.digest, wait);
-    } catch {
-      throw new Error('Rollback gagal dan versi sebelumnya belum terverifikasi. Periksa deployment staging Cloudflare.');
+      restored = await restoreLanding({
+        cloud, version: previous, releaseId, fetcher, plan, outletId, env, adminToken, wait, route: true,
+      });
+    } catch (recoveryError) {
+      throw new Error(error.message + ' Pemulihan otomatis gagal. Periksa deployment Cloudflare staging. ' + recoveryError.message,
+        { cause: error });
     }
-    throw new Error(error.message + ' Rollback dibatalkan dan versi aktif dipulihkan.');
+    const status = restored ? ' Rollback dibatalkan dan versi aktif dipulihkan.' : ' Rollback dibatalkan dan versi awal masih aktif.';
+    throw new Error(error.message + status, { cause: error });
   }
   return { ...plan, build: version.digest, versionId: version.id, verified: true };
 }
