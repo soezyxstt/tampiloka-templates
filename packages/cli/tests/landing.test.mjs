@@ -312,7 +312,8 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   let reservation;
   let bootstrap;
   let bootstrapActive = false;
-  let breakProof;
+  let betaOverrides;
+  let scriptOverrides;
   const previewSuffix = `-${plan.worker}.example.workers.dev`;
   const events = [];
   let savedRoute;
@@ -395,7 +396,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
     if (pathname === inventory + '/' + plan.worker) return success({
       ...reservation, subdomain, deployed_on: deployments.length ? '2026-12-03T00:00:00Z' : null,
     });
-    if (pathname === betaVersions && method === 'GET') return success(bootstrap ? [bootstrap] : []);
+    if (pathname === betaVersions && method === 'GET') return success(bootstrap ? [{ id: bootstrap.id }] : []);
     if (pathname === betaVersions && method === 'POST') {
       assert.equal(bootstrap, undefined);
       const body = JSON.parse(init.body);
@@ -412,8 +413,10 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       throw new Error('lost bootstrap upload response');
     }
     if (pathname === betaVersions + '/' + bootstrap?.id) {
+      assert.equal(method, 'GET');
       assert.equal(searchParams.get('include'), 'modules');
-      return success({ ...bootstrap, ...breakProof });
+      const { id, annotations, main_module, modules } = bootstrap;
+      return success({ id, annotations, main_module, modules, ...betaOverrides });
     }
     if (pathname === script + '/versions' && method === 'POST') {
       assert.ok(bootstrapActive);
@@ -431,10 +434,15 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       assert.ok(bootstrapActive);
       return success({ items: [bootstrap, ...[...versions.values()].map(({ version }) => version)] });
     }
-    if (pathname === script + '/versions/' + bootstrap?.id) return success(bootstrap);
+    if (pathname === script + '/versions/' + bootstrap?.id) {
+      assert.equal(method, 'GET');
+      assert.equal(searchParams.size, 0);
+      return success({ id: bootstrap.id, annotations: bootstrap.annotations,
+        resources: { bindings: bootstrap.bindings }, ...scriptOverrides });
+    }
     if (pathname.startsWith(script + '/versions/') && method === 'GET') return success(versions.get(pathname.split('/').at(-1)).version);
     if (pathname === script + '/deployments' && method === 'GET') {
-      assert.ok(deployments.length, 'A missing script does not require this read');
+      assert.ok(reservation, 'A missing script does not require this read');
       return success({ deployments });
     }
     if (pathname === script + '/deployments' && method === 'POST') {
@@ -474,19 +482,39 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
     assert.deepEqual(events, []);
   }
   reservation = originalReservation;
-  for (const changed of [
-    { bindings: undefined }, { bindings: [{ name: 'CAFE_BACKEND', type: 'service' }] },
-    { modules: [{ ...bootstrap.modules[0], content_base64: Buffer.from('foreign bytes').toString('base64') }] },
-    { annotations: {} },
+  const binding = { name: 'CAFE_BACKEND', type: 'service' };
+  for (const [label, beta, script] of [
+    ['missing legacy bindings', {}, { resources: {} }],
+    ['missing legacy bindings with empty beta bindings', { bindings: [] }, { resources: { script: {} } }],
+    ['malformed legacy bindings', {}, { resources: { bindings: null } }],
+    ['nonempty legacy bindings', {}, { resources: { bindings: [binding] } }],
+    ['conflicting legacy binding fields', {}, { bindings: [binding] }],
+    ['wrong legacy version', {}, { id: randomUUID() }],
+    ['missing legacy version', {}, { id: undefined }],
+    ['malformed beta bindings', { bindings: {} }],
+    ['nonempty beta bindings', { bindings: [binding] }],
+    ['conflicting beta binding fields', { bindings: [], resources: { bindings: [binding] } }],
+    ['wrong beta version', { id: randomUUID() }],
+    ['wrong main module', { main_module: 'other.mjs' }],
+    ['wrong module MIME type', { modules: [{ ...bootstrap.modules[0], content_type: 'text/plain' }] }],
+    ['wrong module bytes', { modules: [{ ...bootstrap.modules[0], content_base64: Buffer.from('foreign bytes').toString('base64') }] }],
+    ['wrong annotations', { annotations: {} }],
   ]) {
-    breakProof = changed;
-    await assert.rejects(deploy(), /bootstrap Worker landing tidak cocok/);
-    assert.deepEqual(events, []);
+    betaOverrides = beta;
+    scriptOverrides = script;
+    await assert.rejects(deploy(), /bootstrap Worker landing tidak cocok/, label);
+    assert.deepEqual(events, [], label);
   }
-  breakProof = undefined;
+  betaOverrides = undefined;
+  scriptOverrides = undefined;
   await assert.rejects(deploy(), /Terapkan versi Worker staging gagal terhubung/);
   assert.deepEqual(events.splice(0), ['bootstrap-deploy']);
 
+  scriptOverrides = { resources: {} };
+  await assert.rejects(deploy(), /bootstrap Worker landing tidak cocok/);
+  assert.deepEqual(events, []);
+  scriptOverrides = undefined;
+  betaOverrides = { bindings: [] };
   subdomain = { enabled: true, previews_enabled: false };
   await assert.rejects(deploy(), /masih memiliki workers.dev atau URL preview aktif/);
   assert.deepEqual(events, []);

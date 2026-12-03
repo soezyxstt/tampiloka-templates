@@ -178,7 +178,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     if (version.id !== id) throw new Error('Cloudflare mengembalikan detail untuk versi Worker yang berbeda.');
     if (version.bootstrap) {
       const resource = await readReservedWorker();
-      await verifyBootstrap(resource.id, id);
+      await verifyBootstrap(resource.id, id, details);
     }
     return version;
   }
@@ -236,12 +236,17 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     return resource;
   }
 
-  async function verifyBootstrap(workerId, id) {
+  async function verifyBootstrap(workerId, id, scriptVersion) {
     const details = await call('Baca modul bootstrap Worker landing', `${workers}/${workerId}/versions/${id}?include=modules`);
+    // The beta module read can omit bindings. Require explicit proof from the same script version.
+    const legacy = scriptVersion ?? await call('Baca binding bootstrap Worker landing', `${script}/versions/${id}`);
+    const emptyBindings = (bindings) => Array.isArray(bindings) && bindings.length === 0;
+    const otherBindings = [details?.bindings, details?.resources?.bindings, legacy?.bindings];
     const [module] = Array.isArray(details?.modules) ? details.modules : [];
     if (details?.id !== id || details.annotations?.['workers/message'] !== bootstrapMessage ||
         details.annotations?.['workers/tag'] !== bootstrapTag ||
-        !Array.isArray(details.bindings) || details.bindings.length !== 0 ||
+        legacy?.id !== id || !emptyBindings(legacy.resources?.bindings) ||
+        otherBindings.some((bindings) => bindings !== undefined && !emptyBindings(bindings)) ||
         details.main_module !== mainModule || details.modules?.length !== 1 ||
         module?.name !== mainModule || module.content_type !== moduleType ||
         module.content_base64 !== Buffer.from(bootstrapCode).toString('base64')) {

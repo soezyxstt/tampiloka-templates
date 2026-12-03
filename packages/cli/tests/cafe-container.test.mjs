@@ -517,14 +517,22 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       bootstrap = { ...metadata, id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' };
       return ok(bootstrap);
     }
-    if (pathname === betaVersions + '/' + bootstrap?.id) return ok(bootstrap);
+    if (pathname === betaVersions + '/' + bootstrap?.id) {
+      assert.equal(method, 'GET');
+      assert.equal(url.searchParams.get('include'), 'modules');
+      const { id, annotations, main_module, modules } = bootstrap;
+      return ok({ id, annotations, main_module, modules });
+    }
     if (pathname === script + '/deployments' && method === 'POST') {
       bootstrapDeployment = { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', ...JSON.parse(init.body) };
       return ok(bootstrapDeployment);
     }
     if (pathname === script + '/deployments') return ok({ deployments: [bootstrapDeployment] });
     if (pathname === script + '/versions' && method === 'GET') return ok({ items: [bootstrap] });
-    if (pathname === script + '/versions/' + bootstrap?.id) return ok(bootstrap);
+    if (pathname === script + '/versions/' + bootstrap?.id) {
+      assert.equal(method, 'GET');
+      return ok({ id: bootstrap.id, annotations: bootstrap.annotations, resources: { bindings: bootstrap.bindings } });
+    }
     if (pathname === script + '/versions') {
       assert.ok(bootstrap);
       assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
