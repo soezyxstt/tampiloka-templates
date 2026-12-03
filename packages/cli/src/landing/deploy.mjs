@@ -409,7 +409,8 @@ async function assertLandingReleaseBackend(cloud, version, plan, env) {
   if (version.missingBackendRelease) {
     throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi atau rilis backend. Rollback dihentikan.');
   }
-  if (version.configDigest && !version.bindingDetails) {
+  // The Worker can have Cafe versions even when the current command uses --landing-only.
+  if (!version.bindingDetails) {
     throw new Error('Cloudflare belum mengonfirmasi binding backend untuk rollback.');
   }
   if (!version.backendRelease) return;

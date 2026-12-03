@@ -99,14 +99,17 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
     const bindings = version.resources?.bindings;
-    const bindingDetails = Array.isArray(bindings);
-    const cafeBindings = bindingDetails ? bindings.filter((binding) => binding?.name === 'CAFE_BACKEND') : [];
+    const hasBindingArray = Array.isArray(bindings);
+    const bindingDetails = hasBindingArray && bindings.every((binding) =>
+      typeof binding?.name === 'string' && binding.name.trim() !== '' &&
+      typeof binding.type === 'string' && binding.type.trim() !== '');
+    const cafeBindings = hasBindingArray ? bindings.filter((binding) => binding?.name === 'CAFE_BACKEND') : [];
     const [binding] = cafeBindings;
     const missingBackendRelease = Boolean(binding && !backendRelease);
     if (binding?.entrypoint === CAFE_WORKERS_ENTRYPOINT && missingBackendRelease) {
       throw new Error('Binding Workers POS belum mencatat rilis backend.');
     }
-    if (cafeBindings.length > 1 || (backendRelease && bindingDetails &&
+    if (cafeBindings.length > 1 || (backendRelease && hasBindingArray &&
         (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32) ||
           (binding.environment != null && binding.environment !== 'production') ||
           (binding.entrypoint != null && binding.entrypoint !== CAFE_WORKERS_ENTRYPOINT)))) {

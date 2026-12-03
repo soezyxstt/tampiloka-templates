@@ -289,7 +289,7 @@ test('native POS opt-in permits only credentialless staff snapshot calls', async
   assert.equal((await worker.handleRequest(post(stream(Buffer.from('{'))), forbid)).status, 403);
 });
 
-test('a definite Core rejection preserves a Cloudflare attachment with unprovable ownership', async (t) => {
+test('a first deploy retry reuses the version summary and preserves the attachment on Core rejection', async (t) => {
   const { directory, projectId } = await project(t);
   const env = {
     TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
@@ -310,6 +310,7 @@ test('a definite Core rejection preserves a Cloudflare attachment with unprovabl
   let worker;
   let version;
   let active;
+  let previewReady = false;
   const success = (result) => Response.json({ success: true, result });
   const missing = () => Response.json({ success: false, errors: [{ code: 10007 }] }, { status: 404 });
   const fetcher = async (url, init = {}) => {
@@ -367,7 +368,7 @@ test('a definite Core rejection preserves a Cloudflare attachment with unprovabl
       assert.deepEqual(active.versions, [{ percentage: 100, version_id: versionId }]);
       return success(active);
     }
-    if (pathname === script + '/subdomain' && method === 'GET') return success({ previews_enabled: true, preview_url_suffix: previewSuffix });
+    if (pathname === script + '/subdomain' && method === 'GET') return success({ previews_enabled: previewReady, preview_url_suffix: previewSuffix });
     if (pathname === script + '/subdomain' && method === 'POST') {
       events.push(JSON.parse(init.body).previews_enabled ? 'enable-preview' : 'disable-preview');
       return success({});
@@ -375,9 +376,15 @@ test('a definite Core rejection preserves a Cloudflare attachment with unprovabl
     assert.fail(`Unexpected request: ${method} ${pathname}`);
   };
 
-  await assert.rejects(deployLanding(options, { env, fetcher, report: () => {} }), /HTTP 409/);
+  const deploy = () => deployLanding(options, { env, fetcher, report: () => {} });
+  await assert.rejects(deploy(), /URL verifikasi versi tidak tersedia/);
+  assert.deepEqual(events, ['upload', 'enable-preview', 'disable-preview']);
+  events.length = 0;
+  previewReady = true;
+
+  await assert.rejects(deploy(), /HTTP 409/);
   assert.deepEqual(events, [
-    'upload', 'enable-preview', 'smoke-preview', 'deploy', 'attach',
+    'enable-preview', 'smoke-preview', 'deploy', 'attach',
     'smoke-domain', 'disable-preview', 'core-rejected',
   ]);
   assert.equal(savedRoute.hostname, domain);
@@ -439,7 +446,7 @@ const rollbackFailures = [
     workers: true, missingBindings: true, error: /belum mengonfirmasi binding backend/ },
 ];
 
-async function cafeReleaseFixture(t, { rollback = true, target = {}, recovery = {} } = {}) {
+async function cafeReleaseFixture(t, { rollback = true, landingOnly = false, target = {}, recovery = {} } = {}) {
   const { directory, projectId } = await project(t);
   await writeFile(join(directory, 'tampiloka.project.json'), JSON.stringify({ projectId, slug: 'kedai', template: 'cafe' }));
   await mkdir(join(directory, 'config'));
@@ -458,7 +465,7 @@ async function cafeReleaseFixture(t, { rollback = true, target = {}, recovery = 
     TAMPILOKA_CAFE_STAGING_ORIGIN: external,
     TAMPILOKA_STAGING_PORTAL_ORIGIN: portal,
   };
-  const options = { dir: directory, org: organizationId, domain, yes: true, rollback };
+  const options = { dir: directory, org: organizationId, domain, yes: true, rollback, 'landing-only': landingOnly };
   const plan = await deployLanding({ ...options, 'dry-run': true }, { env });
   const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
   const script = `${account}/scripts/${plan.worker}`;
@@ -505,7 +512,7 @@ async function cafeReleaseFixture(t, { rollback = true, target = {}, recovery = 
       if (method === 'PUT') return new Response(null, { status: 409 });
       return Response.json({
         projectId, organizationId, origin, clientId: plan.clientId, redirectUri: plan.redirectUri,
-        serviceId: plan.serviceId, serviceType: 'cafe', outletId: 'out_test', registered: true,
+        serviceId: plan.serviceId, serviceType: plan.serviceType, outletId: 'out_test', registered: true,
       });
     }
     if ([origin, external, `https://aaaaaaaa${previewSuffix}`].includes(base)) {
@@ -610,7 +617,7 @@ async function cafeReleaseFixture(t, { rollback = true, target = {}, recovery = 
     return { id, annotations: {
       'workers/message': `Tampiloka landing ${projectId} ${domain}${config}${spec.release ? ' backend-release=' + spec.release : ''}`,
       'workers/tag': spec.digest,
-    }, resources: spec.missingBindings ? {} : { bindings } };
+    }, resources: spec.missingBindings ? {} : { bindings: Object.hasOwn(spec, 'bindings') ? spec.bindings : bindings } };
   }
 
   return {
@@ -629,6 +636,15 @@ for (const target of rollbackFailures) test(`Cafe rollback rejects ${target.name
   assert.deepEqual(fixture.published, attempted ? [targetId, activeId] : []);
 });
 
+test('Cafe explicit landing-only rollback rejects a destination with unknown bindings', async (t) => {
+  const fixture = await cafeReleaseFixture(t, { landingOnly: true, target: { missingBindings: true } });
+  await assert.rejects(fixture.run(), /belum mengonfirmasi binding backend/);
+  assert.deepEqual(fixture.published, []);
+  assert.equal(fixture.deployments[0].versions[0].version_id, fixture.activeId);
+});
+
+const landingOnlyRecovery = { managed: false, workers: false, backendRelease: null, landingOnly: true, proof: [] };
+const unknownLandingBindings = { ...landingOnlyRecovery, error: /belum mengonfirmasi binding backend/ };
 const recoveryCases = [
   { name: 'refuses a missing receipt', error: /Versi privat Worker POS tidak dapat dibuktikan/, proof: ['deployment'] },
   { name: 'refuses a changed active backend', recorded: true, changed: true,
@@ -639,6 +655,11 @@ const recoveryCases = [
     error: /terpasang pada Workers Routes/, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
   { name: 'refuses missing binding details', recorded: true, missingBindings: true,
     error: /belum mengonfirmasi binding backend/, proof: [] },
+  { ...unknownLandingBindings, name: 'refuses absent bindings without a Cafe fingerprint', missingBindings: true },
+  { ...unknownLandingBindings, name: 'refuses null bindings without a Cafe fingerprint', bindings: null },
+  { ...unknownLandingBindings, name: 'refuses a binding object without a Cafe fingerprint', bindings: {} },
+  { ...unknownLandingBindings, name: 'refuses a malformed binding entry without a Cafe fingerprint',
+    bindings: [{ type: 'service', service: 'tl-pos-stg-unverified' }] },
   { name: 'refuses a concurrent landing deployment', recorded: true, landingChanged: true,
     error: /Deployment staging berubah sebelum pemulihan/, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
   { name: 'restores a verified Worker', recorded: true, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
@@ -647,7 +668,9 @@ const recoveryCases = [
     reactivated: true, proof: ['deployment', 'handlers', 'subdomain', 'domains', 'routes'] },
   { name: 'restores a managed Container with the expected release', workers: false, proof: ['deployment', 'handlers', 'subdomain', 'domains'] },
   { name: 'restores a legacy Cafe with the expected fingerprint', managed: false, workers: false, backendRelease: null, proof: [] },
-  { name: 'restores a landing-only version', managed: false, workers: false, backendRelease: null, landingOnly: true, proof: [] },
+  { ...landingOnlyRecovery, name: 'restores a landing-only version with empty bindings' },
+  { ...landingOnlyRecovery, name: 'restores a landing-only version with an unrelated binding',
+    bindings: [{ name: 'SITE_LABEL', type: 'plain_text', text: 'Cafe staging' }] },
 ];
 
 for (const rollback of [false, true]) {
