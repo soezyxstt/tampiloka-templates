@@ -170,6 +170,21 @@ function hasSingleParam(params, name, value) {
   return values.length === 1 && values[0] === value;
 }
 
+function hasSignedAuthorizationParams(params, expected) {
+  // Better Auth OAuth Provider 1.7.15 lists the signed fields, including ba_param itself, before adding sig.
+  const signedNames = [...expected.map(([name]) => name), 'exp', 'ba_iat', 'ba_param'].sort();
+  const declaredNames = params.getAll('ba_param').sort();
+  return declaredNames.length === signedNames.length &&
+    signedNames.every((name, index) => name === declaredNames[index]) &&
+    [...params.keys()].every((name) => name === 'sig' || signedNames.includes(name)) &&
+    expected.every(([name, value]) => hasSingleParam(params, name, value)) &&
+    ['exp', 'ba_iat'].every((name) => {
+      const values = params.getAll(name);
+      return values.length === 1 && /^[1-9]\d*$/.test(values[0]);
+    }) &&
+    params.getAll('sig').length === 1 && Boolean(params.get('sig')?.trim());
+}
+
 async function readIdentityRedirect(response) {
   const location = response?.headers.get('location');
   if (response?.status === 302) return location;
@@ -221,7 +236,9 @@ async function smokeIdentity(fetcher, plan) {
     resource: plan.issuer + '/api/auth/oauth2/userinfo', code_challenge_method: 'S256',
     state: searchParams.get('state'), code_challenge: searchParams.get('code_challenge'),
   };
-  if (!Object.entries(expectedParams).every(([name, value]) => hasSingleParam(searchParams, name, value)) ||
+  const expected = Object.entries(expectedParams);
+  if (searchParams.size !== expected.length ||
+      !expected.every(([name, value]) => hasSingleParam(searchParams, name, value)) ||
       !/^[\w-]{43}$/.test(expectedParams.state ?? '') || !/^[\w-]{43}$/.test(expectedParams.code_challenge ?? '')) {
     throw new Error('Rute login belum meminta klien dan callback yang terdaftar.');
   }
@@ -229,9 +246,7 @@ async function smokeIdentity(fetcher, plan) {
   // Both carry the authorization query signed by Identity on the staging web sign-in URL.
   const authorization = await fetcher(destination, { redirect: 'manual', signal: AbortSignal.timeout(10000) }).catch(() => null);
   const next = authorizationParams(await readIdentityRedirect(authorization), stagingSignIn);
-  if (!next || next.getAll('sig').length !== 1 || !next.get('sig')?.trim() ||
-      ['error', 'error_description', 'error_uri'].some((name) => next.has(name)) ||
-      !Object.entries(expectedParams).every(([name, value]) => hasSingleParam(next, name, value))) {
+  if (!next || !hasSignedAuthorizationParams(next, expected)) {
     throw new Error('Identity belum menerima permintaan OAuth untuk callback staging.');
   }
 }

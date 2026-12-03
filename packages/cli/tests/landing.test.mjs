@@ -332,6 +332,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   let registered = false;
   const signInPage = 'https://staging.tampiloka.site/auth/sign-in';
   let authorize = (next) => Response.redirect(next);
+  let landingAuthorizationParam;
   const jsonRedirect = (url) => Response.json({ redirect: true, url });
   const success = (result) => Response.json({ success: true, result });
   const fetcher = async (url, init = {}) => {
@@ -348,6 +349,8 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
         const next = new URL(signInPage);
         next.search = searchParams.toString();
         next.searchParams.set('exp', '1800000000');
+        next.searchParams.set('ba_iat', '1799999400000');
+        for (const name of [...next.searchParams.keys(), 'ba_param'].sort()) next.searchParams.append('ba_param', name);
         next.searchParams.set('sig', 'fixture');
         return authorize(next.href);
       }
@@ -391,7 +394,13 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       const worker = versions.get(id)?.worker;
       assert.ok(worker);
       if (pathname === '/health') events.push(base === origin ? 'smoke-domain' : 'smoke-preview');
-      return worker.default.fetch(new Request(url));
+      const response = await worker.default.fetch(new Request(url));
+      if (base === origin && pathname === '/auth/sign-in' && landingAuthorizationParam) {
+        const destination = new URL(response.headers.get('location'));
+        destination.searchParams.append(...landingAuthorizationParam);
+        return Response.redirect(destination);
+      }
+      return response;
     }
 
     assert.equal(base, 'https://api.cloudflare.com');
@@ -616,6 +625,14 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   assert.equal(first.versionId, appId);
   assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered']);
 
+  for (const extra of [['prompt', 'none'], ['sig', 'fixture']]) {
+    landingAuthorizationParam = extra;
+    authorize = () => assert.fail('Unexpected outgoing query must be rejected before calling Identity');
+    await assert.rejects(deploy(), /Rute login belum meminta klien dan callback yang terdaftar/);
+    assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered']);
+  }
+  landingAuthorizationParam = undefined;
+
   const mutateTarget = (value, change) => {
     const target = new URL(value);
     change(target.searchParams);
@@ -631,6 +648,13 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
     ['empty signature', (url) => mutateTarget(url, (params) => params.set('sig', ''))],
     ['duplicate signature', (url) => mutateTarget(url, (params) => params.append('sig', 'fixture'))],
     ['OAuth error in signed URL', (url) => url + '&error=access_denied'],
+    ['unexpected OAuth parameter', (url) => url + '&prompt=none'],
+    ['unexpected declared OAuth parameter', (url) => url + '&prompt=none&ba_param=prompt'],
+    ['post-login metadata on initial sign-in', (url) => url + '&ba_pl=fixture'],
+    ['unexpected declared field alone', (url) => url + '&ba_param=prompt'],
+    ['missing declared fields', (url) => mutateTarget(url, (params) => params.delete('ba_param'))],
+    ['duplicate expiry', (url) => mutateTarget(url, (params) => params.append('exp', params.get('exp')))],
+    ['invalid issued-at', (url) => mutateTarget(url, (params) => params.set('ba_iat', 'invalid'))],
     ['OAuth error in fragment', (url) => url + '#error=access_denied'],
     ['different state', (url) => mutateTarget(url, (params) => params.set('state', '_'.repeat(43)))],
     ['different challenge', (url) => mutateTarget(url, (params) => params.set('code_challenge', '_'.repeat(43)))],
