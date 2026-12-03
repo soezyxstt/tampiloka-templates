@@ -4,8 +4,9 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
-import { CAFE_WORKERS_ENTRYPOINT, cloudflare, request, smokeLanding } from './cloudflare.mjs';
+import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
+import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerReceipt, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
 import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
 import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -178,6 +179,7 @@ async function smokeIdentity(fetcher, plan) {
 
 export async function deployLanding(options, {
   env = process.env, fetcher = fetch, wait, infisical, signIn = signInDeployCli,
+  publishCafeWorker = deployCafeWorker,
   report = (message) => stderr.write(message + '\n'),
 } = {}) {
   const { TAMPILOKA_IDENTITY_ADMIN_TOKEN: suppliedToken, ...providerEnv } = env;
@@ -291,16 +293,28 @@ export async function deployLanding(options, {
     }
     let managedCafeDeployed = false;
     if (managedCafe) {
-      const reuse = await cloud.cafeBackendExists(managedCafe);
+      const receipt = managedCafe.workers ? cafeWorkerReceipt(accountId, managedCafe.release, env) : null;
+      const reuse = await cloud.cafeBackendExists(managedCafe, await receipt?.read());
       if (reuse) await cloud.assertCafeBackendPrivate(managedCafe);
-      else if (managedCafe.workers) await cloud.assertCafeBackendRoutesClear(managedCafe);
+      else if (receipt) {
+        await cloud.assertCafeBackendRoutesClear(managedCafe);
+        await receipt.prepare();
+      }
       const database = turso ? await provisionTurso(turso, plan, identity.outletId, providerEnv, { fetcher, run: infisical }) : {};
       const runtime = cafeRuntimeSettings(managedCafe, plan, identity.outletId, { ...providerEnv, ...database });
       if (!reuse) {
-        if (managedCafe.workers) {
+        if (receipt) {
           report('Build dan deploy POS Cafe ke Cloudflare Workers staging.');
-          await deployCafeWorker(managedCafe, runtime, providerEnv);
-          if (!await cloud.cafeBackendExists(managedCafe)) throw new Error('Versi Worker POS belum aktif.');
+          const versionId = await publishCafeWorker(managedCafe, runtime, providerEnv, {
+            async beforeUpload() {
+              if (await cloud.cafeBackendExists(managedCafe, await receipt.read())) {
+                throw new Error(unverifiedCafeWorker);
+              }
+              await cloud.assertCafeBackendRoutesClear(managedCafe);
+            },
+          });
+          await receipt.record(versionId);
+          await cloud.cafeBackendExists(managedCafe, versionId);
         } else {
           report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
           await deployCafeContainer(managedCafe, runtime, providerEnv);
@@ -401,7 +415,8 @@ async function rollbackLanding({ cloud, version, previous, fetcher, plan, outlet
   if (version.backendEntrypoint === CAFE_WORKERS_ENTRYPOINT) {
     const release = version.backendRelease;
     const backend = { workers: true, release, worker: 'tl-pos-stg-' + release.slice(0, 32), owner: `Tampiloka POS ${plan.projectId} ${release}` };
-    if (!await cloud.cafeBackendExists(backend)) throw new Error('Versi Worker POS untuk rollback belum aktif.');
+    const receipt = cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, release, env);
+    if (!await cloud.cafeBackendExists(backend, await receipt.read())) throw new Error('Versi Worker POS untuk rollback belum aktif.');
     await cloud.assertCafeBackendPrivate(backend);
   }
   const attempted = await cloud.current();

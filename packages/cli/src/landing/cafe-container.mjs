@@ -4,13 +4,14 @@ import { readFile, readdir, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { COMPATIBILITY_DATE } from './config.mjs';
+import { assertCafeWorkerEntry, cafeWorkerEntryPath, readCafeWorkerUpload } from './cafe-worker-proof.mjs';
 
 const commitHash = /^[0-9a-f]{40}$/;
 const runtimeRevision = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/;
 const imageExtension = /\.(?:avif|gif|ico|jpg|jpeg|png|svg|webp)$/i;
 const runtimes = ['Dockerfile', 'start.mjs', 'initialize.mjs', 'postgres.mjs', 'worker.mjs'];
 
-async function run(command, args, { cwd, env = buildEnvironment(), input, collect = false, stage }) {
+async function run(command, args, { cwd, env = buildEnvironment(), input, collect = false, preserveWhitespace = false, stage }) {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd, env, stdio: [input ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', 'ignore'],
@@ -21,7 +22,7 @@ async function run(command, args, { cwd, env = buildEnvironment(), input, collec
     });
     child.on('error', () => reject(new Error(`${stage} gagal dijalankan.`)));
     child.on('close', (code) => {
-      if (code === 0) resolve(stdout.trim());
+      if (code === 0) resolve(preserveWhitespace ? stdout : stdout.trim());
       else reject(new Error(`${stage} gagal (exit ${code ?? 'signal'}).`));
     });
     if (input) {
@@ -100,9 +101,9 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
       collect: true,
     });
     if (JSON.parse(config).main !== 'worker/entry.mjs') throw new Error('Konfigurasi Cafe Workers harus memakai entrypoint privat.');
-    await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/worker/entry.mjs'], {
-      stage: 'Periksa entrypoint privat Cafe Workers pada revisi tersebut',
-    });
+    assertCafeWorkerEntry(await run('git', ['-C', source, 'show', sourceCommit + ':' + cafeWorkerEntryPath], {
+      stage: 'Periksa entrypoint privat Cafe Workers pada revisi tersebut', collect: true, preserveWhitespace: true,
+    }));
   }
   const packageRevision = options['cafe-runtime-revision'] ?? '1';
   if (!runtimeRevision.test(packageRevision)) throw new Error('--cafe-runtime-revision harus berisi maksimal 40 karakter huruf, angka, titik, garis bawah atau hubung.');
@@ -131,7 +132,10 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
     [path, await readFile(new URL('./container/' + path, import.meta.url))])));
   const hash = createHash('sha256');
   hash.update(await readFile(new URL(import.meta.url)));
-  if (workers) hash.update('cloudflare-workers');
+  if (workers) {
+    hash.update('cloudflare-workers');
+    hash.update(await readFile(new URL('./cafe-worker-proof.mjs', import.meta.url)));
+  }
   hash.update(JSON.stringify({
     sourceCommit, packageRevision, database, storage, initialize,
     projectId: plan.projectId, origin: plan.origin, issuer: plan.issuer,
@@ -286,7 +290,7 @@ export async function deployCafeContainer(cafe, settings, env, { dryRun = false 
 }
 
 /** Build an exact, private Workers release without running Docker or the Next server. */
-export async function deployCafeWorker(cafe, settings, env, { dryRun = false } = {}) {
+export async function deployCafeWorker(cafe, settings, env, { dryRun = false, beforeUpload } = {}) {
   const context = await mkdtemp(join(tmpdir(), 'tampiloka-cafe-worker-'));
   try {
     await stageCafeBuild(cafe, context);
@@ -296,11 +300,16 @@ export async function deployCafeWorker(cafe, settings, env, { dryRun = false } =
     const wrangler = join(context, 'packages/cafe-core/node_modules/wrangler/bin/wrangler.js');
     const starter = join(context, 'apps/starter');
     const base = JSON.parse(await readFile(join(starter, 'wrangler.pos.jsonc'), 'utf8'));
+    const entry = join(context, cafeWorkerEntryPath);
+    if (base.main !== 'worker/entry.mjs' || !(await lstat(entry)).isFile()) {
+      throw new Error('Konfigurasi Cafe Workers harus memakai entrypoint privat.');
+    }
+    assertCafeWorkerEntry(await readFile(entry));
     const { TAMPILOKA_INITIALIZE_TURSO, ...variables } = settings.variables;
     const assets = [...cafe.files.keys()].some(path => path.startsWith('public/'));
     const config = {
       name: cafe.worker,
-      main: base.main,
+      main: 'worker/entry.mjs',
       compatibility_date: base.compatibility_date,
       compatibility_flags: base.compatibility_flags,
       workers_dev: false,
@@ -326,13 +335,20 @@ export async function deployCafeWorker(cafe, settings, env, { dryRun = false } =
       env: { ...runtime, ...variables, TAMPILOKA_INITIALIZE_TURSO, ...settings.secrets },
       stage: 'Verifikasi kepemilikan dan katalog database Cafe Workers',
     });
+    // Check the target again after the build and database work, immediately before upload.
+    await beforeUpload();
+    const output = join(context, 'wrangler-deploy.jsonl');
     await run('/bin/sh', ['-c', 'cat | "$@"', 'tampiloka-cafe-workers-deploy', process.execPath,
       ...args, '--tag', cafe.release, '--message', cafe.owner, '--secrets-file', '/dev/stdin'], {
       cwd: starter,
-      env: { ...runtime, CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: env.CLOUDFLARE_API_TOKEN },
+      env: {
+        ...runtime, CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: env.CLOUDFLARE_API_TOKEN,
+        WRANGLER_OUTPUT_FILE_PATH: output,
+      },
       input: JSON.stringify(settings.secrets),
       stage: 'Build dan deploy POS Cafe ke Cloudflare Workers',
     });
+    return await readCafeWorkerUpload(output, cafe.worker);
   } finally {
     await rm(context, { recursive: true, force: true });
   }

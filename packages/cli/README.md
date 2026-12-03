@@ -123,12 +123,18 @@ Pilih `database: "turso"` dan
 `objectStorage: "s3"` dengan bucket R2 privat. CLI memasang dependensi dari
 lockfile Cafe, memverifikasi kepemilikan database sebelum upload, dan
 menerbitkan backend yang hanya melayani lewat service binding `CafeBackend`.
-CLI memeriksa `workers.dev`, preview URL, custom domain, dan Workers Routes.
-Token harus dapat membaca daftar zona akun staging dan route pada zona tujuan
-serta setiap zona akun yang terlihat dalam daftar itu. Gunakan izin zona yang
-sudah tersedia. Jika pemeriksaan gagal, CLI menghentikan deploy. Entrypoint
-HTTP mengembalikan 404 untuk setiap permintaan langsung, termasuk dari route
-di luar cakupan token.
+CLI memeriksa `workers.dev`, preview URL, custom domain, dan Workers Routes
+pada zona tujuan. Token memerlukan izin baca Workers Routes pada zona tujuan.
+CLI memverifikasi entrypoint dalam arsip Git sebelum upload. Handler HTTP
+bawaan mengembalikan 404 untuk setiap permintaan langsung, termasuk melalui
+Workers Route di zona lain. Permintaan aset langsung juga melewati handler itu.
+
+CLI menyimpan ID versi yang dikembalikan Wrangler di
+`$XDG_STATE_HOME/tampiloka/cafe-workers` (bawaan `~/.local/state/tampiloka/cafe-workers`).
+Gunakan state lokal yang sama untuk deploy ulang dan rollback. CLI
+mengharuskan satu versi aktif yang cocok dengan catatan tersebut dan memiliki
+handler yang diharapkan. Jika catatan hilang, upload terputus tanpa menghasilkan
+ID, atau versi aktif berubah, deploy dengan `--cafe-runtime-revision` baru.
 
 Jalur ini ditujukan untuk Cloudflare Workers Free. Verifikasi staging dibatasi
 pada satu pesanan kasir. Gunakan hasil uji workerd lokal untuk membandingkan

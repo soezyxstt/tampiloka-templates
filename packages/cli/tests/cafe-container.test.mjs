@@ -9,6 +9,7 @@ import { cafeRuntimeSettings, cafeWranglerConfig, planCafeBackend, stageCafeBuil
 import { buildLanding, cafeConfigDigest, normalizeSite } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { cloudflare } from '../src/landing/cloudflare.mjs';
+import { cafeWorkerReceipt, readCafeWorkerUpload } from '../src/landing/cafe-worker-proof.mjs';
 import { parseArguments } from '../src/index.mjs';
 
 const plan = {
@@ -36,8 +37,23 @@ async function fixture(t) {
   await put(source, 'packages/cafe-core/routes/api/deployment.ts', 'export const release = process.env.TAMPILOKA_CAFE_BUILD_RELEASE;');
   await put(source, 'apps/starter/content/menu.json', { source: 'upstream' });
   await put(source, 'apps/starter/wrangler.pos.jsonc', { main: 'worker/entry.mjs', compatibility_date: '2026-12-03' });
-  await put(source, 'apps/starter/worker/entry.mjs', 'export { default } from "./index.ts";');
-  await put(source, 'apps/starter/worker/index.ts', 'export default { fetch: () => new Response() };');
+  await put(source, 'apps/starter/worker/entry.mjs', `import { WorkerEntrypoint } from 'cloudflare:workers';
+import { cafeBackend } from './index.ts';
+
+export class CafeBackend extends WorkerEntrypoint {
+  fetch(request) {
+    return cafeBackend.fetch(request, this.env);
+  }
+}
+
+// HTTP routes always reach the default entrypoint, even if a route is added later.
+export default {
+  fetch() {
+    return new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } });
+  },
+};
+`);
+  await put(source, 'apps/starter/worker/index.ts', 'export const cafeBackend = { fetch: () => new Response() };');
   await put(project, 'config/cafe.json', {
     modules: ['catalog', 'ordering', 'cashier'], venue: { tenantSlug: 'kedai', outletSlug: 'garut' },
   });
@@ -120,6 +136,18 @@ test('Workers stage isolates client data and assets and excludes container files
   await assert.rejects(readFile(join(target, 'Dockerfile')), { code: 'ENOENT' });
   await assert.rejects(readFile(join(target, 'apps/starter/next.config.mjs')), { code: 'ENOENT' });
   assert.equal(cafe.runtime.has('worker.mjs'), false);
+});
+
+test('Workers source selection rejects an unreviewed public entrypoint even when the named entrypoint remains', async (t) => {
+  const { project, source, put, commit } = await fixture(t);
+  const entry = 'apps/starter/worker/entry.mjs';
+  const changed = (await readFile(join(source, entry), 'utf8')).replace('status: 404', 'status: 200');
+  await put(source, entry, changed);
+  execFileSync('git', ['-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+    'commit', '-qam', 'Change direct HTTP behavior']);
+  const options = { 'cafe-source': source, 'cafe-runtime': 'workers' };
+  await assert.rejects(planCafeBackend(project, options, plan, null, plan.origin), /handler HTTP 404/);
+  await planCafeBackend(project, { ...options, 'cafe-ref': commit }, plan, null, plan.origin);
 });
 
 test('managed POS uses exact archived source, pinned runtime files, and only explicit client content', async (t) => {
@@ -313,13 +341,14 @@ test('greenfield SQLite ownership is atomic, verified even without init, and rej
   }
 });
 
-test('Workers reuse logs in with an in-memory owner token and never activates a mismatched build', async (t) => {
-  const { project, source, put } = await fixture(t);
+for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publishes only with a verified backend and matching build`, async (t) => {
+  const { directory, project, source, put } = await fixture(t);
   await put(project, 'tampiloka.project.json', { projectId: plan.projectId, slug: 'kedai', template: 'cafe' });
   await put(project, 'landing/site.json', { name: 'Kedai', outlets: [{ slug: 'garut', name: 'Garut' }] });
   await put(project, 'landing/style.css', '');
   const issuer = 'https://auth-staging.tampiloka.site';
   const env = {
+    XDG_STATE_HOME: join(directory, 'state'),
     TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'staging.example.test', TAMPILOKA_IDENTITY_URL: issuer,
     TAMPILOKA_STAGING_PORTAL_ORIGIN: 'https://portal.example.test', CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
     TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: '2'.repeat(32), CLOUDFLARE_API_TOKEN: 'fixture',
@@ -335,14 +364,21 @@ test('Workers reuse logs in with an in-memory owner token and never activates a 
   const expected = await deployLanding({ ...options, 'dry-run': true }, { env });
   const configDigest = await cafeConfigDigest(project);
   const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const receipt = cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, expected.cafeRelease, env);
   const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
   const backend = account + '/scripts/' + expected.cafeWorker;
   const script = account + '/scripts/' + expected.worker;
   const ok = (result) => Response.json({ success: true, result });
   const missing = () => Response.json({ errors: [{ code: 10007 }] }, { status: 404 });
   let upload;
+  let backendActive = mode !== 'fresh';
+  let backendUploads = 0;
   let releaseChecks = 0;
   let signIns = 0;
+  if (mode === 'reuse') {
+    await receipt.prepare();
+    await receipt.record(version);
+  }
   const fetcher = async (input, init = {}) => {
     const url = new URL(input);
     const { pathname } = url;
@@ -368,16 +404,19 @@ test('Workers reuse logs in with an in-memory owner token and never activates a 
     if (pathname === '/client/v4/zones/' + env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID) {
       return ok({ id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, status: 'active', name: 'example.test', account: { id: env.CLOUDFLARE_ACCOUNT_ID } });
     }
-    if (pathname.endsWith('/workers/routes')) return ok([]);
-    if (pathname === '/client/v4/zones') return Response.json({
-      success: true, result: [{ id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, account: { id: env.CLOUDFLARE_ACCOUNT_ID } }],
-      result_info: { count: 1, total_count: 1, total_pages: 1, page: 1, per_page: 50 },
-    });
+    if (pathname === `/client/v4/zones/${env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID}/workers/routes`) return ok([]);
     if (pathname === account + '/domains' || pathname.endsWith('/dns_records')) { assert.equal(method, 'GET'); return ok([]); }
-    if (pathname === backend + '/deployments') return ok({ deployments: [{ versions: [{ percentage: 100, version_id: version }] }] });
+    if (pathname === backend + '/deployments') {
+      return backendActive ? ok({ deployments: [{ versions: [{ percentage: 100, version_id: version }] }] }) : missing();
+    }
+    if (pathname === backend + '/versions') {
+      assert.equal(backendActive, false);
+      return missing();
+    }
     if (pathname === backend + '/versions/' + version) return ok({
+      id: version,
       annotations: { 'workers/message': `Tampiloka POS ${plan.projectId} ${expected.cafeRelease}`, 'workers/tag': expected.cafeRelease },
-      resources: { script: { named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
+      resources: { script: { handlers: ['fetch'], named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
     });
     if (pathname === backend + '/subdomain') return ok({ enabled: false, previews_enabled: false });
     if (pathname === script + '/deployments') { assert.equal(method, 'GET'); return missing(); }
@@ -394,8 +433,23 @@ test('Workers reuse logs in with an in-memory owner token and never activates a 
     signIns++;
     return { token: 'fixture-oauth-access', expiresAt: Date.now() + 60000 };
   };
-  await assert.rejects(deployLanding(options, { env, fetcher, signIn, wait: async () => {} }), /rilis staging yang diharapkan/);
+  const publishCafeWorker = async (cafe, _settings, _env, { beforeUpload }) => {
+    assert.equal(cafe.worker, expected.cafeWorker);
+    assert.equal(mode, 'fresh');
+    await beforeUpload();
+    backendUploads++;
+    backendActive = true;
+    return version;
+  };
+  await assert.rejects(deployLanding(options, { env, fetcher, signIn, publishCafeWorker, wait: async () => {}, report() {} }),
+    mode === 'unverified' ? /Versi privat Worker POS tidak dapat dibuktikan/ : /rilis staging yang diharapkan/);
   assert.equal(signIns, 1);
+  assert.equal(backendUploads, mode === 'fresh' ? 1 : 0);
+  if (mode === 'unverified') {
+    assert.equal(upload, undefined);
+    return;
+  }
+  assert.equal(await receipt.read(), version);
   assert.ok(releaseChecks > 0);
   assert.match(upload.annotations['workers/message'], new RegExp(`config-sha256=${configDigest} backend-release=${expected.cafeRelease}$`));
   assert.deepEqual(upload.bindings, [{
@@ -403,10 +457,9 @@ test('Workers reuse logs in with an in-memory owner token and never activates a 
   }]);
 });
 
-test('Worker backend privacy checks the target and all visible zone pages and fails closed', async () => {
+test('Worker backend privacy checks only target-zone routes and fails closed on target or public URL errors', async () => {
   const accountId = '1'.repeat(32);
   const zoneId = '2'.repeat(32);
-  const otherZone = '3'.repeat(32);
   const cafe = { worker: 'tl-pos-stg-' + 'a'.repeat(32), workers: true };
   const ok = (result) => Response.json({ success: true, result });
   const verify = async (failure, fresh = false) => {
@@ -415,34 +468,85 @@ test('Worker backend privacy checks the target and all visible zone pages and fa
       assert.equal(method, 'GET');
       const url = new URL(input);
       const { pathname } = url;
-      if (pathname.endsWith('/subdomain')) return ok({ enabled: false, previews_enabled: failure === 'preview' });
-      if (pathname.endsWith('/domains')) return ok(failure === 'domain' ? [{ hostname: 'bad.example.test' }] : []);
-      if (pathname.endsWith('/workers/routes')) {
-        const id = pathname.split('/')[4];
-        calls.push(id);
-        if (failure === 'scope' && id === otherZone) return new Response(null, { status: 403 });
-        if ((failure === 'target' && id === zoneId) || (failure === 'other' && id === otherZone)) {
-          return ok([{ pattern: '*.example.test/*', script: cafe.worker }]);
-        }
-        return ok([{ pattern: 'example.test/private/*', script: null }, { pattern: 'example.test/*', script: 'unrelated' }]);
+      if (pathname.endsWith('/subdomain')) {
+        return ok({ enabled: failure === 'subdomain', previews_enabled: failure === 'preview' });
       }
-      assert.equal(pathname, '/client/v4/zones');
-      assert.equal(url.searchParams.get('account.id'), accountId);
-      const page = Number(url.searchParams.get('page'));
-      return Response.json({
-        success: true, result: [{ id: page === 1 ? zoneId : otherZone, account: { id: accountId } }],
-        result_info: { count: 1, total_count: 2, total_pages: failure === 'pagination' ? 1 : 2, per_page: 1, page },
-      });
+      if (pathname.endsWith('/domains')) return ok(failure === 'domain' ? [{ hostname: 'bad.example.test' }] : []);
+      assert.equal(pathname, `/client/v4/zones/${zoneId}/workers/routes`);
+      calls.push(zoneId);
+      if (failure === 'scope') return new Response(null, { status: 403 });
+      if (failure === 'target') return ok([{ pattern: '*.example.test/*', script: cafe.worker }]);
+      if (failure === 'malformed') return ok([{ script: cafe.worker }]);
+      return ok([{ pattern: 'example.test/private/*', script: null }, { pattern: 'example.test/*', script: 'unrelated' }]);
     };
     const cloud = cloudflare({ accountId, zoneId, fetcher });
     const check = fresh ? cloud.assertCafeBackendRoutesClear : cloud.assertCafeBackendPrivate;
     if (failure) await assert.rejects(check(cafe), /privat|Workers Routes/);
     else {
       await check(cafe);
-      assert.deepEqual(calls, [zoneId, otherZone]);
+      assert.deepEqual(calls, [zoneId]);
     }
   };
-  for (const failure of [null, 'target', 'other', 'scope', 'pagination', 'preview', 'domain']) await verify(failure);
+  for (const failure of [null, 'target', 'scope', 'malformed', 'subdomain', 'preview', 'domain']) await verify(failure);
   await verify(null, true);
   await verify('target', true);
+});
+
+test('Worker version verification rejects matching annotations on unknown or additional versions', async () => {
+  const cafe = { worker: 'fixture', release: 'a'.repeat(64), owner: 'fixture-owner', workers: true };
+  const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const missing = () => Response.json({ errors: [{ code: 10007 }] }, { status: 404 });
+  const ok = result => Response.json({ success: true, result });
+  for (const failure of [null, 'different', 'split', 'named', 'default', 'wrong-id', 'no-proof', 'partial', 'history', 'absent', 'empty-absent']) {
+    const fetcher = async (input, init) => {
+      assert.equal(init.method, 'GET');
+      const { pathname } = new URL(input);
+      const active = { version_id: failure === 'different' ? other : version, percentage: 100 };
+      if (pathname.endsWith('/deployments')) {
+        if (['history', 'absent'].includes(failure)) return missing();
+        if (['partial', 'empty-absent'].includes(failure)) return ok({ deployments: [] });
+        const versions = failure === 'split' ? [active, { version_id: other, percentage: 0 }] : [active];
+        return ok({ deployments: [{ versions }] });
+      }
+      if (pathname.endsWith('/versions')) {
+        assert(['history', 'absent', 'partial', 'empty-absent'].includes(failure));
+        return ['absent', 'empty-absent'].includes(failure) ? missing() : ok({ items: [{ id: other }] });
+      }
+      assert.equal(pathname.split('/').at(-1), version);
+      return ok({
+        id: failure === 'wrong-id' ? other : version,
+        annotations: { 'workers/message': cafe.owner, 'workers/tag': cafe.release },
+        resources: { script: {
+          handlers: failure === 'default' ? [] : ['fetch'],
+          named_handlers: failure === 'named' ? [] : [{ name: 'CafeBackend', handlers: ['fetch'] }],
+        } },
+      });
+    };
+    const cloud = cloudflare({ accountId: '1'.repeat(32), fetcher });
+    const expectedVersion = ['no-proof', 'partial', 'history', 'absent', 'empty-absent'].includes(failure) ? null : version;
+    if (!failure || ['absent', 'empty-absent'].includes(failure)) {
+      assert.equal(await cloud.cafeBackendExists(cafe, expectedVersion), !failure);
+    } else {
+      await assert.rejects(cloud.cafeBackendExists(cafe, expectedVersion), /Versi privat Worker POS/);
+    }
+  }
+});
+
+test('Worker upload proof accepts only the uploader result for its exact Worker and is write-once', async (t) => {
+  const { directory } = await fixture(t);
+  const output = join(directory, 'wrangler-deploy.jsonl');
+  const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const deploy = JSON.stringify({ type: 'deploy', version: 1, worker_name: 'fixture', version_id: version });
+  await writeFile(output, deploy + '\n' + deploy);
+  await assert.rejects(readCafeWorkerUpload(output, 'fixture'), /Versi privat Worker POS/);
+  await writeFile(output, deploy + '\n');
+  await assert.rejects(readCafeWorkerUpload(output, 'unrelated'), /Versi privat Worker POS/);
+  const uploadedVersion = await readCafeWorkerUpload(output, 'fixture');
+  const receipt = cafeWorkerReceipt('1'.repeat(32), 'a'.repeat(64), { XDG_STATE_HOME: directory });
+  assert.equal(await receipt.read(), null);
+  await receipt.prepare();
+  await receipt.record(uploadedVersion);
+  await assert.rejects(receipt.record('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'), /Versi privat Worker POS/);
+  assert.equal(await receipt.read(), version);
 });
