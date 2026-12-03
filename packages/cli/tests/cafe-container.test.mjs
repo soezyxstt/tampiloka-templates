@@ -125,6 +125,11 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
   const generatedArgs = [...args, '--cafe-runtime', 'workers', '--turso-generation', selection];
   assert.deepEqual(JSON.parse(execFileSync(process.execPath, generatedArgs, { env, encoding: 'utf8' })), generated);
   assert.deepEqual(await deployLanding(generatedOptions, dependencies), generated);
+  const reuseVersion = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, [...generatedArgs, '--reuse-cafe-worker-version', reuseVersion],
+    { env, encoding: 'utf8' })), generated);
+  await assert.rejects(deployLanding({ ...generatedOptions, 'reuse-cafe-worker-version': 'latest' }, dependencies), /UUID versi Worker/);
+  await assert.rejects(deployLanding({ ...options, 'reuse-cafe-worker-version': reuseVersion }, dependencies), /--turso-generation/);
   await assert.rejects(deployLanding({ ...generatedOptions, 'provision-turso': false }, dependencies), /memerlukan deploy dengan --provision-turso/);
   await assert.rejects(deployLanding({ ...generatedOptions, 'cafe-runtime': 'containers' }, dependencies), /--cafe-runtime workers/);
   for (const command of ['create', 'rollback', 'adopt-turso']) {
@@ -154,6 +159,7 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
     if (pathname.endsWith('/domains') || pathname.endsWith('/dns_records')) return success([]);
     const landing = `${base}/accounts/${account}/workers/scripts/${generated.worker}`;
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    if (pathname.endsWith('/workers/workers')) return success(registered ? [] : [{ name: generated.worker, id: 'b'.repeat(32), deployed_on: '2026-12-03T00:00:00Z' }]);
     if (pathname === landing + '/deployments') return success({ deployments: registered ? [] : [
       { id, versions: [{ version_id: id, percentage: 100 }] },
     ] });
@@ -168,6 +174,14 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
   assert.equal(cloudReads, 0);
   liveOutletId = 'out_test';
   await assert.rejects(live(), /tidak dapat mengganti database/);
+  registered = false;
+  await assert.rejects(deployLanding({ ...liveOptions, 'reuse-cafe-worker-version': reuseVersion }, {
+    ...dependencies,
+    env: { ...liveEnv, XDG_STATE_HOME: join(project, 'test-state') },
+    fetcher: async (url, init) => new URL(url).pathname.endsWith('/workers/workers')
+      ? Response.json({ success: true, result: [] }) : fetcher(url, init),
+    publishCafeWorker: () => assert.fail('required reuse published a Worker without the pinned receipt'),
+  }), /Versi privat Worker POS tidak dapat dibuktikan/);
   registered = false;
   await assert.rejects(live(), /tidak dapat mengganti database/);
 
@@ -431,6 +445,11 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
   const missing = () => Response.json({ errors: [{ code: 10007 }] }, { status: 404 });
   let upload;
   let bootstrap;
+  let reservation;
+  let bootstrapDeployment;
+  const inventory = account + '/workers';
+  const workerId = 'b'.repeat(32);
+  const betaVersions = inventory + '/' + workerId + '/versions';
   let subdomain;
   let backendActive = mode !== 'fresh';
   let backendUploads = 0;
@@ -480,27 +499,31 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       resources: { script: { handlers: ['fetch'], named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
     });
     if (pathname === backend + '/subdomain') return ok({ enabled: false, previews_enabled: false });
-    if (pathname === account + '/scripts') { assert.equal(method, 'GET'); return ok([{ id: expected.cafeWorker }]); }
-    if (pathname === script) {
-      assert.equal(method, 'PUT');
-      assert.equal(bootstrap, undefined);
+    if (pathname === inventory && method === 'GET') return ok([]);
+    if (pathname === inventory && method === 'POST') {
+      assert.equal(reservation, undefined);
       assert.equal(backendActive, true);
-      const metadata = JSON.parse(await init.body.get('metadata').text());
+      reservation = { ...JSON.parse(init.body), id: workerId };
+      subdomain = reservation.subdomain;
+      return ok(reservation);
+    }
+    if (pathname === inventory + '/' + expected.worker) return ok({
+      ...reservation, subdomain, deployed_on: bootstrapDeployment ? '2026-12-03T00:00:00Z' : null,
+    });
+    if (pathname === betaVersions && method === 'GET') return ok([]);
+    if (pathname === betaVersions && method === 'POST') {
+      const metadata = JSON.parse(init.body);
       assert.deepEqual(metadata.bindings, []);
-      bootstrap = {
-        id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', annotations: metadata.annotations,
-        resources: { script: { handlers: ['fetch'] } },
-      };
-      subdomain = { enabled: true, previews_enabled: true };
-      return ok({ id: expected.worker });
+      bootstrap = { ...metadata, id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' };
+      return ok(bootstrap);
     }
-    if (pathname === script + '/deployments') {
-      assert.equal(method, 'GET');
-      return bootstrap ? ok({ deployments: [{
-        id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', versions: [{ version_id: bootstrap.id, percentage: 100 }],
-      }] }) : missing();
+    if (pathname === betaVersions + '/' + bootstrap?.id) return ok(bootstrap);
+    if (pathname === script + '/deployments' && method === 'POST') {
+      bootstrapDeployment = { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', ...JSON.parse(init.body) };
+      return ok(bootstrapDeployment);
     }
-    if (pathname === script + '/versions' && method === 'GET') return bootstrap ? ok({ items: [bootstrap] }) : missing();
+    if (pathname === script + '/deployments') return ok({ deployments: [bootstrapDeployment] });
+    if (pathname === script + '/versions' && method === 'GET') return ok({ items: [bootstrap] });
     if (pathname === script + '/versions/' + bootstrap?.id) return ok(bootstrap);
     if (pathname === script + '/versions') {
       assert.ok(bootstrap);

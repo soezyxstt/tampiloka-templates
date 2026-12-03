@@ -290,9 +290,10 @@ test('native POS opt-in permits only credentialless staff snapshot calls', async
   assert.equal((await worker.handleRequest(post(stream(Buffer.from('{'))), forbid)).status, 403);
 });
 
-test('first deploy recovers from a lost bootstrap response and deploys later versions without another script PUT', async (t) => {
+test('first deploy resumes create-only bootstrap and later updates use the ordinary upload path', async (t) => {
   const { directory, projectId } = await project(t);
   const env = {
+    XDG_STATE_HOME: join(directory, 'state'),
     TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
     TAMPILOKA_IDENTITY_URL: issuer,
     TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'test-token',
@@ -305,19 +306,23 @@ test('first deploy recovers from a lost bootstrap response and deploys later ver
   const plan = await deployLanding({ ...options, 'dry-run': true }, { env });
   const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
   const script = account + '/scripts/' + plan.worker;
+  const inventory = account + '/workers';
+  const workerId = 'b'.repeat(32);
+  const betaVersions = inventory + '/' + workerId + '/versions';
+  let reservation;
+  let bootstrap;
+  let bootstrapActive = false;
+  let breakProof;
   const previewSuffix = `-${plan.worker}.example.workers.dev`;
   const events = [];
   let savedRoute;
   const versions = new Map();
   const deployments = [];
   let subdomain;
-  let deploymentVisible = true;
-  let confirmPrivate = false;
   let previewAvailable = false;
   let rejectRegistration = true;
   let registered = false;
   const success = (result) => Response.json({ success: true, result });
-  const missing = () => Response.json({ success: false, errors: [{ code: 10007 }] }, { status: 404 });
   const fetcher = async (url, init = {}) => {
     const { origin: base, pathname, searchParams } = new URL(url);
     const method = init.method || 'GET';
@@ -372,48 +377,79 @@ test('first deploy recovers from a lost bootstrap response and deploys later ver
       savedRoute = null;
       return success(null);
     }
-    if (pathname === account + '/scripts' && method === 'GET') return success(versions.size ? [{ id: plan.worker }] : []);
-    if ((pathname === script && method === 'PUT') || (pathname === script + '/versions' && method === 'POST')) {
-      const bootstrap = pathname === script;
-      assert.equal(Boolean(versions.size), !bootstrap);
-      assert.deepEqual(subdomain, bootstrap ? undefined : { enabled: false, previews_enabled: false });
+    assert.equal(init.headers.authorization, 'Bearer test-cloudflare');
+    if (pathname === inventory && method === 'GET') return success(reservation ? [{
+      ...reservation, deployed_on: deployments.length ? '2026-12-03T00:00:00Z' : null,
+    }] : []);
+    if (pathname === inventory && method === 'POST') {
+      assert.equal(reservation, undefined);
+      const body = JSON.parse(init.body);
+      assert.equal(body.name, plan.worker);
+      assert.match(body.tags[0], /^tl-landing-[a-f0-9]{32}$/);
+      subdomain = { enabled: false, previews_enabled: false };
+      assert.deepEqual(body.subdomain, subdomain);
+      reservation = { id: workerId, ...body };
+      events.push('create');
+      throw new Error('lost create response');
+    }
+    if (pathname === inventory + '/' + plan.worker) return success({
+      ...reservation, subdomain, deployed_on: deployments.length ? '2026-12-03T00:00:00Z' : null,
+    });
+    if (pathname === betaVersions && method === 'GET') return success(bootstrap ? [bootstrap] : []);
+    if (pathname === betaVersions && method === 'POST') {
+      assert.equal(bootstrap, undefined);
+      const body = JSON.parse(init.body);
+      assert.equal(body.main_module, 'worker.mjs');
+      assert.deepEqual(body.bindings, []);
+      assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
+      assert.equal(body.annotations['workers/message'], `Tampiloka landing ${projectId} ${domain} bootstrap`);
+      assert.equal(body.modules.length, 1);
+      const worker = await import('data:text/javascript;base64,' + body.modules[0].content_base64);
+      assert.equal((await worker.default.fetch(new Request(origin + '/health'))).status, 404);
+      assert.equal((await worker.default.fetch(new Request(origin + '/api/v1/deployment'))).status, 404);
+      bootstrap = { ...body, id: randomUUID() };
+      events.push('bootstrap-upload');
+      throw new Error('lost bootstrap upload response');
+    }
+    if (pathname === betaVersions + '/' + bootstrap?.id) {
+      assert.equal(searchParams.get('include'), 'modules');
+      return success({ ...bootstrap, ...breakProof });
+    }
+    if (pathname === script + '/versions' && method === 'POST') {
+      assert.ok(bootstrapActive);
+      assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
       const metadata = JSON.parse(await init.body.get('metadata').text());
       assert.equal(metadata.main_module, 'worker.mjs');
-      const version = {
-        id: randomUUID(), annotations: metadata.annotations,
-        resources: { bindings: metadata.bindings, script: { handlers: ['fetch'] } },
-      };
+      const version = { id: randomUUID(), annotations: metadata.annotations,
+        resources: { bindings: metadata.bindings, script: { handlers: ['fetch'] } } };
       const worker = await import('data:text/javascript;base64,' + Buffer.from(await init.body.get('worker.mjs').text()).toString('base64'));
       versions.set(version.id, { version, worker });
-      if (bootstrap) {
-        assert.equal(version.annotations['workers/message'], `Tampiloka landing ${projectId} ${domain} bootstrap`);
-        assert.deepEqual(metadata.bindings, []);
-        assert.equal((await worker.default.fetch(new Request(origin + '/health'))).status, 404);
-        assert.equal((await worker.default.fetch(new Request(origin + '/api/v1/deployment'))).status, 404);
-        events.push('bootstrap');
-        deployments.unshift({ id: randomUUID(), versions: [{ percentage: 100, version_id: version.id }] });
-        subdomain = { enabled: true, previews_enabled: true };
-        throw new Error('lost bootstrap response');
-      }
       events.push('upload');
       return success(version);
     }
     if (pathname === script + '/versions' && method === 'GET') {
-      return versions.size ? success({ items: [...versions.values()].map(({ version: { id, annotations } }) => ({ id, annotations })) }) : missing();
+      assert.ok(bootstrapActive);
+      return success({ items: [bootstrap, ...[...versions.values()].map(({ version }) => version)] });
     }
+    if (pathname === script + '/versions/' + bootstrap?.id) return success(bootstrap);
     if (pathname.startsWith(script + '/versions/') && method === 'GET') return success(versions.get(pathname.split('/').at(-1)).version);
     if (pathname === script + '/deployments' && method === 'GET') {
-      return deploymentVisible && deployments.length ? success({ deployments }) : missing();
+      assert.ok(deployments.length, 'A missing script does not require this read');
+      return success({ deployments });
     }
     if (pathname === script + '/deployments' && method === 'POST') {
-      events.push('deploy');
       const deployment = { id: randomUUID(), ...JSON.parse(init.body) };
-      assert.deepEqual(deployment.versions, [{ percentage: 100, version_id: [...versions.keys()].at(-1) }]);
+      assert.deepEqual(deployment.versions, [{ percentage: 100, version_id: bootstrapActive ? [...versions.keys()].at(-1) : bootstrap.id }]);
       deployments.unshift(deployment);
+      if (!bootstrapActive) {
+        bootstrapActive = true;
+        events.push('bootstrap-deploy');
+        throw new Error('lost bootstrap deployment response');
+      }
+      events.push('deploy');
       return success(deployment);
     }
     if (pathname === script + '/subdomain' && method === 'GET') {
-      if (!subdomain.previews_enabled && !confirmPrivate) return success({ ...subdomain, enabled: true });
       return success({ ...subdomain, ...(previewAvailable && { preview_url_suffix: previewSuffix }) });
     }
     if (pathname === script + '/subdomain' && method === 'POST') {
@@ -427,15 +463,34 @@ test('first deploy recovers from a lost bootstrap response and deploys later ver
 
   const deploy = () => deployLanding(options, { env, fetcher, report: () => {} });
   await assert.rejects(deploy(), /Buat Worker landing awal gagal terhubung/);
-  assert.deepEqual(events.splice(0), ['bootstrap']);
+  assert.deepEqual(events.splice(0), ['create']);
+  await assert.rejects(deploy(), /Unggah modul bootstrap Worker landing gagal terhubung/);
+  assert.deepEqual(events.splice(0), ['bootstrap-upload']);
 
-  deploymentVisible = false;
-  await assert.rejects(deploy(), /belum mengonfirmasi deployment bootstrap/);
-  assert.deepEqual(events, []);
-  deploymentVisible = true;
+  const originalReservation = reservation;
+  for (const changed of [{ tags: [] }, { id: 'f'.repeat(32) }]) {
+    reservation = { ...originalReservation, ...changed };
+    await assert.rejects(deploy(), /Kepemilikan Worker landing awal/);
+    assert.deepEqual(events, []);
+  }
+  reservation = originalReservation;
+  for (const changed of [
+    { bindings: undefined }, { bindings: [{ name: 'CAFE_BACKEND', type: 'service' }] },
+    { modules: [{ ...bootstrap.modules[0], content_base64: Buffer.from('foreign bytes').toString('base64') }] },
+    { annotations: {} },
+  ]) {
+    breakProof = changed;
+    await assert.rejects(deploy(), /bootstrap Worker landing tidak cocok/);
+    assert.deepEqual(events, []);
+  }
+  breakProof = undefined;
+  await assert.rejects(deploy(), /Terapkan versi Worker staging gagal terhubung/);
+  assert.deepEqual(events.splice(0), ['bootstrap-deploy']);
+
+  subdomain = { enabled: true, previews_enabled: false };
   await assert.rejects(deploy(), /masih memiliki workers.dev atau URL preview aktif/);
-  assert.deepEqual(events.splice(0), ['disable-preview']);
-  confirmPrivate = true;
+  assert.deepEqual(events, []);
+  subdomain = { enabled: false, previews_enabled: true };
   await assert.rejects(deploy(), /URL verifikasi versi tidak tersedia/);
   assert.deepEqual(events.splice(0), ['disable-preview', 'upload', 'enable-preview', 'disable-preview']);
   assert.equal(savedRoute, undefined);
@@ -443,7 +498,7 @@ test('first deploy recovers from a lost bootstrap response and deploys later ver
 
   await assert.rejects(deploy(), /HTTP 409/);
   assert.deepEqual(events.splice(0), [
-    'disable-preview', 'enable-preview', 'smoke-preview', 'deploy', 'attach',
+    'enable-preview', 'smoke-preview', 'deploy', 'attach',
     'smoke-domain', 'disable-preview', 'core-rejected',
   ]);
   assert.equal(savedRoute.hostname, domain);
@@ -463,41 +518,47 @@ test('first deploy recovers from a lost bootstrap response and deploys later ver
   assert.deepEqual(events, ['upload', 'enable-preview', 'smoke-preview', 'deploy', 'smoke-domain', 'disable-preview', 'core-registered']);
 });
 
-test('first upload requires exact absence, empty routes and a free name in the script inventory', async (t) => {
+test('bootstrap fails closed on inventory, routes and create conflicts', async (t) => {
   const worker = 'tl-stg-test';
   const accountId = '1'.repeat(32);
   const zoneId = '2'.repeat(32);
   const account = `/client/v4/accounts/${accountId}/workers`;
-  const script = account + '/scripts/' + worker;
-  const missing = (status = 404, codes = [10007]) => Response.json({
+  const inventory = account + '/workers';
+  const workerId = 'e'.repeat(32);
+  const rejected = (status, codes) => Response.json({
     success: false, errors: codes.map((code) => ({ code })),
   }, { status });
-  const success = (result) => Response.json({ success: true, result });
+  const success = (result, result_info) => Response.json({ success: true, result, result_info });
   for (const [name, changedPath, reply, error] of [
-    ['an unrelated 404', script + '/versions', () => missing(404, [10000]), /HTTP 404, kode 10000/],
-    ['a bad request with code 10007', script + '/versions', () => missing(400), /HTTP 400, kode 10007/],
-    ['multiple errors on a 404', script + '/versions', () => missing(404, [10007, 10000]), /HTTP 404/],
-    ['a denied check', script + '/deployments', () => missing(403), /HTTP 403/],
-    ['an empty deployment history', script + '/deployments', () => success({ deployments: [] }), /berubah sebelum pembuatan/],
-    ['an empty version history', script + '/versions', () => success({ items: [] }), /tanpa riwayat versi/],
-    ['an existing script in inventory', account + '/scripts', () => success([{ id: worker }]), /nama Worker landing tersedia/],
-    ['an unreadable script inventory', account + '/scripts', () => success([{ id: null }]), /nama Worker landing tersedia/],
+    ['an unrelated 404', inventory, () => rejected(404, [10000]), /HTTP 404, kode 10000/],
+    ['a script missing code on inventory', inventory, () => rejected(404, [10007]), /HTTP 404, kode 10007/],
+    ['a denied inventory', inventory, () => rejected(403, [10007]), /HTTP 403/],
+    ['an unreadable inventory', inventory, () => success([{ id: null }]), /inventaris Worker Cloudflare tidak valid/i],
+    ['a name claimed on page two', inventory, (page) => page === '1' ?
+      success([{ id: 'b'.repeat(32), name: 'another-worker' }], { page: 1, total_pages: 2 }) :
+      success([{ id: workerId, name: worker }], { page: 2, total_pages: 2 }), /Kepemilikan Worker landing awal/],
     ['an existing Workers Route', `/client/v4/zones/${zoneId}/workers/routes`,
       () => success([{ pattern: domain + '/*', script: worker }]), /terpasang pada Workers Routes/],
     ['an existing custom domain', account + '/domains',
       () => success([{ id: 'route', hostname: domain, service: worker, zone_id: zoneId, enabled: true }]), /domain kustom/],
+    ['a concurrent create conflict', null, null, /Buat Worker landing awal gagal \(HTTP 409/],
   ]) {
-    await t.test(name, async () => {
+    await t.test(name, async (t) => {
+      const { directory } = await project(t);
       const writes = [];
-      const cloud = cloudflare({ accountId, zoneId, token: 'fixture', worker, domain, projectId: 'test', async fetcher(url, init) {
-        const { pathname } = new URL(url);
-        if (init.method !== 'GET') writes.push([pathname, init.method]);
-        if (pathname === changedPath) return reply();
-        if (pathname.startsWith(script + '/')) return missing();
-        return success([]);
-      } });
+      const cloud = cloudflare({ accountId, zoneId, token: 'fixture', worker, domain, projectId: 'test',
+        env: { XDG_STATE_HOME: directory }, async fetcher(url, init) {
+          const { pathname, searchParams } = new URL(url);
+          if (init.method !== 'GET') {
+            writes.push([pathname, init.method]);
+            return rejected(409, [10000]);
+          }
+          if (pathname === changedPath) return reply(searchParams.get('page'));
+          return success([]);
+        },
+      });
       await assert.rejects(cloud.prepare({}), error);
-      assert.deepEqual(writes, []);
+      assert.deepEqual(writes, changedPath ? [] : [[inventory, 'POST']]);
     });
   }
 });

@@ -6,7 +6,7 @@ import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
-import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerReceipt, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
+import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerReceipt, cafeWorkerVersionId, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
 import { adoptTurso, planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
 import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -201,6 +201,10 @@ export async function deployLanding(options, {
       !options['provision-turso'] || options['cafe-runtime'] !== 'workers')) {
     throw new Error('--turso-generation memerlukan deploy dengan --provision-turso dan --cafe-runtime workers.');
   }
+  const requiredCafeVersion = options['reuse-cafe-worker-version'];
+  if (requiredCafeVersion !== undefined && (generation === undefined || !cafeWorkerVersionId.test(requiredCafeVersion))) {
+    throw new Error('--reuse-cafe-worker-version memerlukan UUID versi Worker dan --turso-generation.');
+  }
   if (options.preflight && options['dry-run']) throw new Error('Pilih --preflight atau --dry-run.');
   const project = await loadLanding(directory);
   const { projectId, slug, site } = project;
@@ -312,7 +316,7 @@ export async function deployLanding(options, {
     throw new Error('ID akun dan zona Cloudflare harus 32 digit heksadesimal.');
   }
   const cloud = cloudflare({
-    accountId, zoneId, domain, worker, projectId, fetcher, token: setting(env, 'CLOUDFLARE_API_TOKEN'),
+    accountId, zoneId, domain, worker, projectId, fetcher, env, token: setting(env, 'CLOUDFLARE_API_TOKEN'),
   });
   const lock = await acquireDeployLock(directory);
 
@@ -339,7 +343,10 @@ export async function deployLanding(options, {
         throw new Error('--turso-generation tidak dapat mengganti database pada layanan atau Worker aktif.');
       }
       const receipt = managedCafe.workers ? cafeWorkerReceipt(accountId, managedCafe.release, env) : null;
-      const reuse = await cloud.cafeBackendExists(managedCafe, await receipt?.read());
+      const recordedVersion = await receipt?.read();
+      if (requiredCafeVersion && recordedVersion !== requiredCafeVersion) throw new Error(unverifiedCafeWorker);
+      const reuse = await cloud.cafeBackendExists(managedCafe, recordedVersion);
+      if (requiredCafeVersion && !reuse) throw new Error(unverifiedCafeWorker);
       if (reuse) await cloud.assertCafeBackendPrivate(managedCafe);
       else if (receipt) {
         await cloud.assertCafeBackendRoutesClear(managedCafe);

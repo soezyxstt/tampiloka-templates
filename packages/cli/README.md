@@ -67,8 +67,9 @@ meneruskannya sebagai `TAMPILOKA_IDENTITY_ADMIN_TOKEN` hanya untuk proses CLI.
 Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
 `CLOUDFLARE_API_TOKEN`, `TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID`, dan
 `TAMPILOKA_STAGING_DOMAIN_SUFFIX`. Scope token Cloudflare pada akun dan zona
-staging. Gunakan Workers Scripts Write pada akun staging untuk daftar skrip,
-unggahan skrip dan versi, deployment, subdomain Worker, serta custom domain.
+staging. Gunakan Workers Scripts Write pada akun staging untuk inventaris dan
+pembuatan Worker, unggahan dan pembacaan versi, deployment, subdomain Worker,
+serta custom domain.
 Pada zona tujuan, gunakan Zone Read, DNS Read, dan Workers Routes Write untuk
 membaca route dan memasang domain kustom. Akun memerlukan subdomain
 `workers.dev` untuk smoke versi sebelum memasang domain kustom.
@@ -103,11 +104,18 @@ diautentikasi untuk outlet yang dimaksud sebelum melaporkan sukses. `--landing-o
 POS. Gunakan proyek terpisah untuk jalur itu. Tipe layanan, organisasi dan origin
 yang terdaftar bersifat tetap bagi satu ID proyek.
 
-Pada deploy pertama, CLI mengonfirmasi nama Worker tersedia dan tanpa rute,
-lalu mengunggah Worker sementara yang hanya mengembalikan HTTP 404. CLI
-memastikan `workers.dev` dan URL preview nonaktif sebelum mengunggah versi
-landing. Setelah itu, CLI memakai URL preview untuk memverifikasi versi sebelum
-mengaktifkannya dan memasang domain. Worker sementara tidak menjadi tujuan rollback.
+Pada deploy pertama, CLI memeriksa inventaris dan rute, lalu memakai
+[Create Worker](https://developers.cloudflare.com/api/resources/workers/subresources/beta/subresources/workers/methods/create/)
+dengan `workers.dev` dan URL preview nonaktif.
+[Cloudflare menolak nama yang sudah dipakai](https://developers.cloudflare.com/workers/platform/infrastructure-as-code/#cloudflare-rest-api).
+CLI menyimpan bukti reservasi dalam `$XDG_STATE_HOME/tampiloka/landing-workers`
+(bawaan `~/.local/state/tampiloka/landing-workers`). Gunakan state lokal yang
+sama saat mengulang deploy pertama. CLI mengunggah modul sementara yang hanya
+mengembalikan HTTP 404 ke ID Worker yang dicatat, lalu membaca kembali modul,
+anotasi, dan daftar binding kosong sebelum mengaktifkannya melalui API deployment.
+CLI memastikan Worker tetap privat sebelum mengunggah versi landing, kemudian
+memakai URL preview untuk memverifikasi versi sebelum mengaktifkannya dan
+memasang domain. Rollback hanya memilih rilis landing.
 
 Jalankan ulang perintah yang sama jika ada respons provider yang hilang. CLI
 memeriksa state Cloudflare/Core dan mengenali versi dari hash build. Jika
@@ -144,6 +152,11 @@ Gunakan state lokal yang sama untuk deploy ulang dan rollback. CLI
 mengharuskan satu versi aktif yang cocok dengan catatan tersebut dan memiliki
 handler yang diharapkan. Jika catatan hilang, upload terputus tanpa menghasilkan
 ID, atau versi aktif berubah, deploy dengan `--cafe-runtime-revision` baru.
+
+Untuk mengulang satu generasi Turso yang sudah disiapkan, sertakan
+`--reuse-cafe-worker-version <uuid>` bersama `--turso-generation`. CLI
+mengharuskan ID itu cocok dengan catatan upload dan versi privat yang aktif.
+Database dan kredensial Turso harus sudah tercatat untuk generasi tersebut.
 
 Jalur ini ditujukan untuk Cloudflare Workers Free. Verifikasi staging dibatasi
 pada satu pesanan kasir. Gunakan hasil uji workerd lokal untuk membandingkan
