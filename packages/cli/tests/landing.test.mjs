@@ -330,6 +330,9 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   let rejectPreviewBuild = false;
   let rejectRegistration = true;
   let registered = false;
+  const signInPage = 'https://staging.tampiloka.site/auth/sign-in';
+  let authorize = (next) => Response.redirect(next);
+  const jsonRedirect = (url) => Response.json({ redirect: true, url });
   const success = (result) => Response.json({ success: true, result });
   const fetcher = async (url, init = {}) => {
     const { origin: base, pathname, searchParams } = new URL(url);
@@ -339,7 +342,15 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       if (pathname === '/.well-known/openid-configuration') return Response.json({
         issuer, authorization_endpoint: authorization, code_challenge_methods_supported: ['S256'],
       });
-      if (url.startsWith(authorization + '?')) return Response.redirect(issuer + '/login?sig=fixture');
+      if (pathname === '/api/auth/oauth2/authorize') {
+        assert.equal(init.redirect, 'manual');
+        assert.equal(init.headers, undefined);
+        const next = new URL(signInPage);
+        next.search = searchParams.toString();
+        next.searchParams.set('exp', '1800000000');
+        next.searchParams.set('sig', 'fixture');
+        return authorize(next.href);
+      }
       assert.match(pathname, /\/v1\/organizations\/org_test\/client-landings\//);
       if (method === 'PUT') {
         assert.equal(JSON.parse(init.body).origin, origin);
@@ -358,7 +369,10 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       });
     }
     if (base === origin || base.endsWith(previewSuffix)) {
-      if (base === origin) assert.ok(savedRoute);
+      if (base === origin) {
+        assert.ok(savedRoute);
+        if (pathname === '/auth/sign-in') assert.equal(init.redirect, 'manual');
+      }
       else {
         assert.equal(init.redirect, 'error');
         assert.equal(init.headers, undefined);
@@ -601,6 +615,69 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   assert.equal(first.build, plan.build);
   assert.equal(first.versionId, appId);
   assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered']);
+
+  const mutateTarget = (value, change) => {
+    const target = new URL(value);
+    change(target.searchParams);
+    return target.href;
+  };
+  const invalidTargets = [
+    ['denied callback', () => plan.redirectUri + '?error=access_denied'],
+    ['signed cross-origin redirect', (url) => url.replace(signInPage, 'https://elsewhere.test/auth/sign-in')],
+    ['wrong sign-in path', (url) => url.replace('/auth/sign-in?', '/auth/consent?')],
+    ['relative redirect', (url) => url.replace(new URL(signInPage).origin, '')],
+    ['malformed target', () => 'https://[invalid'],
+    ['missing signature', (url) => mutateTarget(url, (params) => params.delete('sig'))],
+    ['empty signature', (url) => mutateTarget(url, (params) => params.set('sig', ''))],
+    ['duplicate signature', (url) => mutateTarget(url, (params) => params.append('sig', 'fixture'))],
+    ['OAuth error in signed URL', (url) => url + '&error=access_denied'],
+    ['OAuth error in fragment', (url) => url + '#error=access_denied'],
+    ['different state', (url) => mutateTarget(url, (params) => params.set('state', '_'.repeat(43)))],
+    ['different challenge', (url) => mutateTarget(url, (params) => params.set('code_challenge', '_'.repeat(43)))],
+    ['different PKCE method', (url) => mutateTarget(url, (params) => params.set('code_challenge_method', 'plain'))],
+    ['duplicate challenge', (url) => mutateTarget(url, (params) => params.append('code_challenge', params.get('code_challenge')))],
+    ['different callback', (url) => mutateTarget(url, (params) => params.set('redirect_uri', 'https://elsewhere.test'))],
+  ];
+  let oversizedCancelled = false;
+  const invalidResponses = [
+    ['HTTP denial', (url) => Response.json({ redirect: true, url }, { status: 403 })],
+    ['non-redirect JSON', (url) => Response.json({ redirect: false, url })],
+    ['truthy redirect flag', (url) => Response.json({ redirect: 'true', url })],
+    ['non-string URL', (url) => Response.json({ redirect: true, url: [url] })],
+    ['additional response error', (url) => Response.json({ redirect: true, url, error: 'access_denied' })],
+    ['conflicting Location', (url) => Response.json({ redirect: true, url }, { headers: { location: url } })],
+    ['wrong media type', (url) => new Response(JSON.stringify({ redirect: true, url }))],
+    ['malformed JSON', () => new Response('{', { headers: { 'content-type': 'application/json' } })],
+    ['oversized streamed JSON', (url) => new Response(new ReadableStream({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode(JSON.stringify({ redirect: true, url })));
+        controller.enqueue(encoder.encode(' '.repeat(8 * 1024)));
+      },
+      cancel() { oversizedCancelled = true; },
+    }), { headers: { 'content-type': 'application/json' } })],
+    ['authorization fetch error', async (url) => { throw new Error(url); }],
+  ];
+  for (const [name, reply] of [...invalidResponses, ...invalidTargets.flatMap(([label, change]) => [
+    [`JSON ${label}`, (url) => jsonRedirect(change(url))],
+    [`302 ${label}`, (url) => new Response(null, { status: 302, headers: { location: change(url) } })],
+  ])]) {
+    authorize = reply;
+    await assert.rejects(deploy(), {
+      message: /^Identity belum menerima permintaan OAuth untuk callback staging\. Registrasi Identity mungkin sudah tersimpan\./,
+    }, name);
+    assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered'], name);
+  }
+  assert.equal(oversizedCancelled, true);
+
+  assert.equal(registered, true);
+  authorize = jsonRedirect;
+  const repeat = await deploy();
+  assert.equal(repeat.verified, true);
+  assert.equal(repeat.build, first.build);
+  assert.equal(repeat.versionId, appId);
+  assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered']);
+
   await assert.rejects(deployLanding({ ...options, rollback: true }, { env, fetcher, report: () => {} }), /Belum ada versi staging sebelumnya/);
   assert.deepEqual(events, []);
 

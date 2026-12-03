@@ -12,6 +12,8 @@ import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const accountIdentifier = /^[a-f0-9]{32}$/i;
+const stagingSignIn = 'https://staging.tampiloka.site/auth/sign-in';
+const identityRedirectBodyLimit = 8 * 1024;
 
 function setting(env, name) {
   if (!env[name]) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
@@ -158,6 +160,48 @@ async function smokeStaff(fetcher, plan, outletId, portal, token, backend) {
   }
 }
 
+function authorizationParams(destination, endpoint) {
+  if (!destination?.startsWith(endpoint + '?') || /[#\s\p{Cc}]/u.test(destination)) return null;
+  return new URL(destination).searchParams;
+}
+
+function hasSingleParam(params, name, value) {
+  const values = params.getAll(name);
+  return values.length === 1 && values[0] === value;
+}
+
+async function readIdentityRedirect(response) {
+  const location = response?.headers.get('location');
+  if (response?.status === 302) return location;
+  const contentType = response?.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (response?.status !== 200 || location !== null || contentType !== 'application/json' || !response.body) return null;
+
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(identityRedirectBodyLimit);
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > bytes.length - length) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
+    if (payload?.redirect === true && typeof payload.url === 'string' && Object.keys(payload).length === 2) {
+      return payload.url;
+    }
+  } catch {
+    // Keep response bytes and signed URLs out of CLI diagnostics.
+  } finally {
+    reader.releaseLock();
+  }
+  return null;
+}
+
 async function smokeIdentity(fetcher, plan) {
   const discovery = await request(fetcher, plan.issuer + '/.well-known/openid-configuration', {}, 'Discovery Identity');
   const metadata = await discovery.json().catch(() => null);
@@ -168,20 +212,26 @@ async function smokeIdentity(fetcher, plan) {
   }
   const begin = await fetcher(plan.origin + '/auth/sign-in', { redirect: 'manual', signal: AbortSignal.timeout(10000) });
   const destination = begin.headers.get('location');
-  if (begin.status !== 302 || !destination?.startsWith(authorizationEndpoint + '?')) {
+  const searchParams = authorizationParams(destination, authorizationEndpoint);
+  if (begin.status !== 302 || !searchParams) {
     throw new Error('Landing belum mengarahkan login ke Identity.');
   }
-  const { searchParams } = new URL(destination);
-  if (searchParams.get('client_id') !== plan.clientId || searchParams.get('redirect_uri') !== plan.redirectUri ||
-      searchParams.get('scope') !== LANDING_SCOPES || searchParams.get('code_challenge_method') !== 'S256' ||
-      !/^[\w-]{43}$/.test(searchParams.get('state') ?? '') ||
-      !/^[\w-]{43}$/.test(searchParams.get('code_challenge') ?? '')) {
+  const expectedParams = {
+    client_id: plan.clientId, redirect_uri: plan.redirectUri, scope: LANDING_SCOPES, response_type: 'code',
+    resource: plan.issuer + '/api/auth/oauth2/userinfo', code_challenge_method: 'S256',
+    state: searchParams.get('state'), code_challenge: searchParams.get('code_challenge'),
+  };
+  if (!Object.entries(expectedParams).every(([name, value]) => hasSingleParam(searchParams, name, value)) ||
+      !/^[\w-]{43}$/.test(expectedParams.state ?? '') || !/^[\w-]{43}$/.test(expectedParams.code_challenge ?? '')) {
     throw new Error('Rute login belum meminta klien dan callback yang terdaftar.');
   }
-  const authorization = await fetcher(destination, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
-  const next = new URL(authorization.headers.get('location') || plan.redirectUri, plan.issuer);
-  if (authorization.status !== 302 || next.href.startsWith(plan.redirectUri) ||
-      next.searchParams.has('error') || !next.searchParams.has('sig')) {
+  // Better Auth OAuth Provider 1.7.15 returns a 302 for navigation and JSON for fetch.
+  // Both carry the authorization query signed by Identity on the staging web sign-in URL.
+  const authorization = await fetcher(destination, { redirect: 'manual', signal: AbortSignal.timeout(10000) }).catch(() => null);
+  const next = authorizationParams(await readIdentityRedirect(authorization), stagingSignIn);
+  if (!next || next.getAll('sig').length !== 1 || !next.get('sig')?.trim() ||
+      ['error', 'error_description', 'error_uri'].some((name) => next.has(name)) ||
+      !Object.entries(expectedParams).every(([name, value]) => hasSingleParam(next, name, value))) {
     throw new Error('Identity belum menerima permintaan OAuth untuk callback staging.');
   }
 }
