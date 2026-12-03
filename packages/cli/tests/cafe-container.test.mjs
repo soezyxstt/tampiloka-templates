@@ -437,6 +437,14 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
   const expected = await deployLanding({ ...options, 'dry-run': true }, { env });
   const configDigest = await cafeConfigDigest(project);
   const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const candidate = '7a7987ad-e5eb-4b51-93e7-2f08aff5da9c';
+  const candidateAnnotations = {
+    'workers/message': `Tampiloka landing ${plan.projectId} ${new URL(plan.origin).hostname} config-sha256=${configDigest} backend-release=${expected.cafeRelease}`,
+    'workers/tag': expected.build,
+  };
+  const candidateBindings = [{
+    name: 'CAFE_BACKEND', type: 'service', service: expected.cafeWorker, environment: 'production', entrypoint: 'CafeBackend',
+  }];
   const receipt = cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, expected.cafeRelease, env);
   const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
   const backend = account + '/scripts/' + expected.cafeWorker;
@@ -450,10 +458,13 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
   const inventory = account + '/workers';
   const workerId = 'b'.repeat(32);
   const betaVersions = inventory + '/' + workerId + '/versions';
+  const previewSuffix = `-${expected.worker}.staging.workers.dev`;
   let subdomain;
   let backendActive = mode !== 'fresh';
   let backendUploads = 0;
   let releaseChecks = 0;
+  let staffChecks = 0;
+  let privacyChecks = 0;
   let signIns = 0;
   if (mode === 'reuse') {
     await receipt.prepare();
@@ -467,17 +478,30 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       assert.equal(init.headers.authorization, 'Bearer fixture-oauth-access');
       return Response.json({ ...expected, registered: false, outletId: 'out_fixture' });
     }
-    if (url.hostname.endsWith('.workers.dev')) {
+    if (url.origin === `https://${candidate.slice(0, 8)}${previewSuffix}`) {
+      assert.equal(init.headers, undefined);
+      assert.equal(init.redirect, 'error');
+      if (!subdomain.previews_enabled) {
+        assert.equal(pathname, '/health');
+        privacyChecks++;
+        return new Response(null, { status: 404 });
+      }
       if (pathname === '/health') return Response.json({ ok: true, projectId: plan.projectId, build: expected.build });
       if (pathname === '/') return new Response('', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': expected.build } });
       if (pathname === '/style.css') return new Response('', { headers: { 'content-type': 'text/css' } });
+      if (pathname === '/api/v1/snapshot') {
+        assert.equal(url.searchParams.get('surface'), 'staff');
+        assert.equal(url.searchParams.get('outlet'), 'garut');
+        staffChecks++;
+        return Response.json({ error: { code: 'AUTH_TOKEN_REQUIRED' } }, { status: 401 });
+      }
       assert.equal(pathname, '/api/v1/deployment');
       releaseChecks++;
       return Response.json({
         ready: true, projectId: plan.projectId, issuer, organizationId: plan.organizationId,
         outletId: 'out_fixture', serviceId: expected.serviceId, tenantSlug: 'kedai', outletSlug: 'garut',
         databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_garut', configDigest,
-        buildRelease: 'f'.repeat(64),
+        buildRelease: mode === 'reuse' ? expected.cafeRelease : 'f'.repeat(64),
       }, { headers: { 'x-tampiloka-cafe-release': expected.cafeRelease } });
     }
     assert.equal(url.hostname, 'api.cloudflare.com');
@@ -508,7 +532,8 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       return ok(reservation);
     }
     if (pathname === inventory + '/' + expected.worker) return ok({
-      ...reservation, subdomain, deployed_on: bootstrapDeployment ? '2026-12-03T00:00:00Z' : null,
+      ...reservation, deployed_on: bootstrapDeployment ? '2026-12-03T00:00:00Z' : null,
+      subdomain: { ...subdomain, preview_url_suffix: previewSuffix, url: `https://${previewSuffix.slice(1)}` },
     });
     if (pathname === betaVersions && method === 'GET') return ok([]);
     if (pathname === betaVersions && method === 'POST') {
@@ -524,11 +549,25 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       return ok({ id, annotations, main_module, modules });
     }
     if (pathname === script + '/deployments' && method === 'POST') {
+      if (bootstrapDeployment) {
+        assert.equal(mode, 'reuse');
+        assert.deepEqual(JSON.parse(init.body).versions, [{ version_id: candidate, percentage: 100 }]);
+        assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
+        assert.equal(staffChecks, 1);
+        assert.equal(privacyChecks, 1);
+        return Response.json({ success: false }, { status: 503 });
+      }
       bootstrapDeployment = { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', ...JSON.parse(init.body) };
       return ok(bootstrapDeployment);
     }
     if (pathname === script + '/deployments') return ok({ deployments: [bootstrapDeployment] });
-    if (pathname === script + '/versions' && method === 'GET') return ok({ items: [bootstrap] });
+    if (pathname === script + '/versions' && method === 'GET') return ok({ items: [
+      ...(mode === 'reuse' ? [{ id: candidate, annotations: candidateAnnotations, metadata: {}, number: 2 }] : []),
+      { id: bootstrap.id, annotations: bootstrap.annotations, metadata: {}, number: 1 },
+    ] });
+    if (pathname === script + '/versions/' + candidate) return ok({
+      id: candidate, annotations: candidateAnnotations, resources: { bindings: candidateBindings },
+    });
     if (pathname === script + '/versions/' + bootstrap?.id) {
       assert.equal(method, 'GET');
       return ok({ id: bootstrap.id, annotations: bootstrap.annotations, resources: { bindings: bootstrap.bindings } });
@@ -537,11 +576,11 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       assert.ok(bootstrap);
       assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
       upload = JSON.parse(await init.body.get('metadata').text());
-      return ok({ id: version });
+      return ok({ id: candidate });
     }
     assert.equal(pathname, script + '/subdomain');
     if (method === 'POST') subdomain = JSON.parse(init.body);
-    return ok({ ...subdomain, preview_url_suffix: `-${expected.worker}.staging.workers.dev` });
+    return ok(subdomain);
   };
   const signIn = async (input) => {
     assert.deepEqual(input, { issuer, fetcher });
@@ -557,7 +596,8 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
     return version;
   };
   await assert.rejects(deployLanding(options, { env, fetcher, signIn, publishCafeWorker, wait: async () => {}, report() {} }),
-    mode === 'unverified' ? /Versi privat Worker POS tidak dapat dibuktikan/ : /rilis staging yang diharapkan/);
+    { fresh: /rilis staging yang diharapkan/, reuse: /Terapkan versi Worker staging gagal \(HTTP 503\)/,
+      unverified: /Versi privat Worker POS tidak dapat dibuktikan/ }[mode]);
   assert.equal(signIns, 1);
   assert.equal(backendUploads, mode === 'fresh' ? 1 : 0);
   if (mode === 'unverified') {
@@ -566,10 +606,14 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
   }
   assert.equal(await receipt.read(), version);
   assert.ok(releaseChecks > 0);
-  assert.match(upload.annotations['workers/message'], new RegExp(`config-sha256=${configDigest} backend-release=${expected.cafeRelease}$`));
-  assert.deepEqual(upload.bindings, [{
-    name: 'CAFE_BACKEND', type: 'service', service: expected.cafeWorker, environment: 'production', entrypoint: 'CafeBackend',
-  }]);
+  assert.equal(privacyChecks, 1);
+  if (mode === 'reuse') {
+    assert.equal(upload, undefined);
+    assert.equal(staffChecks, 1);
+  } else {
+    assert.deepEqual(upload.annotations, candidateAnnotations);
+    assert.deepEqual(upload.bindings, candidateBindings);
+  }
 });
 
 test('Worker backend privacy checks only target-zone routes and fails closed on target or public URL errors', async () => {

@@ -307,7 +307,9 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
   const script = account + '/scripts/' + plan.worker;
   const inventory = account + '/workers';
-  const workerId = 'b'.repeat(32);
+  const workerId = '283fa4dd69134a588c27d9da3e3aa574';
+  const bootstrapId = '08194d42-0b85-494c-865e-8d9d9bd6b1ba';
+  const appId = '7a7987ad-e5eb-4b51-93e7-2f08aff5da9c';
   const betaVersions = inventory + '/' + workerId + '/versions';
   let reservation;
   let bootstrap;
@@ -320,7 +322,12 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   const versions = new Map();
   const deployments = [];
   let subdomain;
-  let previewAvailable = false;
+  let metadataSuffix;
+  let enabledMetadata;
+  let legacyEnabledSuffix;
+  let loseEnableResponse = false;
+  let stayPublic = false;
+  let rejectPreviewBuild = false;
   let rejectRegistration = true;
   let registered = false;
   const success = (result) => Response.json({ success: true, result });
@@ -352,7 +359,19 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
     }
     if (base === origin || base.endsWith(previewSuffix)) {
       if (base === origin) assert.ok(savedRoute);
-      else assert.equal(subdomain.previews_enabled, true);
+      else {
+        assert.equal(init.redirect, 'error');
+        assert.equal(init.headers, undefined);
+        assert.equal(subdomain.enabled, false);
+        if (!subdomain.previews_enabled) {
+          assert.equal(pathname, '/health');
+          assert.equal(init.cache, 'no-store');
+          assert.ok([...versions.keys()].some((id) => base === `https://${id.slice(0, 8)}${previewSuffix}`));
+          events.push('privacy-check');
+          return new Response(null, { status: stayPublic ? 200 : 404 });
+        }
+        if (rejectPreviewBuild) return new Response(null, { status: 200 });
+      }
       const id = base === origin ? deployments[0].versions[0].version_id
         : [...versions.keys()].find((id) => base === `https://${id.slice(0, 8)}${previewSuffix}`);
       const worker = versions.get(id)?.worker;
@@ -393,9 +412,14 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       events.push('create');
       throw new Error('lost create response');
     }
-    if (pathname === inventory + '/' + plan.worker) return success({
-      ...reservation, subdomain, deployed_on: deployments.length ? '2026-12-03T00:00:00Z' : null,
-    });
+    if (pathname === inventory + '/' + plan.worker) {
+      const { settings, ...overrides } = subdomain.previews_enabled ? enabledMetadata ?? {} : {};
+      return success({
+        ...reservation, deployed_on: deployments.length ? '2026-12-03T00:00:00Z' : null,
+        subdomain: { ...subdomain, preview_url_suffix: metadataSuffix, url: `https://${previewSuffix.slice(1)}`, ...settings },
+        ...overrides,
+      });
+    }
     if (pathname === betaVersions && method === 'GET') return success(bootstrap ? [{ id: bootstrap.id }] : []);
     if (pathname === betaVersions && method === 'POST') {
       assert.equal(bootstrap, undefined);
@@ -408,7 +432,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       const worker = await import('data:text/javascript;base64,' + body.modules[0].content_base64);
       assert.equal((await worker.default.fetch(new Request(origin + '/health'))).status, 404);
       assert.equal((await worker.default.fetch(new Request(origin + '/api/v1/deployment'))).status, 404);
-      bootstrap = { ...body, id: randomUUID() };
+      bootstrap = { ...body, id: bootstrapId };
       events.push('bootstrap-upload');
       throw new Error('lost bootstrap upload response');
     }
@@ -423,7 +447,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
       const metadata = JSON.parse(await init.body.get('metadata').text());
       assert.equal(metadata.main_module, 'worker.mjs');
-      const version = { id: randomUUID(), annotations: metadata.annotations,
+      const version = { id: versions.size ? randomUUID() : appId, annotations: metadata.annotations,
         resources: { bindings: metadata.bindings, script: { handlers: ['fetch'] } } };
       const worker = await import('data:text/javascript;base64,' + Buffer.from(await init.body.get('worker.mjs').text()).toString('base64'));
       versions.set(version.id, { version, worker });
@@ -432,7 +456,8 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
     }
     if (pathname === script + '/versions' && method === 'GET') {
       assert.ok(bootstrapActive);
-      return success({ items: [bootstrap, ...[...versions.values()].map(({ version }) => version)] });
+      const summary = ({ id, annotations }) => ({ id, annotations, metadata: {}, number: 1 });
+      return success({ items: [...versions.values()].map(({ version }) => summary(version)).reverse().concat(summary(bootstrap)) });
     }
     if (pathname === script + '/versions/' + bootstrap?.id) {
       assert.equal(method, 'GET');
@@ -446,7 +471,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       return success({ deployments });
     }
     if (pathname === script + '/deployments' && method === 'POST') {
-      const deployment = { id: randomUUID(), ...JSON.parse(init.body) };
+      const deployment = { id: bootstrapActive ? randomUUID() : '9bd32f19-a9dc-467a-aba7-d2ef4729ff44', ...JSON.parse(init.body) };
       assert.deepEqual(deployment.versions, [{ percentage: 100, version_id: bootstrapActive ? [...versions.keys()].at(-1) : bootstrap.id }]);
       deployments.unshift(deployment);
       if (!bootstrapActive) {
@@ -458,18 +483,19 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
       return success(deployment);
     }
     if (pathname === script + '/subdomain' && method === 'GET') {
-      return success({ ...subdomain, ...(previewAvailable && { preview_url_suffix: previewSuffix }) });
+      return success({ ...subdomain, ...(subdomain.previews_enabled && legacyEnabledSuffix && { preview_url_suffix: legacyEnabledSuffix }) });
     }
     if (pathname === script + '/subdomain' && method === 'POST') {
       subdomain = JSON.parse(init.body);
       assert.equal(subdomain.enabled, false);
       events.push(subdomain.previews_enabled ? 'enable-preview' : 'disable-preview');
-      return success({});
+      if (subdomain.previews_enabled && loseEnableResponse) throw new Error('lost enable response');
+      return success(subdomain);
     }
     assert.fail(`Unexpected request: ${method} ${pathname}`);
   };
 
-  const deploy = () => deployLanding(options, { env, fetcher, report: () => {} });
+  const deploy = () => deployLanding(options, { env, fetcher, wait: async () => {}, report: () => {} });
   await assert.rejects(deploy(), /Buat Worker landing awal gagal terhubung/);
   assert.deepEqual(events.splice(0), ['create']);
   await assert.rejects(deploy(), /Unggah modul bootstrap Worker landing gagal terhubung/);
@@ -520,14 +546,52 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   assert.deepEqual(events, []);
   subdomain = { enabled: false, previews_enabled: true };
   await assert.rejects(deploy(), /URL verifikasi versi tidak tersedia/);
-  assert.deepEqual(events.splice(0), ['disable-preview', 'upload', 'enable-preview', 'disable-preview']);
+  assert.deepEqual(events.splice(0), ['disable-preview', 'upload']);
   assert.equal(savedRoute, undefined);
-  previewAvailable = true;
+  const foreignSuffix = `-${plan.worker}.foreign.workers.dev`;
+  for (const badSuffix of [`-other-worker.example.workers.dev`, previewSuffix + '.example.test',
+    previewSuffix + '\n', previewSuffix + '@example.test', previewSuffix + ':443', previewSuffix + '/health',
+    previewSuffix + '?x=1', previewSuffix + '#fragment', `-${plan.worker}.-bad.workers.dev`]) {
+    metadataSuffix = badSuffix;
+    await assert.rejects(deploy(), /URL verifikasi versi tidak tersedia/);
+    assert.deepEqual(events, []);
+  }
+  metadataSuffix = previewSuffix;
+  // The sanitized readback captured disabled flags. Enabled fixtures model the documented contracts.
+  for (const metadata of [
+    { name: 'other-worker' }, { id: randomUUID() }, { settings: { preview_url_suffix: undefined } },
+    { settings: { preview_url_suffix: foreignSuffix, url: `https://${foreignSuffix.slice(1)}` } },
+    { settings: { url: 'https://outside.example.test' } },
+  ]) {
+    enabledMetadata = metadata;
+    await assert.rejects(deploy(), /URL verifikasi versi/);
+    assert.deepEqual(events.splice(0), ['enable-preview', 'disable-preview', 'privacy-check']);
+  }
+  enabledMetadata = undefined;
+  legacyEnabledSuffix = foreignSuffix;
+  await assert.rejects(deploy(), /suffix URL verifikasi versi tidak cocok/);
+  assert.deepEqual(events.splice(0), ['enable-preview', 'disable-preview', 'privacy-check']);
+  legacyEnabledSuffix = undefined;
+  loseEnableResponse = true;
+  await assert.rejects(deploy(), /Aktifkan URL verifikasi versi gagal terhubung/);
+  assert.deepEqual(events.splice(0), ['enable-preview', 'disable-preview', 'privacy-check']);
+  loseEnableResponse = false;
+  rejectPreviewBuild = true;
+  await assert.rejects(deploy(), /Smoke landing gagal/);
+  assert.deepEqual(events.splice(0), ['enable-preview', 'disable-preview', 'privacy-check']);
+  rejectPreviewBuild = false;
+  stayPublic = true;
+  await assert.rejects(deploy(), /privasi Worker belum terverifikasi/);
+  assert.deepEqual(events.splice(0), ['enable-preview', 'smoke-preview', 'disable-preview', ...Array(5).fill('privacy-check')]);
+  stayPublic = false;
+  assert.equal(deployments[0].versions[0].version_id, bootstrapId);
+  assert.equal(savedRoute, undefined);
+  assert.equal(versions.size, 1);
 
   await assert.rejects(deploy(), /HTTP 409/);
   assert.deepEqual(events.splice(0), [
-    'enable-preview', 'smoke-preview', 'deploy', 'attach',
-    'smoke-domain', 'disable-preview', 'core-rejected',
+    'enable-preview', 'smoke-preview', 'disable-preview', 'privacy-check', 'deploy', 'attach',
+    'smoke-domain', 'core-rejected',
   ]);
   assert.equal(savedRoute.hostname, domain);
 
@@ -535,6 +599,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   const first = await deploy();
   assert.equal(first.verified, true);
   assert.equal(first.build, plan.build);
+  assert.equal(first.versionId, appId);
   assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered']);
   await assert.rejects(deployLanding({ ...options, rollback: true }, { env, fetcher, report: () => {} }), /Belum ada versi staging sebelumnya/);
   assert.deepEqual(events, []);
@@ -543,7 +608,7 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
   const update = await deploy();
   assert.equal(update.verified, true);
   assert.notEqual(update.versionId, first.versionId);
-  assert.deepEqual(events, ['upload', 'enable-preview', 'smoke-preview', 'deploy', 'smoke-domain', 'disable-preview', 'core-registered']);
+  assert.deepEqual(events, ['upload', 'enable-preview', 'smoke-preview', 'disable-preview', 'privacy-check', 'deploy', 'smoke-domain', 'core-registered']);
 });
 
 test('bootstrap fails closed on inventory, routes and create conflicts', async (t) => {
@@ -677,6 +742,7 @@ async function cafeReleaseFixture(t, { rollback = true, landingOnly = false, tar
   const otherBackendId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const currentDeployment = '22222222-2222-4222-8222-222222222222';
   const previewSuffix = `-${plan.worker}.staging.workers.dev`;
+  let subdomain = { enabled: false, previews_enabled: false };
   const versionSpecs = new Map([
     [targetId, {
       digest: rollback ? 'a'.repeat(64) : plan.build,
@@ -717,6 +783,7 @@ async function cafeReleaseFixture(t, { rollback = true, landingOnly = false, tar
       });
     }
     if ([origin, external, `https://aaaaaaaa${previewSuffix}`].includes(base)) {
+      if (base.endsWith(previewSuffix) && !subdomain.previews_enabled) return new Response(null, { status: 404 });
       const id = base === origin ? deployments[0].versions[0].version_id : targetId;
       const spec = versionSpecs.get(id);
       if (pathname === '/health') return Response.json({ ok: true, projectId, build: spec.digest });
@@ -802,7 +869,14 @@ async function cafeReleaseFixture(t, { rollback = true, landingOnly = false, tar
       assert.equal(method, 'POST');
       return success({ id: targetId });
     }
-    if (pathname === script + '/subdomain') return success({ enabled: false, previews_enabled: true, preview_url_suffix: previewSuffix });
+    if (pathname === `${account}/workers/${plan.worker}`) return success({
+      id: 'b'.repeat(32), name: plan.worker,
+      subdomain: { ...subdomain, preview_url_suffix: previewSuffix, url: `https://${previewSuffix.slice(1)}` },
+    });
+    if (pathname === script + '/subdomain') {
+      if (method === 'POST') subdomain = JSON.parse(init.body);
+      return success(subdomain);
+    }
     const id = pathname.split('/').at(-1);
     assert.equal(pathname, `${script}/versions/${id}`);
     return success(landingVersion(id));

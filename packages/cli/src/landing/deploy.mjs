@@ -382,7 +382,6 @@ export async function deployLanding(options, {
     }
 
     let version = previous;
-    let previewsMayBeEnabled = false;
     let releaseId;
     let routingAttempted = false;
     let identityWriteUncertain = false;
@@ -393,11 +392,11 @@ export async function deployLanding(options, {
         report('Unggah dan periksa versi Worker staging.');
         const prepared = await cloud.prepare(build, managedCafe?.worker, cafe?.bindingEntrypoint, initialActive);
         version = prepared.version;
-        previewsMayBeEnabled = true;
-        const previewUrl = await cloud.enablePreview(version);
-        await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
-        if (managedCafe) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
-        else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
+        await cloud.verifyPreview(version, async (previewUrl) => {
+          await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
+          if (managedCafe) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
+          else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
+        }, wait);
         if (prepared.active?.bootstrap) await cloud.assertLandingUnrouted();
         const active = await cloud.current();
         if (active?.deploymentId !== prepared.active?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
@@ -413,10 +412,7 @@ export async function deployLanding(options, {
       const backend = managedCafe
         ? await waitForCafeRelease(fetcher, origin, plan, identity.outletId, cafe, wait)
         : cafe && await smokeCafe(fetcher, origin, plan, identity.outletId, cafe);
-      if (previewsMayBeEnabled || previous?.digest === build.digest) {
-        await cloud.disablePreview();
-        previewsMayBeEnabled = false;
-      }
+      if (!releaseId) await cloud.disablePreview(undefined, wait);
 
       report('Daftarkan origin, outlet, layanan, dan callback di Core Identity.');
       let registered;
@@ -441,9 +437,6 @@ export async function deployLanding(options, {
     } catch (error) {
       const cleanupFailed = [];
       let restored = false;
-      if (previewsMayBeEnabled) {
-        try { await cloud.disablePreview(); } catch { cleanupFailed.push('Nonaktifkan preview Worker.'); }
-      }
       if (!identityWriteUncertain && releaseId && previous) {
         try {
           restored = await restoreLanding({

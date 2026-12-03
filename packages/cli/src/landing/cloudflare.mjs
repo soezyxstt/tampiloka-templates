@@ -310,10 +310,36 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     return active;
   }
 
-  async function disablePreview() {
-    await call('Nonaktifkan URL verifikasi versi', `${script}/subdomain`, {
-      method: 'POST', json: privateSubdomain,
-    });
+  async function disablePreview(origin, wait = delay) {
+    const stage = 'Nonaktifkan URL verifikasi versi';
+    let disabled = false;
+    for (const interval of [0, 1000, 2000, 4000, 8000]) {
+      if (interval) await wait(interval);
+      if (!disabled) {
+        // Read back even if the write response was lost.
+        await call(stage, `${script}/subdomain`, { method: 'POST', json: privateSubdomain }).catch(() => {});
+      }
+      const settings = await call(stage, `${script}/subdomain`).catch(() => null);
+      disabled = settings?.enabled === false && settings.previews_enabled === false;
+      if (!disabled) continue;
+      if (!origin) return;
+      const response = await request(fetcher, origin + '/health', { cache: 'no-store' }, stage).catch(() => null);
+      if (response?.status === 404) return;
+    }
+    throw new Error(`${stage}: privasi Worker belum terverifikasi. Periksa Cloudflare staging.`);
+  }
+
+  async function readPreviewWorker(expectedId) {
+    const resource = await call('Baca metadata URL verifikasi versi', `${workers}/${worker}`);
+    const settings = resource?.subdomain;
+    const suffix = settings?.preview_url_suffix;
+    const host = typeof suffix === 'string' && /^-([a-z0-9-]+)\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev$/.exec(suffix);
+    if (resource?.name !== worker || typeof resource.id !== 'string' || !landingWorkerId.test(resource.id) ||
+        (expectedId && resource.id !== expectedId) || !host || host[0] !== suffix || host[1] !== worker ||
+        (settings.url !== undefined && settings.url !== `https://${suffix.slice(1)}`)) {
+      throw new Error('URL verifikasi versi tidak tersedia atau metadata Worker tidak cocok. Periksa subdomain workers.dev akun staging.');
+    }
+    return { id: resource.id, suffix };
   }
 
   async function release(version) {
@@ -398,7 +424,6 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         const settings = await call('Periksa akses publik Worker landing', `${script}/subdomain`);
         if (settings?.enabled === false && settings.previews_enabled === true) {
           await disablePreview();
-          assertPrivateSubdomain(await call('Periksa akses publik Worker landing', `${script}/subdomain`));
         } else {
           assertPrivateSubdomain(settings);
         }
@@ -430,17 +455,34 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         active,
       };
     },
-    async enablePreview(version) {
-      await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {
-        method: 'POST', json: { enabled: false, previews_enabled: true },
-      });
-      const settings = await call('Baca URL verifikasi versi', `${script}/subdomain`);
-      const suffix = settings?.preview_url_suffix;
-      if (settings?.enabled !== false || settings.previews_enabled !== true || typeof suffix !== 'string' ||
-          !new RegExp(`^-${worker}\\.[a-z0-9-]+\\.workers\\.dev$`).test(suffix)) {
-        throw new Error('URL verifikasi versi tidak tersedia. Periksa subdomain workers.dev akun staging.');
+    async verifyPreview(version, verify, wait) {
+      if (typeof version?.id !== 'string' || version.id.length !== 36 || !versionId.test(version.id) || worker.length > 54) {
+        throw new Error('ID atau hostname versi verifikasi Worker tidak valid.');
       }
-      return `https://${version.id.slice(0, 8)}${suffix}`;
+      const { id, suffix } = await readPreviewWorker(await proof.workerId());
+      const origin = `https://${version.id.slice(0, 8)}${suffix}`;
+      let failure;
+      try {
+        await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {
+          method: 'POST', json: { enabled: false, previews_enabled: true },
+        });
+        const settings = await call('Baca status URL verifikasi versi', `${script}/subdomain`);
+        const enabled = await readPreviewWorker(id);
+        if (settings?.enabled !== false || settings.previews_enabled !== true || enabled.suffix !== suffix ||
+            (settings.preview_url_suffix !== undefined && settings.preview_url_suffix !== suffix)) {
+          throw new Error('Status atau suffix URL verifikasi versi tidak cocok.');
+        }
+        await verify(origin);
+      } catch (error) {
+        failure = error;
+      }
+      try {
+        await disablePreview(origin, wait);
+      } catch (error) {
+        if (failure) throw new Error(`${failure.message} ${error.message}`, { cause: failure });
+        throw error;
+      }
+      if (failure) throw failure;
     },
     disablePreview,
     release,
