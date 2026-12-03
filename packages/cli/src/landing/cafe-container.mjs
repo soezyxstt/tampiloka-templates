@@ -75,7 +75,8 @@ async function projectFiles(directory) {
   return files;
 }
 
-export async function planCafeContainer(directory, options, plan, turso) {
+export async function planCafeBackend(directory, options, plan, turso, portal) {
+  const workers = options['cafe-runtime'] === 'workers';
   const source = resolve(options['cafe-source']);
   const selection = options['cafe-ref'] ?? 'HEAD';
   if (selection !== 'HEAD' && !commitHash.test(selection)) throw new Error('--cafe-ref harus SHA commit Git lengkap.');
@@ -93,11 +94,22 @@ export async function planCafeContainer(directory, options, plan, turso) {
   await run('git', ['-C', source, 'grep', '-q', 'TAMPILOKA_CAFE_BUILD_RELEASE', sourceCommit, '--', 'packages/cafe-core/routes/api/deployment.ts'], {
     stage: 'Periksa dukungan identitas rilis Cafe pada revisi tersebut',
   });
+  if (workers) {
+    await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/wrangler.pos.jsonc'], {
+      stage: 'Periksa dukungan Cafe Workers pada revisi tersebut',
+    });
+    await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/worker/index.ts'], {
+      stage: 'Periksa entry point Cafe Workers pada revisi tersebut',
+    });
+  }
   const packageRevision = options['cafe-runtime-revision'] ?? '1';
   if (!runtimeRevision.test(packageRevision)) throw new Error('--cafe-runtime-revision harus berisi maksimal 40 karakter huruf, angka, titik, garis bawah atau hubung.');
   const provider = JSON.parse(await readFile(join(directory, 'config/storage.json'), 'utf8'));
   const database = provider.database;
   const storage = provider.objectStorage;
+  if (workers && (database !== 'turso' || storage !== 's3')) {
+    throw new Error('Cafe Workers memerlukan Turso dan object storage S3 (R2).');
+  }
   if (!['turso', 'postgresql'].includes(database)) throw new Error('Deploy container Cafe memerlukan Turso atau PostgreSQL.');
   if (!['s3', 'uploadthing'].includes(storage)) throw new Error('Object storage Cafe tidak dikenal.');
   const initialize = Boolean(options['init-database'] || turso);
@@ -112,13 +124,16 @@ export async function planCafeContainer(directory, options, plan, turso) {
     throw new Error('Konfigurasi POS Cafe harus cocok dengan slug dan outlet utama serta mengaktifkan cashier dan ordering.');
   }
 
-  const runtime = new Map(await Promise.all(runtimes.map(async (path) =>
+  const runtimePaths = workers ? ['start.mjs', 'initialize.mjs', 'postgres.mjs'] : runtimes;
+  const runtime = new Map(await Promise.all(runtimePaths.map(async (path) =>
     [path, await readFile(new URL('./container/' + path, import.meta.url))])));
   const hash = createHash('sha256');
   hash.update(await readFile(new URL(import.meta.url)));
+  if (workers) hash.update('cloudflare-workers');
   hash.update(JSON.stringify({
     sourceCommit, packageRevision, database, storage, initialize,
     projectId: plan.projectId, origin: plan.origin, issuer: plan.issuer,
+    ...(workers && { portal }),
     organizationId: plan.organizationId, serviceId: plan.serviceId,
     ...(turso && { turso: [turso.organization, turso.group, turso.name] }),
   }));
@@ -128,7 +143,7 @@ export async function planCafeContainer(directory, options, plan, turso) {
   const release = hash.digest('hex');
   const worker = `tl-pos-stg-${release.slice(0, 32)}`;
   const owner = `Tampiloka POS ${plan.projectId} ${release}`;
-  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner };
+  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner, workers, portal };
 }
 
 export function cafeRuntimeSettings(cafe, plan, outletId, env) {
@@ -164,7 +179,9 @@ export function cafeRuntimeSettings(cafe, plan, outletId, env) {
       TAMPILOKA_ORG_ID: plan.organizationId,
       TAMPILOKA_SERVICE_INSTANCE_ID: plan.serviceId,
       TAMPILOKA_OUTLET_ID: outletId,
-      TAMPILOKA_CAFE_RELEASE_ID: cafe.release,
+      ...(cafe.workers
+        ? { TAMPILOKA_PORTAL_ORIGIN: cafe.portal }
+        : { TAMPILOKA_CAFE_RELEASE_ID: cafe.release }),
     },
     secrets: Object.fromEntries([...required, ...optional.filter((name) => env[name])].map((name) => [name, env[name]])),
   };
@@ -179,10 +196,16 @@ export async function stageCafeBuild(cafe, target) {
   ], { stage: 'Siapkan konteks build Cafe' });
   const starter = join(target, 'apps/starter');
   for (const [path, bytes] of cafe.files) {
-    const destination = join(starter, path);
+    const destination = !cafe.workers ? join(starter, path) : path.startsWith('public/')
+      ? join(starter, 'worker-assets', path.slice('public/'.length))
+      : join(target, 'packages/cafe-core', path);
     await mkdir(dirname(destination), { recursive: true });
     await writeFile(destination, bytes);
   }
+  for (const name of ['start', 'initialize', 'postgres']) {
+    await writeFile(join(target, 'tampiloka-' + name + '.mjs'), cafe.runtime.get(name + '.mjs'));
+  }
+  if (cafe.workers) return;
   const configFile = join(starter, 'next.config.ts');
   const nextConfig = await readFile(configFile, 'utf8');
   const entry = 'export default createCafeNextConfig(import.meta.dirname);';
@@ -197,9 +220,6 @@ export async function stageCafeBuild(cafe, target) {
   await writeFile(join(starter, 'next.config.mjs'), runtimeConfig);
   await rm(configFile);
   await writeFile(join(target, 'Dockerfile'), cafe.runtime.get('Dockerfile'));
-  await writeFile(join(target, 'tampiloka-start.mjs'), cafe.runtime.get('start.mjs'));
-  await writeFile(join(target, 'tampiloka-initialize.mjs'), cafe.runtime.get('initialize.mjs'));
-  await writeFile(join(target, 'tampiloka-postgres.mjs'), cafe.runtime.get('postgres.mjs'));
   await writeFile(join(target, '.dockerignore'), [
     '**/.env*', '**/.dev.vars*', '**/.git', '**/node_modules', '**/.next', '**/.local', '**/.data',
     '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx',
@@ -260,5 +280,58 @@ export async function deployCafeContainer(cafe, settings, env, { dryRun = false 
     });
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+}
+
+/** Build an exact, private Workers release without running Docker or the Next server. */
+export async function deployCafeWorker(cafe, settings, env, { dryRun = false } = {}) {
+  const context = await mkdtemp(join(tmpdir(), 'tampiloka-cafe-worker-'));
+  try {
+    await stageCafeBuild(cafe, context);
+    await run('pnpm', ['install', '--frozen-lockfile', '--child-concurrency=2'], {
+      cwd: context, stage: 'Pasang dependensi Cafe Workers dari lockfile',
+    });
+    const wrangler = join(context, 'packages/cafe-core/node_modules/wrangler/bin/wrangler.js');
+    const starter = join(context, 'apps/starter');
+    const base = JSON.parse(await readFile(join(starter, 'wrangler.pos.jsonc'), 'utf8'));
+    const { TAMPILOKA_INITIALIZE_TURSO, ...variables } = settings.variables;
+    const assets = [...cafe.files.keys()].some(path => path.startsWith('public/'));
+    const config = {
+      name: cafe.worker,
+      main: base.main,
+      compatibility_date: base.compatibility_date,
+      compatibility_flags: base.compatibility_flags,
+      workers_dev: false,
+      preview_urls: false,
+      observability: { enabled: false },
+      vars: variables,
+      define: { 'process.env.TAMPILOKA_CAFE_BUILD_RELEASE': JSON.stringify(cafe.release) },
+      ...(assets && { assets: { directory: './worker-assets', binding: 'CAFE_ASSETS', run_worker_first: true } }),
+    };
+    await writeFile(join(starter, 'wrangler.release.json'), JSON.stringify(config));
+    const logSink = join(context, 'wrangler-discard.log');
+    await symlink('/dev/null', logSink);
+    const runtime = { ...buildEnvironment(), WRANGLER_LOG_PATH: logSink };
+    const args = [wrangler, 'deploy', '--config', 'wrangler.release.json', '--no-autoconfig', '--minify'];
+    if (dryRun) {
+      await run(process.execPath, [...args, '--dry-run'], {
+        cwd: starter, env: runtime, stage: 'Periksa bundle Cafe Workers',
+      });
+      return;
+    }
+    await run(process.execPath, ['--experimental-strip-types', 'tampiloka-start.mjs', '--initialize-worker-turso'], {
+      cwd: context,
+      env: { ...runtime, ...variables, TAMPILOKA_INITIALIZE_TURSO, ...settings.secrets },
+      stage: 'Verifikasi kepemilikan dan katalog database Cafe Workers',
+    });
+    await run('/bin/sh', ['-c', 'cat | "$@"', 'tampiloka-cafe-workers-deploy', process.execPath,
+      ...args, '--tag', cafe.release, '--message', cafe.owner, '--secrets-file', '/dev/stdin'], {
+      cwd: starter,
+      env: { ...runtime, CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN: env.CLOUDFLARE_API_TOKEN },
+      input: JSON.stringify(settings.secrets),
+      stage: 'Build dan deploy POS Cafe ke Cloudflare Workers',
+    });
+  } finally {
+    await rm(context, { recursive: true, force: true });
   }
 }

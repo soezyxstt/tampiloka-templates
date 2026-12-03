@@ -239,7 +239,7 @@ test('native POS opt-in permits only credentialless staff snapshot calls', async
     return new Response(null, { status: 200 });
   });
   assert.equal(bounded.status, 200);
-  const overflow = post(stream(new Uint8Array(worker.NATIVE_POS_BODY_LIMIT), Uint8Array.of(32)));
+  const overflow = post(stream(new Uint8Array(128 * 1024), Uint8Array.of(32)));
   assert.equal(overflow.headers.has('content-length'), false);
   const tooLarge = await worker.handleRequest(overflow, forbid);
   assert.equal(tooLarge.status, 413);

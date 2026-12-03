@@ -105,6 +105,30 @@ Serialkan deployment satu proyek pada satu runner. Jika proses dihentikan
 mendadak, hapus direktori kosong `.tampiloka-deploy.lock` hanya setelah
 memastikan proses sebelumnya sudah berhenti.
 
+### Deploy POS staging di Cloudflare Workers
+
+Gunakan `--cafe-runtime workers` dengan `--cafe-source` dan commit Cafe yang
+memuat `apps/starter/wrangler.pos.jsonc`. Pilih `database: "turso"` dan
+`objectStorage: "s3"` dengan bucket R2 privat. CLI memasang dependensi dari
+lockfile Cafe, memverifikasi kepemilikan database sebelum upload, dan
+menerbitkan Worker privat yang terhubung ke landing lewat service binding.
+Jalur ini ditujukan untuk Cloudflare Workers Free. Batas CPU 10 ms berlaku
+pada runtime Cloudflare.
+
+```sh
+tampiloka deploy --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --yes \
+  --cafe-source ../tampiloka-cafe --cafe-ref <sha-commit-cafe> \
+  --cafe-runtime workers --provision-turso --native-pos --dry-run --json
+```
+
+`--provision-turso` menggunakan alur dan konfigurasi staging di bawah. Untuk
+database yang disiapkan terpisah, gunakan `--init-database` saat database
+masih kosong. Setiap rilis tetap memerlukan konfigurasi Identity, Portal,
+dan secret media seperti di bawah. Jalankan pemeriksaan rencana dengan
+`--dry-run` sebelum menjalankan deploy. Katalog yang disajikan di browser
+bersifat baca-saja dan staf mengoperasikan kasir di Portal.
+
 ### Deploy POS baru di Cloudflare Containers
 
 Siapkan checkout `tampiloka-cafe` yang memuat endpoint kesiapan POS dan jalankan
@@ -128,7 +152,7 @@ tampiloka deploy --dir ./kedai-senja --org org_contoh \
   --cafe-source ../tampiloka-cafe --cafe-ref <sha-commit-cafe> --init-database
 ```
 
-`--cafe-source` memilih build dan deploy backend dari Git. `--cafe-ref`
+Pada jalur Containers, `--cafe-source` memilih build dan deploy backend dari Git. `--cafe-ref`
 memilih SHA penuh, dengan HEAD checkout sebagai bawaan. CLI mengarsipkan commit
 itu, menambahkan konfigurasi, menu, meja, dan aset publik klien, serta membangun
 image Node dari digest dan lockfile yang dipatok. Periksa isi katalog klien sebelum
@@ -270,9 +294,9 @@ diverifikasi untuk versi skema baru. Simpan database asal selama masa
 rollback. Startup menolak marker yang berbeda, termasuk saat nama outlet
 dan slug cocok.
 
-Backend Container memakai Worker internal per rilis dengan service binding ke
+Kedua jalur terkelola memakai Worker internal per rilis dengan service binding ke
 landing. CLI menjalankan build dan deploy backend sebelum menerbitkan landing,
-kemudian memeriksa identitas rilis yang dibangun ke dalam aplikasi Next dan
+kemudian memeriksa identitas rilis yang ditanam saat build dan
 binding Identity pada URL verifikasi sebelum mengaktifkan domain. Rollback
 memverifikasi identitas rilis yang tercatat pada versi tujuan. Token dan nilai database hanya dikirim melalui environment
 dan stdin runtime. Setelah rotasi secret, gunakan nilai baru untuk

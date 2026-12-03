@@ -122,7 +122,7 @@ function isCafeRoute(path) {
 
 const cafeHeaders = ['authorization', 'content-type', 'x-tampiloka-outlet-id', 'x-tampiloka-service-id'];
 // Allow a 50-line Cafe quote with UTF-8 notes and modifier IDs.
-export const NATIVE_POS_BODY_LIMIT = 128 * 1024;
+const NATIVE_POS_BODY_LIMIT = 128 * 1024;
 
 async function readNativePosBody(stream, cors) {
   if (!stream) return new Response(null, { status: 403, headers: cors });
@@ -213,6 +213,7 @@ async function proxyCafe(request, url, fetcher, binding) {
     return new Response(null, { status: 403 });
   }
   const allowedMethods = ['GET', 'HEAD', 'POST'];
+  if (url.pathname === '/api/v1/media') allowedMethods.push('DELETE');
   const cors = crossOrigin ? { 'access-control-allow-origin': incomingOrigin, vary: 'Origin' } : {};
   let body = request.body;
   if (native) {
@@ -237,9 +238,10 @@ async function proxyCafe(request, url, fetcher, binding) {
       },
     });
   }
-  if (cafe.container && !binding) return new Response(null, { status: 503, headers: cors });
-  const target = new URL(cafe.container ? origin : cafe.backend);
-  const forward = cafe.container ? (input, init) => binding.fetch(input, init) : fetcher;
+  const managed = cafe.binding ?? cafe.container;
+  if (managed && !binding) return new Response(null, { status: 503, headers: cors });
+  const target = new URL(managed ? origin : cafe.backend);
+  const forward = managed ? (input, init) => binding.fetch(input, init) : fetcher;
   target.pathname = url.pathname === '/api/snapshot' ? '/api/v1/snapshot' : url.pathname;
   target.search = url.search;
   const headers = native
@@ -283,7 +285,8 @@ async function proxyCafe(request, url, fetcher, binding) {
 
 export function handleRequest(request, fetcher = fetch, env = {}) {
   const url = new URL(request.url);
-  if (cafe && isCafeRoute(url.pathname) && ['GET', 'HEAD', 'POST', 'OPTIONS'].includes(request.method)) {
+  const mediaDelete = url.pathname === '/api/v1/media' && request.method === 'DELETE';
+  if (cafe && isCafeRoute(url.pathname) && (mediaDelete || ['GET', 'HEAD', 'POST', 'OPTIONS'].includes(request.method))) {
     // Preview probes may check backend readiness but never carry client credentials.
     if (url.origin !== origin && (request.method !== 'GET' || request.headers.has('authorization') || request.headers.has('cookie'))) {
       return new Response(null, { status: 403 });

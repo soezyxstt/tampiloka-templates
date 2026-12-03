@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
-import { cafeRuntimeSettings, deployCafeContainer, planCafeContainer } from './cafe-container.mjs';
+import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
 import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -206,10 +206,13 @@ export async function deployLanding(options, {
     redirectUri: `${origin}/auth/callback`,
     ...(options['native-pos'] && { nativePos: true }),
   };
-  const containerOptions = ['cafe-ref', 'cafe-runtime-revision', 'init-database', 'provision-turso'];
+  const managedOptions = ['cafe-ref', 'cafe-runtime-revision', 'cafe-runtime', 'init-database', 'provision-turso'];
+  if (options['cafe-runtime'] && !['containers', 'workers'].includes(options['cafe-runtime'])) {
+    throw new Error('--cafe-runtime harus containers atau workers.');
+  }
   if ((options['cafe-source'] && serviceType !== 'cafe') ||
-      (containerOptions.some((key) => options[key]) && !options['cafe-source'])) {
-    throw new Error('Opsi container hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
+      (managedOptions.some((key) => options[key]) && !options['cafe-source'])) {
+    throw new Error('Opsi backend terkelola hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
   }
   if (options.preflight) {
     if (options['provision-turso']) throw new Error('Gunakan --dry-run untuk melihat rencana --provision-turso.');
@@ -217,15 +220,15 @@ export async function deployLanding(options, {
     return { ...plan, preflight: true, outletId: identity.outletId, registered: identity.registered };
   }
   let cafe = null;
-  let container = null;
+  let managedCafe = null;
   const turso = options['provision-turso'] ? planTursoDatabase(plan, env) : null;
   const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   if (serviceType === 'cafe' && !options.rollback) {
     const portal = configuredOrigin(setting(env, portalSetting), portalSetting);
     if (portal === origin || portal === issuer) throw new Error('Gunakan origin portal, landing, dan Identity yang terpisah.');
     if (options['cafe-source']) {
-      container = await planCafeContainer(directory, options, plan, turso);
-      cafe = { container: container.worker, portal, release: container.release };
+      managedCafe = await planCafeBackend(directory, options, plan, turso, portal);
+      cafe = { binding: managedCafe.worker, portal, release: managedCafe.release };
     } else {
       const backendSetting = 'TAMPILOKA_CAFE_STAGING_ORIGIN';
       const backend = configuredOrigin(setting(env, backendSetting), backendSetting);
@@ -236,8 +239,9 @@ export async function deployLanding(options, {
     if (options['native-pos']) cafe.nativePos = { serviceId: plan.serviceId, outletSlug: primaryOutletSlug };
   }
   const build = await buildLanding(project, origin, issuer, cafe);
-  const backendReport = container ? {
-    cafeSourceCommit: container.sourceCommit, cafeRelease: container.release, cafeWorker: container.worker,
+  const backendReport = managedCafe ? {
+    cafeSourceCommit: managedCafe.sourceCommit, cafeRelease: managedCafe.release, cafeWorker: managedCafe.worker,
+    ...(managedCafe.workers && { cafeRuntime: 'workers' }),
     ...(turso && { tursoDatabaseName: turso.name }),
   } : {};
   if (plan.dryRun) return { ...plan, ...backendReport, build: build.digest };
@@ -265,16 +269,21 @@ export async function deployLanding(options, {
       const version = await cloud.previous(previous);
       return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env, wait });
     }
-    let containerDeployed = false;
-    if (container) {
+    let managedCafeDeployed = false;
+    if (managedCafe) {
       const database = turso ? await provisionTurso(turso, plan, identity.outletId, env, { fetcher, run: infisical }) : {};
-      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, { ...env, ...database });
-      if (!await cloud.cafeContainerExists(container)) {
-        report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
-        await deployCafeContainer(container, runtime, env);
-        containerDeployed = true;
+      const runtime = cafeRuntimeSettings(managedCafe, plan, identity.outletId, { ...env, ...database });
+      if (!await cloud.cafeBackendExists(managedCafe)) {
+        if (managedCafe.workers) {
+          report('Build dan deploy POS Cafe ke Cloudflare Workers staging.');
+          await deployCafeWorker(managedCafe, runtime, env);
+        } else {
+          report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
+          await deployCafeContainer(managedCafe, runtime, env);
+        }
+        managedCafeDeployed = true;
       }
-      await cloud.assertCafeContainerPrivate(container);
+      await cloud.assertCafeBackendPrivate(managedCafe);
     }
 
     let version = previous;
@@ -286,11 +295,11 @@ export async function deployLanding(options, {
       if (previous?.digest !== build.digest || previous.configDigest !== (build.configDigest ?? null) ||
           previous.backendRelease !== (build.backendRelease ?? null) || previous.missingBackendRelease) {
         report('Unggah dan periksa versi Worker staging.');
-        version = await cloud.prepare(build, container?.worker);
+        version = await cloud.prepare(build, managedCafe?.worker);
         previewsMayBeEnabled = true;
         const previewUrl = await cloud.enablePreview(version);
         await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
-        if (container) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
+        if (managedCafe) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
         else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
         const active = await cloud.current();
         if (active?.deploymentId !== previous?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
@@ -303,7 +312,7 @@ export async function deployLanding(options, {
         await cloud.attach();
       }
       await smokeLanding(fetcher, origin, projectId, build.digest, wait);
-      const backend = container
+      const backend = managedCafe
         ? await waitForCafeRelease(fetcher, origin, plan, identity.outletId, cafe, wait)
         : cafe && await smokeCafe(fetcher, origin, plan, identity.outletId, cafe);
       if (previewsMayBeEnabled || previous?.digest === build.digest) {
@@ -326,7 +335,7 @@ export async function deployLanding(options, {
       });
       await smokeIdentity(fetcher, plan);
       if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
-      const cafeBackend = container ? (containerDeployed ? 'deployed' : 'reused') : 'connected';
+      const cafeBackend = managedCafe ? (managedCafeDeployed ? 'deployed' : 'reused') : 'connected';
       return { ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend }), verified: true };
     } catch (error) {
       const cleanupFailed = [];

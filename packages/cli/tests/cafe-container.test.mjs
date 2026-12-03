@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { cafeRuntimeSettings, cafeWranglerConfig, planCafeContainer, stageCafeBuild } from '../src/landing/cafe-container.mjs';
+import { cafeRuntimeSettings, cafeWranglerConfig, planCafeBackend, stageCafeBuild } from '../src/landing/cafe-container.mjs';
 import { buildLanding, cafeConfigDigest, normalizeSite } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { parseArguments } from '../src/index.mjs';
@@ -34,6 +34,8 @@ async function fixture(t) {
   await put(source, 'apps/starter/app/api/v1/deployment/route.ts', 'export {}');
   await put(source, 'packages/cafe-core/routes/api/deployment.ts', 'export const release = process.env.TAMPILOKA_CAFE_BUILD_RELEASE;');
   await put(source, 'apps/starter/content/menu.json', { source: 'upstream' });
+  await put(source, 'apps/starter/wrangler.pos.jsonc', { main: 'worker/index.ts', compatibility_date: '2026-12-03' });
+  await put(source, 'apps/starter/worker/index.ts', 'export default { fetch: () => new Response() };');
   await put(project, 'config/cafe.json', {
     modules: ['catalog', 'ordering', 'cashier'], venue: { tenantSlug: 'kedai', outletSlug: 'garut' },
   });
@@ -85,22 +87,48 @@ test('normal CLI dry run plans named Turso without network, Infisical, or a proj
     assert.equal(stdout.includes(env[name]), false);
   }
   await assert.rejects(readFile(join(project, '.tampiloka-deploy.lock')), { code: 'ENOENT' });
-  await put(project, 'config/storage.json', { database: 'postgresql', objectStorage: 's3' });
+  const workers = await deployLanding({ ...options, 'cafe-runtime': 'workers' }, dependencies);
+  assert.equal(workers.cafeRuntime, 'workers');
+  assert.notEqual(workers.cafeRelease, result.cafeRelease);
+  assert.equal(workers.tursoDatabaseName, result.tursoDatabaseName);
+  assert.equal(parseArguments(['deploy', '--cafe-runtime', 'workers']).options['cafe-runtime'], 'workers');
+  await assert.rejects(deployLanding({ ...options, 'cafe-source': undefined, 'cafe-runtime': 'workers' }, dependencies), /--cafe-source/);
+  await assert.rejects(deployLanding({ ...options, 'cafe-runtime': 'unknown' }, dependencies), /containers atau workers/);
+    await put(project, 'config/storage.json', { database: 'postgresql', objectStorage: 's3' });
   await assert.rejects(deployLanding(options, dependencies), /memerlukan database Turso staging/);
+});
+
+test('Workers stage isolates client data and assets and excludes container files', async (t) => {
+  const { directory, project, source, commit } = await fixture(t);
+  const options = { 'cafe-source': source, 'cafe-ref': commit, 'cafe-runtime': 'workers' };
+  const portal = 'https://portal.example.test';
+  const cafe = await planCafeBackend(project, options, plan, null, portal);
+  assert(cafe.workers);
+  const other = await planCafeBackend(project, options, plan, null, 'https://other.example.test');
+  assert.notEqual(cafe.release, other.release);
+  const target = join(directory, 'build');
+  await stageCafeBuild(cafe, target);
+  assert.deepEqual(JSON.parse(await readFile(join(target, 'packages/cafe-core/content/menu.json'))), {
+    source: 'client', sample: false,
+  });
+  assert.equal(await readFile(join(target, 'apps/starter/worker-assets/images/menu/client.png'), 'utf8'), 'sample');
+  await assert.rejects(readFile(join(target, 'Dockerfile')), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(target, 'apps/starter/next.config.mjs')), { code: 'ENOENT' });
+  assert.equal(cafe.runtime.has('worker.mjs'), false);
 });
 
 test('managed POS uses exact archived source, pinned runtime files, and only explicit client content', async (t) => {
   const { directory, project, source, put, commit } = await fixture(t);
   const options = { 'cafe-source': source, 'cafe-ref': commit, 'init-database': true };
-  const cafe = await planCafeContainer(project, options, plan);
+  const cafe = await planCafeBackend(project, options, plan);
   assert.equal(cafe.sourceCommit, commit);
   assert.equal(cafe.database, 'turso');
   assert.match(cafe.worker, /^tl-pos-stg-[a-f0-9]{32}$/);
   assert.match(cafe.runtime.get('Dockerfile').toString(), /node:24-bookworm-slim@sha256:[0-9a-f]{64}/);
   await put(source, 'apps/starter/next.config.ts', 'uncommitted edit');
-  assert.equal((await planCafeContainer(project, options, plan)).release, cafe.release);
-  assert.notEqual((await planCafeContainer(project, { ...options, 'cafe-runtime-revision': '2' }, plan)).release, cafe.release);
-  await assert.rejects(planCafeContainer(project, { ...options, 'cafe-ref': '--not-a-commit' }, plan), /SHA commit/);
+  assert.equal((await planCafeBackend(project, options, plan)).release, cafe.release);
+  assert.notEqual((await planCafeBackend(project, { ...options, 'cafe-runtime-revision': '2' }, plan)).release, cafe.release);
+  await assert.rejects(planCafeBackend(project, { ...options, 'cafe-ref': '--not-a-commit' }, plan), /SHA commit/);
 
   const target = join(directory, 'build');
   await stageCafeBuild(cafe, target);
@@ -113,12 +141,12 @@ test('managed POS uses exact archived source, pinned runtime files, and only exp
   const fingerprint = await cafeConfigDigest(project);
   await put(project, 'content/menu.json', { source: 'revision', sample: false });
   assert.equal(await cafeConfigDigest(project), fingerprint);
-  assert.notEqual((await planCafeContainer(project, options, plan)).release, cafe.release);
+  assert.notEqual((await planCafeBackend(project, options, plan)).release, cafe.release);
 });
 
 test('PostgreSQL fingerprint distinguishes column types that SQLite normalizes together', async (t) => {
   const { directory, project, source } = await fixture(t);
-  const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);
+  const cafe = await planCafeBackend(project, { 'cafe-source': source }, plan);
   const target = join(directory, 'image');
   await stageCafeBuild(cafe, target);
   const { equalPostgresDefault, postgresSchemaVersion } = await import(join(target, 'tampiloka-postgres.mjs'));
@@ -141,7 +169,7 @@ test('PostgreSQL fingerprint distinguishes column types that SQLite normalizes t
 
 test('PostgreSQL schema verification requires a full usable unique index even when Drizzle reports no differences', async (t) => {
   const { directory, project, source } = await fixture(t);
-  const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);
+  const cafe = await planCafeBackend(project, { 'cafe-source': source }, plan);
   const target = join(directory, 'image');
   await stageCafeBuild(cafe, target);
   const { assertPostgresSchema } = await import(join(target, 'tampiloka-postgres.mjs'));
@@ -172,7 +200,7 @@ test('PostgreSQL schema verification requires a full usable unique index even wh
 
 test('container settings keep credentials out of the Wrangler configuration and target an internal binding', async (t) => {
   const { project, source } = await fixture(t);
-  const cafe = await planCafeContainer(project, { 'cafe-source': source }, plan);
+  const cafe = await planCafeBackend(project, { 'cafe-source': source }, plan);
   assert.throws(() => cafeRuntimeSettings(cafe, plan, 'out_test', {}), /TAMPILOKA_INTROSPECTION_API_KEY/);
   const env = {
     TURSO_DATABASE_URL: 'libsql://fixture.example.test',

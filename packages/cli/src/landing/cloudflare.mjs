@@ -108,7 +108,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       }
       return { route, previous: await current() };
     },
-    async cafeContainerExists(cafe) {
+    async cafeBackendExists(cafe) {
       const backend = `${account}/scripts/${cafe.worker}`;
       const state = await call('Periksa Worker POS', `${backend}/deployments`, { optional: true });
       if (!state) return false;
@@ -131,7 +131,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       }
       return true;
     },
-    async assertCafeContainerPrivate(cafe) {
+    async assertCafeBackendPrivate(cafe) {
       const backend = `${account}/scripts/${cafe.worker}`;
       const subdomain = await call('Periksa akses publik Worker POS', `${backend}/subdomain`);
       const domainFilter = new URLSearchParams({ service: cafe.worker });
@@ -150,6 +150,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       body.set('metadata', new Blob([JSON.stringify({
         main_module: 'worker.mjs',
         compatibility_date: COMPATIBILITY_DATE,
+        compatibility_flags: ['fetch_redirect_error'],
         ...(cafeBinding && { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production' }] }),
         annotations: {
           'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
