@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'templates/**'
+      - '!templates/cafe/tests/**'
       - 'packages/ui-core/**'
       - 'packages/theme-engine/**'
       - 'packages/shared-utils/**'
@@ -13,7 +14,6 @@ on:
       - 'pnpm-workspace.yaml'
       - 'package.json'
       - 'scripts/demo-release.mjs'
-      - '.github/workflows/release-demos.yml'
   workflow_dispatch:
   workflow_call:
 permissions:
