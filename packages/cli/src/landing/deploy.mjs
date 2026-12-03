@@ -322,7 +322,8 @@ export async function deployLanding(options, {
       throw new Error('ID outlet Core berbeda dari rencana --turso-generation.');
     }
     if (cafe?.backend) await smokeCafe(fetcher, cafe.backend, plan, identity.outletId, cafe);
-    const { route, previous } = await cloud.preflight();
+    const { route, active: initialActive } = await cloud.preflight();
+    const previous = initialActive?.bootstrap ? null : initialActive;
     if (options.rollback) {
       if (!identity.registered || !route || !previous) throw new Error('Deploy staging sebelumnya belum tercatat.');
       const version = await cloud.previous(previous);
@@ -383,14 +384,16 @@ export async function deployLanding(options, {
           previous.backendRelease !== (build.backendRelease ?? null) || previous.missingBackendRelease ||
           (cafe?.bindingEntrypoint && previous.backendEntrypoint !== cafe.bindingEntrypoint)) {
         report('Unggah dan periksa versi Worker staging.');
-        version = await cloud.prepare(build, managedCafe?.worker, cafe?.bindingEntrypoint);
+        const prepared = await cloud.prepare(build, managedCafe?.worker, cafe?.bindingEntrypoint, initialActive);
+        version = prepared.version;
         previewsMayBeEnabled = true;
         const previewUrl = await cloud.enablePreview(version);
         await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
         if (managedCafe) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
         else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
+        if (prepared.active?.bootstrap) await cloud.assertLandingUnrouted();
         const active = await cloud.current();
-        if (active?.deploymentId !== previous?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
+        if (active?.deploymentId !== prepared.active?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
         releaseId = await cloud.release(version);
       }
 

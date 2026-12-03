@@ -67,8 +67,11 @@ meneruskannya sebagai `TAMPILOKA_IDENTITY_ADMIN_TOKEN` hanya untuk proses CLI.
 Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
 `CLOUDFLARE_API_TOKEN`, `TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID`, dan
 `TAMPILOKA_STAGING_DOMAIN_SUFFIX`. Scope token Cloudflare pada akun dan zona
-staging dengan izin baca zona/DNS serta pengelolaan Worker. Akun memerlukan
-subdomain `workers.dev` untuk smoke versi sebelum memasang domain kustom.
+staging. Gunakan Workers Scripts Write pada akun staging untuk daftar skrip,
+unggahan skrip dan versi, deployment, subdomain Worker, serta custom domain.
+Pada zona tujuan, gunakan Zone Read, DNS Read, dan Workers Routes Write untuk
+membaca route dan memasang domain kustom. Akun memerlukan subdomain
+`workers.dev` untuk smoke versi sebelum memasang domain kustom.
 
 ```sh
 tampiloka deploy --dir ./kedai-senja --org org_contoh \
@@ -99,6 +102,12 @@ hash build, fingerprint konfigurasi Cafe, OAuth, dan snapshot staf yang
 diautentikasi untuk outlet yang dimaksud sebelum melaporkan sukses. `--landing-only` memilih publikasi profil untuk proyek tanpa backend
 POS. Gunakan proyek terpisah untuk jalur itu. Tipe layanan, organisasi dan origin
 yang terdaftar bersifat tetap bagi satu ID proyek.
+
+Pada deploy pertama, CLI mengonfirmasi nama Worker tersedia dan tanpa rute,
+lalu mengunggah Worker sementara yang hanya mengembalikan HTTP 404. CLI
+memastikan `workers.dev` dan URL preview nonaktif sebelum mengunggah versi
+landing. Setelah itu, CLI memakai URL preview untuk memverifikasi versi sebelum
+mengaktifkannya dan memasang domain. Worker sementara tidak menjadi tujuan rollback.
 
 Jalankan ulang perintah yang sama jika ada respons provider yang hilang. CLI
 memeriksa state Cloudflare/Core dan mengenali versi dari hash build. Jika

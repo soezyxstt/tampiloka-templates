@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { buildLanding, cafeConfigDigest, loadLanding, NATIVE_WEBVIEW_ORIGINS, normalizeSite, writeLanding } from '../src/landing/config.mjs';
+import { cloudflare } from '../src/landing/cloudflare.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { cafeWorkerReceipt } from '../src/landing/cafe-worker-proof.mjs';
 import { main, parseArguments } from '../src/index.mjs';
@@ -289,7 +290,7 @@ test('native POS opt-in permits only credentialless staff snapshot calls', async
   assert.equal((await worker.handleRequest(post(stream(Buffer.from('{'))), forbid)).status, 403);
 });
 
-test('a first deploy retry reuses the version summary and preserves the attachment on Core rejection', async (t) => {
+test('first deploy recovers from a lost bootstrap response and deploys later versions without another script PUT', async (t) => {
   const { directory, projectId } = await project(t);
   const env = {
     TAMPILOKA_STAGING_DOMAIN_SUFFIX: 'clients-staging.example.test',
@@ -302,35 +303,53 @@ test('a first deploy retry reuses the version summary and preserves the attachme
   };
   const options = { dir: directory, org: organizationId, domain, yes: true };
   const plan = await deployLanding({ ...options, 'dry-run': true }, { env });
-  const script = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${plan.worker}`;
-  const versionId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const account = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers`;
+  const script = account + '/scripts/' + plan.worker;
   const previewSuffix = `-${plan.worker}.example.workers.dev`;
   const events = [];
   let savedRoute;
-  let worker;
-  let version;
-  let active;
-  let previewReady = false;
+  const versions = new Map();
+  const deployments = [];
+  let subdomain;
+  let deploymentVisible = true;
+  let confirmPrivate = false;
+  let previewAvailable = false;
+  let rejectRegistration = true;
+  let registered = false;
   const success = (result) => Response.json({ success: true, result });
   const missing = () => Response.json({ success: false, errors: [{ code: 10007 }] }, { status: 404 });
   const fetcher = async (url, init = {}) => {
     const { origin: base, pathname, searchParams } = new URL(url);
     const method = init.method || 'GET';
     if (base === issuer) {
+      const authorization = issuer + '/api/auth/oauth2/authorize';
+      if (pathname === '/.well-known/openid-configuration') return Response.json({
+        issuer, authorization_endpoint: authorization, code_challenge_methods_supported: ['S256'],
+      });
+      if (url.startsWith(authorization + '?')) return Response.redirect(issuer + '/login?sig=fixture');
       assert.match(pathname, /\/v1\/organizations\/org_test\/client-landings\//);
       if (method === 'PUT') {
-        events.push('core-rejected');
         assert.equal(JSON.parse(init.body).origin, origin);
-        return Response.json({ error: 'CLIENT_LANDING_CONFLICT' }, { status: 409 });
+        if (rejectRegistration) {
+          events.push('core-rejected');
+          return Response.json({ error: 'CLIENT_LANDING_CONFLICT' }, { status: 409 });
+        }
+        events.push('core-registered');
+        registered = true;
+      } else {
+        assert.equal(searchParams.get('origin'), origin);
       }
-      assert.equal(searchParams.get('origin'), origin);
       return Response.json({
         projectId, organizationId, origin, clientId: plan.clientId,
-        redirectUri: plan.redirectUri, serviceId: plan.serviceId, serviceType: 'landing', registered: false,
+        redirectUri: plan.redirectUri, serviceId: plan.serviceId, serviceType: 'landing', registered,
       });
     }
-    if (base === origin || base === `https://aaaaaaaa${previewSuffix}`) {
+    if (base === origin || base.endsWith(previewSuffix)) {
       if (base === origin) assert.ok(savedRoute);
+      else assert.equal(subdomain.previews_enabled, true);
+      const id = base === origin ? deployments[0].versions[0].version_id
+        : [...versions.keys()].find((id) => base === `https://${id.slice(0, 8)}${previewSuffix}`);
+      const worker = versions.get(id)?.worker;
       assert.ok(worker);
       if (pathname === '/health') events.push(base === origin ? 'smoke-domain' : 'smoke-preview');
       return worker.default.fetch(new Request(url));
@@ -338,9 +357,10 @@ test('a first deploy retry reuses the version summary and preserves the attachme
 
     assert.equal(base, 'https://api.cloudflare.com');
     const zone = `/client/v4/zones/${env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID}`;
-    const domainPath = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/domains`;
+    const domainPath = account + '/domains';
     if (pathname === zone) return success({ id: env.TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID, name: 'example.test', status: 'active', account: { id: env.CLOUDFLARE_ACCOUNT_ID } });
     if (pathname === zone + '/dns_records') return success([]);
+    if (pathname === zone + '/workers/routes') return success([]);
     if (pathname === domainPath && method === 'GET') return success(savedRoute ? [savedRoute] : []);
     if (pathname === domainPath && method === 'PUT') {
       events.push('attach');
@@ -352,42 +372,134 @@ test('a first deploy retry reuses the version summary and preserves the attachme
       savedRoute = null;
       return success(null);
     }
-    if (pathname === script + '/versions' && method === 'GET') return version ? success({ items: [version] }) : missing();
-    if (pathname === script + '/versions' && method === 'POST') {
-      events.push('upload');
+    if (pathname === account + '/scripts' && method === 'GET') return success(versions.size ? [{ id: plan.worker }] : []);
+    if ((pathname === script && method === 'PUT') || (pathname === script + '/versions' && method === 'POST')) {
+      const bootstrap = pathname === script;
+      assert.equal(Boolean(versions.size), !bootstrap);
+      assert.deepEqual(subdomain, bootstrap ? undefined : { enabled: false, previews_enabled: false });
       const metadata = JSON.parse(await init.body.get('metadata').text());
       assert.equal(metadata.main_module, 'worker.mjs');
-      version = { id: versionId, annotations: metadata.annotations };
-      worker = await import('data:text/javascript;base64,' + Buffer.from(await init.body.get('worker.mjs').text()).toString('base64'));
+      const version = {
+        id: randomUUID(), annotations: metadata.annotations,
+        resources: { bindings: metadata.bindings, script: { handlers: ['fetch'] } },
+      };
+      const worker = await import('data:text/javascript;base64,' + Buffer.from(await init.body.get('worker.mjs').text()).toString('base64'));
+      versions.set(version.id, { version, worker });
+      if (bootstrap) {
+        assert.equal(version.annotations['workers/message'], `Tampiloka landing ${projectId} ${domain} bootstrap`);
+        assert.deepEqual(metadata.bindings, []);
+        assert.equal((await worker.default.fetch(new Request(origin + '/health'))).status, 404);
+        assert.equal((await worker.default.fetch(new Request(origin + '/api/v1/deployment'))).status, 404);
+        events.push('bootstrap');
+        deployments.unshift({ id: randomUUID(), versions: [{ percentage: 100, version_id: version.id }] });
+        subdomain = { enabled: true, previews_enabled: true };
+        throw new Error('lost bootstrap response');
+      }
+      events.push('upload');
       return success(version);
     }
-    if (pathname === script + '/deployments' && method === 'GET') return success({ deployments: active ? [active] : [] });
+    if (pathname === script + '/versions' && method === 'GET') {
+      return versions.size ? success({ items: [...versions.values()].map(({ version: { id, annotations } }) => ({ id, annotations })) }) : missing();
+    }
+    if (pathname.startsWith(script + '/versions/') && method === 'GET') return success(versions.get(pathname.split('/').at(-1)).version);
+    if (pathname === script + '/deployments' && method === 'GET') {
+      return deploymentVisible && deployments.length ? success({ deployments }) : missing();
+    }
     if (pathname === script + '/deployments' && method === 'POST') {
       events.push('deploy');
-      active = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', ...JSON.parse(init.body) };
-      assert.deepEqual(active.versions, [{ percentage: 100, version_id: versionId }]);
-      return success(active);
+      const deployment = { id: randomUUID(), ...JSON.parse(init.body) };
+      assert.deepEqual(deployment.versions, [{ percentage: 100, version_id: [...versions.keys()].at(-1) }]);
+      deployments.unshift(deployment);
+      return success(deployment);
     }
-    if (pathname === script + '/subdomain' && method === 'GET') return success({ previews_enabled: previewReady, preview_url_suffix: previewSuffix });
+    if (pathname === script + '/subdomain' && method === 'GET') {
+      if (!subdomain.previews_enabled && !confirmPrivate) return success({ ...subdomain, enabled: true });
+      return success({ ...subdomain, ...(previewAvailable && { preview_url_suffix: previewSuffix }) });
+    }
     if (pathname === script + '/subdomain' && method === 'POST') {
-      events.push(JSON.parse(init.body).previews_enabled ? 'enable-preview' : 'disable-preview');
+      subdomain = JSON.parse(init.body);
+      assert.equal(subdomain.enabled, false);
+      events.push(subdomain.previews_enabled ? 'enable-preview' : 'disable-preview');
       return success({});
     }
     assert.fail(`Unexpected request: ${method} ${pathname}`);
   };
 
   const deploy = () => deployLanding(options, { env, fetcher, report: () => {} });
+  await assert.rejects(deploy(), /Buat Worker landing awal gagal terhubung/);
+  assert.deepEqual(events.splice(0), ['bootstrap']);
+
+  deploymentVisible = false;
+  await assert.rejects(deploy(), /belum mengonfirmasi deployment bootstrap/);
+  assert.deepEqual(events, []);
+  deploymentVisible = true;
+  await assert.rejects(deploy(), /masih memiliki workers.dev atau URL preview aktif/);
+  assert.deepEqual(events.splice(0), ['disable-preview']);
+  confirmPrivate = true;
   await assert.rejects(deploy(), /URL verifikasi versi tidak tersedia/);
-  assert.deepEqual(events, ['upload', 'enable-preview', 'disable-preview']);
-  events.length = 0;
-  previewReady = true;
+  assert.deepEqual(events.splice(0), ['disable-preview', 'upload', 'enable-preview', 'disable-preview']);
+  assert.equal(savedRoute, undefined);
+  previewAvailable = true;
 
   await assert.rejects(deploy(), /HTTP 409/);
-  assert.deepEqual(events, [
-    'enable-preview', 'smoke-preview', 'deploy', 'attach',
+  assert.deepEqual(events.splice(0), [
+    'disable-preview', 'enable-preview', 'smoke-preview', 'deploy', 'attach',
     'smoke-domain', 'disable-preview', 'core-rejected',
   ]);
   assert.equal(savedRoute.hostname, domain);
+
+  rejectRegistration = false;
+  const first = await deploy();
+  assert.equal(first.verified, true);
+  assert.equal(first.build, plan.build);
+  assert.deepEqual(events.splice(0), ['smoke-domain', 'disable-preview', 'core-registered']);
+  await assert.rejects(deployLanding({ ...options, rollback: true }, { env, fetcher, report: () => {} }), /Belum ada versi staging sebelumnya/);
+  assert.deepEqual(events, []);
+
+  await writeFile(join(directory, 'landing/style.css'), 'body { margin: 1rem; }');
+  const update = await deploy();
+  assert.equal(update.verified, true);
+  assert.notEqual(update.versionId, first.versionId);
+  assert.deepEqual(events, ['upload', 'enable-preview', 'smoke-preview', 'deploy', 'smoke-domain', 'disable-preview', 'core-registered']);
+});
+
+test('first upload requires exact absence, empty routes and a free name in the script inventory', async (t) => {
+  const worker = 'tl-stg-test';
+  const accountId = '1'.repeat(32);
+  const zoneId = '2'.repeat(32);
+  const account = `/client/v4/accounts/${accountId}/workers`;
+  const script = account + '/scripts/' + worker;
+  const missing = (status = 404, codes = [10007]) => Response.json({
+    success: false, errors: codes.map((code) => ({ code })),
+  }, { status });
+  const success = (result) => Response.json({ success: true, result });
+  for (const [name, changedPath, reply, error] of [
+    ['an unrelated 404', script + '/versions', () => missing(404, [10000]), /HTTP 404, kode 10000/],
+    ['a bad request with code 10007', script + '/versions', () => missing(400), /HTTP 400, kode 10007/],
+    ['multiple errors on a 404', script + '/versions', () => missing(404, [10007, 10000]), /HTTP 404/],
+    ['a denied check', script + '/deployments', () => missing(403), /HTTP 403/],
+    ['an empty deployment history', script + '/deployments', () => success({ deployments: [] }), /berubah sebelum pembuatan/],
+    ['an empty version history', script + '/versions', () => success({ items: [] }), /tanpa riwayat versi/],
+    ['an existing script in inventory', account + '/scripts', () => success([{ id: worker }]), /nama Worker landing tersedia/],
+    ['an unreadable script inventory', account + '/scripts', () => success([{ id: null }]), /nama Worker landing tersedia/],
+    ['an existing Workers Route', `/client/v4/zones/${zoneId}/workers/routes`,
+      () => success([{ pattern: domain + '/*', script: worker }]), /terpasang pada Workers Routes/],
+    ['an existing custom domain', account + '/domains',
+      () => success([{ id: 'route', hostname: domain, service: worker, zone_id: zoneId, enabled: true }]), /domain kustom/],
+  ]) {
+    await t.test(name, async () => {
+      const writes = [];
+      const cloud = cloudflare({ accountId, zoneId, token: 'fixture', worker, domain, projectId: 'test', async fetcher(url, init) {
+        const { pathname } = new URL(url);
+        if (init.method !== 'GET') writes.push([pathname, init.method]);
+        if (pathname === changedPath) return reply();
+        if (pathname.startsWith(script + '/')) return missing();
+        return success([]);
+      } });
+      await assert.rejects(cloud.prepare({}), error);
+      assert.deepEqual(writes, []);
+    });
+  }
 });
 
 test('Cafe deploy refuses a stale running configuration before contacting Cloudflare', async (t) => {
@@ -601,7 +713,7 @@ async function cafeReleaseFixture(t, { rollback = true, landingOnly = false, tar
       assert.equal(method, 'POST');
       return success({ id: targetId });
     }
-    if (pathname === script + '/subdomain') return success({ previews_enabled: true, preview_url_suffix: previewSuffix });
+    if (pathname === script + '/subdomain') return success({ enabled: false, previews_enabled: true, preview_url_suffix: previewSuffix });
     const id = pathname.split('/').at(-1);
     assert.equal(pathname, `${script}/versions/${id}`);
     return success(landingVersion(id));

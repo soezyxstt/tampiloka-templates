@@ -430,6 +430,8 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
   const ok = (result) => Response.json({ success: true, result });
   const missing = () => Response.json({ errors: [{ code: 10007 }] }, { status: 404 });
   let upload;
+  let bootstrap;
+  let subdomain;
   let backendActive = mode !== 'fresh';
   let backendUploads = 0;
   let releaseChecks = 0;
@@ -478,14 +480,37 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
       resources: { script: { handlers: ['fetch'], named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
     });
     if (pathname === backend + '/subdomain') return ok({ enabled: false, previews_enabled: false });
-    if (pathname === script + '/deployments') { assert.equal(method, 'GET'); return missing(); }
-    if (pathname === script + '/versions' && method === 'GET') return missing();
+    if (pathname === account + '/scripts') { assert.equal(method, 'GET'); return ok([{ id: expected.cafeWorker }]); }
+    if (pathname === script) {
+      assert.equal(method, 'PUT');
+      assert.equal(bootstrap, undefined);
+      assert.equal(backendActive, true);
+      const metadata = JSON.parse(await init.body.get('metadata').text());
+      assert.deepEqual(metadata.bindings, []);
+      bootstrap = {
+        id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', annotations: metadata.annotations,
+        resources: { script: { handlers: ['fetch'] } },
+      };
+      subdomain = { enabled: true, previews_enabled: true };
+      return ok({ id: expected.worker });
+    }
+    if (pathname === script + '/deployments') {
+      assert.equal(method, 'GET');
+      return bootstrap ? ok({ deployments: [{
+        id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', versions: [{ version_id: bootstrap.id, percentage: 100 }],
+      }] }) : missing();
+    }
+    if (pathname === script + '/versions' && method === 'GET') return bootstrap ? ok({ items: [bootstrap] }) : missing();
+    if (pathname === script + '/versions/' + bootstrap?.id) return ok(bootstrap);
     if (pathname === script + '/versions') {
+      assert.ok(bootstrap);
+      assert.deepEqual(subdomain, { enabled: false, previews_enabled: false });
       upload = JSON.parse(await init.body.get('metadata').text());
       return ok({ id: version });
     }
     assert.equal(pathname, script + '/subdomain');
-    return ok({ previews_enabled: true, preview_url_suffix: `-${expected.worker}.staging.workers.dev` });
+    if (method === 'POST') subdomain = JSON.parse(init.body);
+    return ok({ ...subdomain, preview_url_suffix: `-${expected.worker}.staging.workers.dev` });
   };
   const signIn = async (input) => {
     assert.deepEqual(input, { issuer, fetcher });
