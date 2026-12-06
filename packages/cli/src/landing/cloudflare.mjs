@@ -141,10 +141,15 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       return { id: version.id, bootstrap: true };
     }
     const fingerprintPrefix = owner + ' config-sha256=';
+    // The turso-database/turso-generation suffix is optional and nested under
+    // backend-release: versions deployed before generation recording (and the
+    // test/legacy fixtures) have no suffix and parse with null Turso fields.
     const fingerprint = message?.startsWith(fingerprintPrefix) &&
-      /^([a-f0-9]{64})(?: backend-release=([a-f0-9]{64}))?$/.exec(message.slice(fingerprintPrefix.length));
+      /^([a-f0-9]{64})(?: backend-release=([a-f0-9]{64})(?: turso-database=([a-z0-9][a-z0-9-]{0,62}) turso-generation=([a-z0-9][a-z0-9-]{0,31}))?)?$/.exec(message.slice(fingerprintPrefix.length));
     const configDigest = fingerprint?.[1] ?? null;
     const backendRelease = fingerprint?.[2] ?? null;
+    const tursoDatabaseName = fingerprint?.[3] ?? null;
+    const tursoDatabaseGeneration = fingerprint?.[4] ?? null;
     if (!versionId.test(version?.id) || (message !== owner && !digest.test(configDigest)) ||
         !digest.test(version.annotations?.['workers/tag'])) {
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
@@ -168,6 +173,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     }
     return {
       id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease,
+      tursoDatabaseName, tursoDatabaseGeneration,
       missingBackendRelease, bindingDetails, backendEntrypoint: binding?.entrypoint ?? null,
     };
   }
@@ -431,7 +437,10 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       const versions = await findVersions();
       const existing = versions.find((version) =>
         !version.bootstrap && version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
-        version.backendRelease === (build.backendRelease ?? null) && !version.missingBackendRelease);
+        version.backendRelease === (build.backendRelease ?? null) &&
+        version.tursoDatabaseName === (build.tursoDatabaseName ?? null) &&
+        version.tursoDatabaseGeneration === (build.tursoDatabaseGeneration ?? null) &&
+        !version.missingBackendRelease);
       if (existing) {
         if (!cafeEntrypoint) return { version: existing, active };
         const details = await readOwnedVersion('Periksa binding versi POS', existing.id);
@@ -439,7 +448,9 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       }
       const form = uploadForm(build.code, {
         'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
-          (build.backendRelease ? ' backend-release=' + build.backendRelease : ''),
+          (build.backendRelease ? ' backend-release=' + build.backendRelease : '') +
+          (build.tursoDatabaseName && build.tursoDatabaseGeneration ?
+            ` turso-database=${build.tursoDatabaseName} turso-generation=${build.tursoDatabaseGeneration}` : ''),
         'workers/tag': build.digest,
       }, cafeBinding ? [{
         name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production',
@@ -450,7 +461,10 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       return {
         version: {
           id: version.id, digest: build.digest, configDigest: build.configDigest ?? null,
-          backendRelease: build.backendRelease ?? null, backendEntrypoint: cafeEntrypoint ?? null,
+          backendRelease: build.backendRelease ?? null,
+          tursoDatabaseName: build.tursoDatabaseName ?? null,
+          tursoDatabaseGeneration: build.tursoDatabaseGeneration ?? null,
+          backendEntrypoint: cafeEntrypoint ?? null,
         },
         active,
       };

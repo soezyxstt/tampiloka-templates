@@ -7,7 +7,7 @@ import test from 'node:test';
 import { parseArguments } from '../src/index.mjs';
 import { normalizeSite, writeLanding } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
-import { adoptTurso, planTursoDatabase, provisionTurso, runInfisical } from '../src/landing/turso-provisioning.mjs';
+import { adoptTurso, planTursoDatabase, provisionTurso, runInfisical, verifyExistingTursoGeneration } from '../src/landing/turso-provisioning.mjs';
 
 const plan = {
   environment: 'staging', origin: 'https://kedai.example.test', issuer: 'https://identity.example.test', organizationId: 'org_test',
@@ -231,6 +231,53 @@ test('a generated receipt can only be reused with its exact selector and cannot 
   assert.deepEqual(await provision(selectGeneration(), { requireExisting: true }), generated);
   assert.deepEqual([...f.state].sort(), saved.sort());
   assert.deepEqual(f.calls, ['create-db', 'mint-sql']);
+});
+
+test('verifyExistingTursoGeneration proves the exact generation without contacting Turso or mutating Infisical', async () => {
+  const selected = selectGeneration();
+  const f = fixture(env.TAMPILOKA_INFISICAL_CAFE_PATH, selected);
+  f.createMetadata = { ...regionalMeta, Name: selected.name, Hostname: regionalMeta.Hostname.replace(target.name, selected.name) };
+  const verify = (selection = selected, id = outletId, runtime = env) =>
+    verifyExistingTursoGeneration(selection, id, runtime, { run: f.deps.run });
+
+  // No receipt yet: an active target must fail closed instead of creating a database.
+  await assert.rejects(verify(), /Receipt Turso untuk generasi ini belum tersimpan/);
+  assert.equal(f.state.size, 0);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.lookups, 0);
+  // A standard (non-generation) target and a foreign outlet are not provable.
+  await assert.rejects(verify(target), /memerlukan target --turso-generation/);
+  await assert.rejects(verify(selected, 'out_other'), /berbeda dari rencana --turso-generation/);
+  assert.equal(f.state.size, 0);
+
+  await f.provision();
+  const saved = [...f.state];
+  const calls = [...f.calls];
+  const lookups = f.lookups;
+  assert.deepEqual(await verify(), {
+    tursoDatabaseName: selected.name, tursoDatabaseGeneration: '2',
+    tursoDatabaseId: f.createMetadata.DbId, outletId,
+  });
+  assert.deepEqual([...f.state], saved);
+  assert.deepEqual(f.calls, calls);
+  assert.equal(f.lookups, lookups);
+
+  // A different generation cannot reuse this receipt, and creates/mints nothing.
+  await assert.rejects(verify(selectGeneration('3')), /Receipt Turso tidak cocok/);
+  assert.deepEqual([...f.state], saved);
+  assert.deepEqual(f.calls, calls);
+  assert.equal(f.lookups, lookups);
+
+  // Receipt without its stored credentials (or with a URL for another
+  // database) is not proof enough for an active target.
+  f.state.delete(managedCredentials);
+  await assert.rejects(verify(), /Kredensial Turso untuk generasi ini belum tersimpan/);
+  f.state.set(managedCredentials, Buffer.from(JSON.stringify({
+    TURSO_DATABASE_URL: 'libsql://other.turso.io', TURSO_AUTH_TOKEN: sqlToken,
+  })).toString('base64url'));
+  await assert.rejects(verify(), /tidak cocok dengan receipt generasi ini/);
+  assert.deepEqual(f.calls, calls);
+  assert.equal(f.lookups, lookups);
 });
 
 test('blocks a new generation when the outlet already holds a different receipt or separate credentials', async () => {
