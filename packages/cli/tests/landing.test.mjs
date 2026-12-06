@@ -503,7 +503,8 @@ test('first deploy resumes create-only bootstrap and later updates use the ordin
         throw new Error('lost bootstrap deployment response');
       }
       events.push('deploy');
-      return success(deployment);
+      // The real Cloudflare API returns only `{ id }` here, without versions.
+      return success({ id: deployment.id });
     }
     if (pathname === script + '/subdomain' && method === 'GET') {
       return success({ ...subdomain, ...(subdomain.previews_enabled && legacyEnabledSuffix && { preview_url_suffix: legacyEnabledSuffix }) });
@@ -963,7 +964,8 @@ async function cafeReleaseFixture(t, { rollback = true, landingOnly = false, tar
       const id = deployment.versions[0].version_id;
       if (id === activeId && recovery.workers) assert.deepEqual(proof, ['deployment', 'handlers', 'subdomain', 'domains', 'routes']);
       published.push(id);
-      return success(deployment);
+      // The real Cloudflare API returns only `{ id }` here, without versions.
+      return success({ id: deployment.id });
     }
     if (pathname === script + '/versions') {
       if (method === 'GET') return success({ items: [landingVersion(activeId)] });

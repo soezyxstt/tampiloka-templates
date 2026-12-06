@@ -348,15 +348,43 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     return { id: resource.id, suffix };
   }
 
-  async function release(version) {
+  async function release(version, wait = delay) {
     const result = await call('Terapkan versi Worker staging', `${script}/deployments`, {
       method: 'POST',
       json: { strategy: 'percentage', versions: [{ percentage: 100, version_id: version.id }] },
     });
-    if (!versionId.test(result?.id) || result.versions?.[0]?.version_id !== version.id) {
+    if (!versionId.test(result?.id)) {
       throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
     }
-    return result.id;
+    if (result.versions !== undefined) {
+      // Responses that echo the created deployment must confirm exactly the
+      // single version at 100% that was requested. Never trust a partial or
+      // mismatched echo.
+      if (!Array.isArray(result.versions) || result.versions.length !== 1 ||
+          result.versions[0]?.version_id !== version.id || result.versions[0]?.percentage !== 100) {
+        throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+      }
+      return result.id;
+    }
+    // The real Cloudflare API answers POST /deployments with only
+    // `{ id }` and no `versions` array. Confirm that deployment by reading
+    // back the live state: current() already fail-closed verifies a single
+    // active version at 100% owned by this project, so additionally require
+    // the deployment and version IDs to be exactly the ones just created.
+    // A brief bounded retry absorbs eventual-consistency delay before the
+    // new deployment becomes the active one.
+    let lastError;
+    for (const interval of [0, 1000, 2000]) {
+      if (interval) await wait(interval);
+      try {
+        const active = await current();
+        if (active?.deploymentId === result.id && active.id === version.id) return result.id;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.',
+      lastError ? { cause: lastError } : undefined);
   }
 
   return {
