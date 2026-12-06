@@ -6,7 +6,6 @@ import { assertPostgresSchema, postgresSchemaVersion, verifyPostgresCatalog } fr
 const root = new URL('./', import.meta.url);
 const core = new URL('packages/cafe-core/', root);
 const starter = new URL('apps/starter/', root);
-const load = async (path) => JSON.parse(await readFile(new URL(path, starter), 'utf8'));
 
 const requireCore = createRequire(new URL('package.json', core));
 const provider = process.env.DATABASE_PROVIDER;
@@ -24,7 +23,7 @@ async function postgresModel() {
   return { version: postgresSchemaVersion(snapshot), verify };
 }
 
-async function verifyDatabaseOwnership(binding, adopt, postgres) {
+async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
   if (provider === 'turso') {
     if (!/^libsql:\/\//.test(process.env.TURSO_DATABASE_URL ?? '') || !process.env.TURSO_AUTH_TOKEN) {
       throw new Error('A dedicated remote Turso database is required');
@@ -61,9 +60,13 @@ async function verifyDatabaseOwnership(binding, adopt, postgres) {
 try {
   if (!['turso', 'postgresql'].includes(provider)) throw new Error('Choose a supported Cafe database provider');
   const command = process.argv[2];
-  if (command && !['--schema-version', '--check-postgres', '--adopt-postgres'].includes(command)) {
+  if (command && !['--schema-version', '--check-postgres', '--adopt-postgres', '--initialize-worker-turso'].includes(command)) {
     throw new Error('Unsupported Cafe container command');
   }
+  const initializeWorker = command === '--initialize-worker-turso';
+  if (initializeWorker && provider !== 'turso') throw new Error('This command requires Turso');
+  const configDirectory = initializeWorker ? core : starter;
+  const load = async (path) => JSON.parse(await readFile(new URL(path, configDirectory), 'utf8'));
   const adopt = command === '--adopt-postgres';
   if ((adopt || command === '--check-postgres') && provider !== 'postgresql') throw new Error('This command requires PostgreSQL');
   const postgres = provider === 'postgresql' ? await postgresModel() : null;
@@ -82,7 +85,11 @@ try {
         !binding.projectId || !binding.organizationId || !binding.serviceId || !binding.coreOutletId) {
       throw new Error('Missing production Cafe deployment binding');
     }
-    await verifyDatabaseOwnership(binding, adopt, postgres);
+    await verifyDatabaseOwnership(binding, adopt, postgres, load);
+    if (initializeWorker) {
+      process.stdout.write('Cafe Turso ownership verified.\n');
+      process.exit(0);
+    }
     if (adopt || command === '--check-postgres') {
       process.stdout.write('PostgreSQL Cafe ownership verified.\n');
       process.exit(0);

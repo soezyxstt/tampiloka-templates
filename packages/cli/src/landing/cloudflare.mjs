@@ -1,9 +1,29 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { COMPATIBILITY_DATE } from './config.mjs';
+import { landingWorkerId, landingWorkerProof, unverifiedLandingWorker } from './landing-worker-proof.mjs';
+import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerVersionId as versionId, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
 
 const api = 'https://api.cloudflare.com/client/v4';
-const versionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const digest = /^[0-9a-f]{64}$/;
+const notFound = Symbol('worker not found');
+const bootstrapCode = 'export default { fetch() { return new Response(null, { status: 404 }); } };';
+const mainModule = 'worker.mjs';
+const moduleType = 'application/javascript+module';
+const bootstrapTag = createHash('sha256').update(bootstrapCode).digest('hex');
+
+function uploadForm(code, annotations, bindings) {
+  const body = new FormData();
+  body.set('metadata', new Blob([JSON.stringify({
+    main_module: mainModule,
+    compatibility_date: COMPATIBILITY_DATE,
+    compatibility_flags: ['fetch_redirect_error'],
+    ...(bindings && { bindings }),
+    annotations,
+  })], { type: 'application/json' }));
+  body.set(mainModule, new Blob([code], { type: moduleType }), mainModule);
+  return body;
+}
 
 export async function request(fetcher, url, init, stage) {
   try {
@@ -13,12 +33,16 @@ export async function request(fetcher, url, init, stage) {
   }
 }
 
-export function cloudflare({ accountId, zoneId, token, worker, domain, projectId, fetcher }) {
+export function cloudflare({ accountId, zoneId, token, worker, domain, projectId, fetcher, env = process.env }) {
   const account = `/accounts/${accountId}/workers`;
   const script = `${account}/scripts/${worker}`;
   const owner = `Tampiloka landing ${projectId} ${domain}`;
+  const bootstrapMessage = owner + ' bootstrap';
+  const workers = account + '/workers';
+  const privateSubdomain = { enabled: false, previews_enabled: false };
+  const proof = worker && landingWorkerProof(accountId, worker, owner, env);
 
-  async function call(stage, path, { method = 'GET', json, form, optional = false } = {}) {
+  async function call(stage, path, { method = 'GET', json, form, optional = false, missing = null, envelope = false } = {}) {
     const headers = { authorization: `Bearer ${token}` };
     if (json) headers['content-type'] = 'application/json';
     const response = await request(fetcher, api + path, {
@@ -26,12 +50,56 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     }, stage);
     const payload = await response.json().catch(() => null);
     const code = payload?.errors?.[0]?.code;
-    if (optional && code === 10007 && [400, 404].includes(response.status)) return null;
+    if (optional && code === 10007 && [400, 404].includes(response.status)) return missing;
     if (!response.ok || payload?.success !== true) {
       const suffix = Number.isInteger(code) ? `, kode ${code}` : '';
       throw new Error(`${stage} gagal (HTTP ${response.status}${suffix}).`);
     }
-    return payload.result;
+    return envelope ? payload : payload.result;
+  }
+
+  async function workerRoutes(stage) {
+    const routes = await call(stage, `/zones/${zoneId}/workers/routes`);
+    if (!Array.isArray(routes) || routes.some((route) =>
+      typeof route?.pattern !== 'string' || (route.script != null && typeof route.script !== 'string'))) {
+      throw new Error(`${stage}: daftar route tidak valid.`);
+    }
+    return routes;
+  }
+
+  async function assertCafeBackendRoutesClear(cafe) {
+    // Public routes select the Worker, while only a service binding can select CafeBackend.
+    // The independently verified default handler denies HTTP even on routes outside this zone.
+    if ((await workerRoutes('Periksa Workers Routes backend POS')).some(({ script }) => script === cafe.worker)) {
+      throw new Error('Worker POS terpasang pada Workers Routes dan harus dilepas sebelum deploy.');
+    }
+  }
+
+  async function hasVerifiedCafeWorker(cafe, expectedVersion) {
+    const backend = `${account}/scripts/${cafe.worker}`;
+    const missing = { optional: true, missing: notFound };
+    const state = await call('Periksa Worker POS', `${backend}/deployments`, missing);
+    const deployments = state?.deployments;
+    if (!expectedVersion && (state === notFound || (Array.isArray(deployments) && deployments.length === 0))) {
+      const versions = await call('Periksa riwayat Worker POS', `${backend}/versions`, missing);
+      if (versions === notFound) return false;
+    }
+    const active = Array.isArray(deployments) && deployments[0]?.versions;
+    if (!versionId.test(expectedVersion) || !Array.isArray(active) || active.length !== 1 ||
+        active[0]?.version_id !== expectedVersion || active[0].percentage !== 100) {
+      throw new Error(unverifiedCafeWorker);
+    }
+    const version = await call('Periksa versi Worker POS', `${backend}/versions/${expectedVersion}`);
+    const script = version?.resources?.script;
+    const named = script?.named_handlers;
+    if (version?.id !== expectedVersion || version.annotations?.['workers/message'] !== cafe.owner ||
+        version.annotations?.['workers/tag'] !== cafe.release ||
+        !Array.isArray(script?.handlers) || script.handlers.length !== 1 || script.handlers[0] !== 'fetch' ||
+        !Array.isArray(named) || named.length !== 1 || named[0]?.name !== CAFE_WORKERS_ENTRYPOINT ||
+        !Array.isArray(named[0].handlers) || named[0].handlers.length !== 1 || named[0].handlers[0] !== 'fetch') {
+      throw new Error(unverifiedCafeWorker);
+    }
+    return true;
   }
 
   async function inspectDomain() {
@@ -45,8 +113,33 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     return existing[0] ?? null;
   }
 
+  async function inspectWorkerDomains() {
+    const route = await inspectDomain();
+    const routes = await call('Periksa cakupan Worker', `${account}/domains?${new URLSearchParams({ service: worker })}`);
+    if (!Array.isArray(routes) || routes.some((item) => !route || item?.id !== route.id || item?.hostname !== domain)) {
+      throw new Error('Worker sudah tersambung ke hostname lain atau konfigurasi rute Cloudflare berubah.');
+    }
+    return route;
+  }
+
+  async function assertDnsClear() {
+    const records = await call('Periksa DNS staging', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
+    if (!Array.isArray(records) || records.length) throw new Error('Domain sudah memiliki record DNS.');
+  }
+
+  async function assertLandingUnrouted() {
+    if (await inspectWorkerDomains()) throw new Error('Worker landing awal sudah memiliki domain kustom.');
+    await assertDnsClear();
+    if ((await workerRoutes('Periksa Workers Routes landing')).some(({ script }) => script === worker)) {
+      throw new Error('Worker landing awal sudah terpasang pada Workers Routes.');
+    }
+  }
+
   function ownedVersion(version) {
     const message = version?.annotations?.['workers/message'];
+    if (message === bootstrapMessage && versionId.test(version?.id) && version.annotations['workers/tag'] === bootstrapTag) {
+      return { id: version.id, bootstrap: true };
+    }
     const fingerprintPrefix = owner + ' config-sha256=';
     const fingerprint = message?.startsWith(fingerprintPrefix) &&
       /^([a-f0-9]{64})(?: backend-release=([a-f0-9]{64}))?$/.exec(message.slice(fingerprintPrefix.length));
@@ -57,58 +150,237 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       throw new Error('Cloudflare berisi versi Worker di luar proyek CLI ini.');
     }
     const bindings = version.resources?.bindings;
-    const binding = bindings?.find(({ name }) => name === 'CAFE_BACKEND');
+    const hasBindingArray = Array.isArray(bindings);
+    const bindingDetails = hasBindingArray && bindings.every((binding) =>
+      typeof binding?.name === 'string' && binding.name.trim() !== '' &&
+      typeof binding.type === 'string' && binding.type.trim() !== '');
+    const cafeBindings = hasBindingArray ? bindings.filter((binding) => binding?.name === 'CAFE_BACKEND') : [];
+    const [binding] = cafeBindings;
     const missingBackendRelease = Boolean(binding && !backendRelease);
-    if (backendRelease && Array.isArray(bindings) &&
-        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32))) {
+    if (binding?.entrypoint === CAFE_WORKERS_ENTRYPOINT && missingBackendRelease) {
+      throw new Error('Binding Workers POS belum mencatat rilis backend.');
+    }
+    if (cafeBindings.length > 1 || (backendRelease && hasBindingArray &&
+        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32) ||
+          (binding.environment != null && binding.environment !== 'production') ||
+          (binding.entrypoint != null && binding.entrypoint !== CAFE_WORKERS_ENTRYPOINT)))) {
       throw new Error('Binding POS tidak cocok dengan metadata rilis Worker.');
     }
-    return { id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease, missingBackendRelease };
+    return {
+      id: version.id, digest: version.annotations['workers/tag'], configDigest, backendRelease,
+      missingBackendRelease, bindingDetails, backendEntrypoint: binding?.entrypoint ?? null,
+    };
+  }
+
+  async function readOwnedVersion(stage, id) {
+    const details = await call(stage, `${script}/versions/${id}`);
+    const version = ownedVersion(details);
+    if (version.id !== id) throw new Error('Cloudflare mengembalikan detail untuk versi Worker yang berbeda.');
+    if (version.bootstrap) {
+      const resource = await readReservedWorker();
+      await verifyBootstrap(resource.id, id, details);
+    }
+    return version;
   }
 
   async function current() {
-    const result = await call('Periksa deployment Cloudflare', `${script}/deployments`, { optional: true });
-    if (!result) return null;
-    if (!Array.isArray(result.deployments)) throw new Error('Daftar deployment Cloudflare tidak valid.');
+    const result = await call('Periksa deployment Cloudflare', `${script}/deployments`);
+    if (!Array.isArray(result?.deployments)) throw new Error('Daftar deployment Cloudflare tidak valid.');
     const active = result.deployments[0];
     if (!active) return null;
     if (!versionId.test(active.id) || active.versions?.length !== 1 || active.versions[0].percentage !== 100 ||
         !versionId.test(active.versions[0].version_id)) {
       throw new Error('Worker memakai pembagian trafik atau respons deployment yang tidak didukung.');
     }
-    const version = ownedVersion(await call('Periksa versi aktif Cloudflare', `${script}/versions/${active.versions[0].version_id}`));
+    const version = await readOwnedVersion('Periksa versi aktif Cloudflare', active.versions[0].version_id);
     return { ...version, deploymentId: active.id };
   }
 
   async function findVersions() {
-    const result = await call('Periksa versi Worker', `${script}/versions?per_page=50`, { optional: true });
-    if (!result) return [];
-    if (!Array.isArray(result.items) || !result.items.length) {
+    const result = await call('Periksa versi Worker', `${script}/versions?per_page=50`);
+    if (!Array.isArray(result?.items) || !result.items.length) {
       throw new Error('Worker sudah ada tanpa riwayat versi yang dapat diperiksa.');
     }
     return result.items.map(ownedVersion);
   }
 
+  async function findWorker() {
+    const pageSize = 100;
+    for (let page = 1; ; page++) {
+      const { result, result_info: info } = await call('Periksa inventaris Worker',
+        `${workers}?page=${page}&per_page=${pageSize}&order_by=name&order=asc`, { envelope: true });
+      if (!Array.isArray(result) || result.length > pageSize || result.some((entry) =>
+        typeof entry?.name !== 'string' || !entry.name || !landingWorkerId.test(entry.id)) ||
+        (info?.page !== undefined && info.page !== page) ||
+        (info?.total_pages !== undefined && (!Number.isSafeInteger(info.total_pages) || info.total_pages < 0))) {
+        throw new Error('Inventaris Worker Cloudflare tidak valid.');
+      }
+      const matches = result.filter((entry) => entry.name === worker);
+      if (matches.length > 1) throw new Error('Inventaris Worker Cloudflare tidak valid.');
+      if (matches.length === 1) return matches[0];
+      if (info?.total_pages === undefined ? result.length < pageSize : page >= info.total_pages) return null;
+      if (!result.length) throw new Error('Inventaris Worker Cloudflare tidak valid.');
+    }
+  }
+
+  async function readReservedWorker() {
+    const tag = await proof.tag();
+    if (!tag) throw new Error(unverifiedLandingWorker);
+    const resource = await call('Periksa reservasi Worker landing', `${workers}/${worker}`);
+    if (resource?.name !== worker || !landingWorkerId.test(resource.id) ||
+        !Array.isArray(resource.tags) || !resource.tags.includes(tag)) {
+      throw new Error(unverifiedLandingWorker);
+    }
+    const pinned = await proof.workerId();
+    if (pinned && pinned !== resource.id) throw new Error(unverifiedLandingWorker);
+    return resource;
+  }
+
+  async function verifyBootstrap(workerId, id, scriptVersion) {
+    const details = await call('Baca modul bootstrap Worker landing', `${workers}/${workerId}/versions/${id}?include=modules`);
+    // The beta module read can omit bindings. Require explicit proof from the same script version.
+    const legacy = scriptVersion ?? await call('Baca binding bootstrap Worker landing', `${script}/versions/${id}`);
+    const emptyBindings = (bindings) => Array.isArray(bindings) && bindings.length === 0;
+    const otherBindings = [details?.bindings, details?.resources?.bindings, legacy?.bindings];
+    const [module] = Array.isArray(details?.modules) ? details.modules : [];
+    if (details?.id !== id || details.annotations?.['workers/message'] !== bootstrapMessage ||
+        details.annotations?.['workers/tag'] !== bootstrapTag ||
+        legacy?.id !== id || !emptyBindings(legacy.resources?.bindings) ||
+        otherBindings.some((bindings) => bindings !== undefined && !emptyBindings(bindings)) ||
+        details.main_module !== mainModule || details.modules?.length !== 1 ||
+        module?.name !== mainModule || module.content_type !== moduleType ||
+        module.content_base64 !== Buffer.from(bootstrapCode).toString('base64')) {
+      throw new Error('Modul, anotasi, atau binding bootstrap Worker landing tidak cocok.');
+    }
+  }
+
+  function assertPrivateSubdomain(settings) {
+    if (settings?.enabled !== false || settings.previews_enabled !== false) {
+      throw new Error('Worker landing awal masih memiliki workers.dev atau URL preview aktif.');
+    }
+  }
+
+  async function bootstrapLanding() {
+    await assertLandingUnrouted();
+    const existing = await findWorker();
+    let expectedId = existing?.id;
+    if (!existing) {
+      if (await proof.workerId()) throw new Error(unverifiedLandingWorker);
+      const tag = await proof.tag({ reserve: true });
+      // Cloudflare's create-only POST rejects a duplicate name. Never fall back to script PUT.
+      const created = await call('Buat Worker landing awal', workers, {
+        method: 'POST', json: { name: worker, tags: [tag], subdomain: privateSubdomain },
+      });
+      if (created?.name !== worker || !landingWorkerId.test(created.id)) throw new Error(unverifiedLandingWorker);
+      expectedId = created.id;
+    }
+    const resource = await readReservedWorker();
+    if (resource.id !== expectedId || resource.deployed_on !== null) {
+      throw new Error('Deployment Worker landing berubah sebelum bootstrap.');
+    }
+    assertPrivateSubdomain(resource.subdomain);
+    await proof.pin(resource.id);
+
+    const path = `${workers}/${resource.id}/versions`;
+    const { result: versions, result_info: info } = await call('Periksa riwayat bootstrap Worker landing',
+      path + '?per_page=2', { envelope: true });
+    if (!Array.isArray(versions) || versions.length > 1 || info?.total_pages > 1) {
+      throw new Error('Worker landing belum aktif memiliki riwayat versi yang tidak didukung.');
+    }
+    const version = versions[0] ?? await call('Unggah modul bootstrap Worker landing', path, {
+      method: 'POST', json: {
+        main_module: mainModule, compatibility_date: COMPATIBILITY_DATE, compatibility_flags: ['fetch_redirect_error'],
+        bindings: [], annotations: { 'workers/message': bootstrapMessage, 'workers/tag': bootstrapTag },
+        modules: [{ name: mainModule, content_type: moduleType, content_base64: Buffer.from(bootstrapCode).toString('base64') }],
+      },
+    });
+    if (!versionId.test(version?.id)) throw new Error('ID versi bootstrap Worker landing tidak valid.');
+    await verifyBootstrap(resource.id, version.id);
+    await assertLandingUnrouted();
+    const beforeRelease = await readReservedWorker();
+    if (beforeRelease.id !== resource.id || beforeRelease.deployed_on !== null) {
+      throw new Error('Deployment Worker landing berubah sebelum bootstrap.');
+    }
+    assertPrivateSubdomain(beforeRelease.subdomain);
+    const deploymentId = await release(version);
+    const active = await current();
+    if (!active?.bootstrap || active.id !== version.id || active.deploymentId !== deploymentId) {
+      throw new Error('Cloudflare belum mengonfirmasi deployment bootstrap Worker landing.');
+    }
+    return active;
+  }
+
+  async function disablePreview(origin, wait = delay) {
+    const stage = 'Nonaktifkan URL verifikasi versi';
+    let disabled = false;
+    for (const interval of [0, 1000, 2000, 4000, 8000]) {
+      if (interval) await wait(interval);
+      if (!disabled) {
+        // Read back even if the write response was lost.
+        await call(stage, `${script}/subdomain`, { method: 'POST', json: privateSubdomain }).catch(() => {});
+      }
+      const settings = await call(stage, `${script}/subdomain`).catch(() => null);
+      disabled = settings?.enabled === false && settings.previews_enabled === false;
+      if (!disabled) continue;
+      if (!origin) return;
+      const response = await request(fetcher, origin + '/health', { cache: 'no-store' }, stage).catch(() => null);
+      if (response?.status === 404) return;
+    }
+    throw new Error(`${stage}: privasi Worker belum terverifikasi. Periksa Cloudflare staging.`);
+  }
+
+  async function readPreviewWorker(expectedId) {
+    const resource = await call('Baca metadata URL verifikasi versi', `${workers}/${worker}`);
+    const settings = resource?.subdomain;
+    const suffix = settings?.preview_url_suffix;
+    const host = typeof suffix === 'string' && /^-([a-z0-9-]+)\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev$/.exec(suffix);
+    if (resource?.name !== worker || typeof resource.id !== 'string' || !landingWorkerId.test(resource.id) ||
+        (expectedId && resource.id !== expectedId) || !host || host[0] !== suffix || host[1] !== worker ||
+        (settings.url !== undefined && settings.url !== `https://${suffix.slice(1)}`)) {
+      throw new Error('URL verifikasi versi tidak tersedia atau metadata Worker tidak cocok. Periksa subdomain workers.dev akun staging.');
+    }
+    return { id: resource.id, suffix };
+  }
+
+  async function release(version) {
+    const result = await call('Terapkan versi Worker staging', `${script}/deployments`, {
+      method: 'POST',
+      json: { strategy: 'percentage', versions: [{ percentage: 100, version_id: version.id }] },
+    });
+    if (!versionId.test(result?.id) || result.versions?.[0]?.version_id !== version.id) {
+      throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+    }
+    return result.id;
+  }
+
   return {
     current,
+    assertCafeBackendRoutesClear,
+    assertLandingUnrouted,
     async preflight() {
       const zone = await call('Periksa zona Cloudflare', `/zones/${zoneId}`);
       if (zone?.id !== zoneId || zone.status !== 'active' || zone.account?.id !== accountId ||
           !domain.endsWith('.' + zone.name)) {
         throw new Error('Domain harus subdomain dari zona Cloudflare aktif milik akun staging.');
       }
-      const route = await inspectDomain();
-      const routes = await call('Periksa cakupan Worker', `${account}/domains?${new URLSearchParams({ service: worker })}`);
-      if (!Array.isArray(routes) || routes.some((item) => item.hostname !== domain)) {
-        throw new Error('Worker sudah tersambung ke hostname lain.');
+      const route = await inspectWorkerDomains();
+      if (!route) await assertDnsClear();
+      const listed = route ? null : await findWorker();
+      const deployed = listed && listed.deployed_on !== null;
+      if (listed && !deployed) {
+        const reservation = await readReservedWorker();
+        if (reservation.id !== listed.id || reservation.deployed_on !== null) throw new Error(unverifiedLandingWorker);
+        assertPrivateSubdomain(reservation.subdomain);
       }
-      if (!route) {
-        const records = await call('Periksa DNS staging', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
-        if (!Array.isArray(records) || records.length) throw new Error('Domain sudah memiliki record DNS.');
+      const active = route || deployed ? await current() : null;
+      if (deployed && !active) {
+        throw new Error('Cloudflare belum mengonfirmasi deployment Worker landing.');
       }
-      return { route, previous: await current() };
+      if (route && !active?.digest) throw new Error('Domain staging sudah terpasang tanpa versi landing aktif.');
+      return { route, active };
     },
-    async cafeContainerExists(cafe) {
+    async cafeBackendExists(cafe, expectedVersion) {
+      if (cafe.workers) return await hasVerifiedCafeWorker(cafe, expectedVersion);
       const backend = `${account}/scripts/${cafe.worker}`;
       const state = await call('Periksa Worker POS', `${backend}/deployments`, { optional: true });
       if (!state) return false;
@@ -131,7 +403,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       }
       return true;
     },
-    async assertCafeContainerPrivate(cafe) {
+    async assertCafeBackendPrivate(cafe) {
       const backend = `${account}/scripts/${cafe.worker}`;
       const subdomain = await call('Periksa akses publik Worker POS', `${backend}/subdomain`);
       const domainFilter = new URLSearchParams({ service: cafe.worker });
@@ -140,55 +412,80 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
           !Array.isArray(routes) || routes.length !== 0) {
         throw new Error('Worker POS harus privat dan diakses hanya melalui service binding.');
       }
+      if (cafe.workers) await assertCafeBackendRoutesClear(cafe);
     },
-    async prepare(build, cafeBinding) {
-      const existing = (await findVersions()).find((version) =>
-        version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
+    async prepare(build, cafeBinding, cafeEntrypoint, active) {
+      if (!active) active = await bootstrapLanding();
+      if (active.bootstrap) {
+        await assertLandingUnrouted();
+        if ((await current())?.deploymentId !== active.deploymentId) {
+          throw new Error('Deployment bootstrap Worker landing berubah sebelum unggah versi.');
+        }
+        const settings = await call('Periksa akses publik Worker landing', `${script}/subdomain`);
+        if (settings?.enabled === false && settings.previews_enabled === true) {
+          await disablePreview();
+        } else {
+          assertPrivateSubdomain(settings);
+        }
+      }
+      const versions = await findVersions();
+      const existing = versions.find((version) =>
+        !version.bootstrap && version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
         version.backendRelease === (build.backendRelease ?? null) && !version.missingBackendRelease);
-      if (existing) return existing;
-      const body = new FormData();
-      body.set('metadata', new Blob([JSON.stringify({
-        main_module: 'worker.mjs',
-        compatibility_date: COMPATIBILITY_DATE,
-        ...(cafeBinding && { bindings: [{ name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production' }] }),
-        annotations: {
-          'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
-            (build.backendRelease ? ' backend-release=' + build.backendRelease : ''),
-          'workers/tag': build.digest,
-        },
-      })], { type: 'application/json' }));
-      body.set('worker.mjs', new Blob([build.code], { type: 'application/javascript+module' }), 'worker.mjs');
-      const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form: body });
+      if (existing) {
+        if (!cafeEntrypoint) return { version: existing, active };
+        const details = await readOwnedVersion('Periksa binding versi POS', existing.id);
+        if (details.backendEntrypoint === cafeEntrypoint) return { version: details, active };
+      }
+      const form = uploadForm(build.code, {
+        'workers/message': owner + (build.configDigest ? ' config-sha256=' + build.configDigest : '') +
+          (build.backendRelease ? ' backend-release=' + build.backendRelease : ''),
+        'workers/tag': build.digest,
+      }, cafeBinding ? [{
+        name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production',
+        ...(cafeEntrypoint && { entrypoint: cafeEntrypoint }),
+      }] : undefined);
+      const version = await call('Unggah versi Worker', `${script}/versions`, { method: 'POST', form });
       if (!versionId.test(version?.id)) throw new Error('Cloudflare belum mengembalikan ID versi Worker. Ulangi deploy.');
-      return { id: version.id, digest: build.digest, configDigest: build.configDigest ?? null, backendRelease: build.backendRelease ?? null };
+      return {
+        version: {
+          id: version.id, digest: build.digest, configDigest: build.configDigest ?? null,
+          backendRelease: build.backendRelease ?? null, backendEntrypoint: cafeEntrypoint ?? null,
+        },
+        active,
+      };
     },
-    async enablePreview(version) {
-      await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {
-        method: 'POST', json: { enabled: false, previews_enabled: true },
-      });
-      const settings = await call('Baca URL verifikasi versi', `${script}/subdomain`);
-      const suffix = settings?.preview_url_suffix;
-      if (!settings?.previews_enabled || typeof suffix !== 'string' ||
-          !new RegExp(`^-${worker}\\.[a-z0-9-]+\\.workers\\.dev$`).test(suffix)) {
-        throw new Error('URL verifikasi versi tidak tersedia. Periksa subdomain workers.dev akun staging.');
+    async verifyPreview(version, verify, wait) {
+      if (typeof version?.id !== 'string' || version.id.length !== 36 || !versionId.test(version.id) || worker.length > 54) {
+        throw new Error('ID atau hostname versi verifikasi Worker tidak valid.');
       }
-      return `https://${version.id.slice(0, 8)}${suffix}`;
-    },
-    async disablePreview() {
-      await call('Nonaktifkan URL verifikasi versi', `${script}/subdomain`, {
-        method: 'POST', json: { enabled: false, previews_enabled: false },
-      });
-    },
-    async release(version) {
-      const result = await call('Terapkan versi Worker staging', `${script}/deployments`, {
-        method: 'POST',
-        json: { strategy: 'percentage', versions: [{ percentage: 100, version_id: version.id }] },
-      });
-      if (!versionId.test(result?.id) || result.versions?.[0]?.version_id !== version.id) {
-        throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+      const { id, suffix } = await readPreviewWorker(await proof.workerId());
+      const origin = `https://${version.id.slice(0, 8)}${suffix}`;
+      let failure;
+      try {
+        await call('Aktifkan URL verifikasi versi', `${script}/subdomain`, {
+          method: 'POST', json: { enabled: false, previews_enabled: true },
+        });
+        const settings = await call('Baca status URL verifikasi versi', `${script}/subdomain`);
+        const enabled = await readPreviewWorker(id);
+        if (settings?.enabled !== false || settings.previews_enabled !== true || enabled.suffix !== suffix ||
+            (settings.preview_url_suffix !== undefined && settings.preview_url_suffix !== suffix)) {
+          throw new Error('Status atau suffix URL verifikasi versi tidak cocok.');
+        }
+        await verify(origin);
+      } catch (error) {
+        failure = error;
       }
-      return result.id;
+      try {
+        await disablePreview(origin, wait);
+      } catch (error) {
+        if (failure) throw new Error(`${failure.message} ${error.message}`, { cause: failure });
+        throw error;
+      }
+      if (failure) throw failure;
     },
+    disablePreview,
+    release,
     async attach() {
       if (await inspectDomain()) return;
       const records = await call('Periksa DNS sebelum memasang domain', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
@@ -205,8 +502,10 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       const previous = result?.deployments?.find((entry) =>
         entry.versions?.length === 1 && entry.versions[0].percentage === 100 &&
         entry.versions[0].version_id !== active.id);
-      if (!versionId.test(previous?.versions[0].version_id)) throw new Error('Belum ada versi staging sebelumnya.');
-      return ownedVersion(await call('Periksa versi sebelumnya', `${script}/versions/${previous.versions[0].version_id}`));
+      const id = previous?.versions[0].version_id;
+      const version = versionId.test(id) && await readOwnedVersion('Periksa versi sebelumnya', id);
+      if (!version || version.bootstrap) throw new Error('Belum ada versi staging sebelumnya.');
+      return version;
     },
   };
 }

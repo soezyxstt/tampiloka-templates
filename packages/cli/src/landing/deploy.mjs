@@ -1,19 +1,32 @@
 import { createHash } from 'node:crypto';
-import { mkdir, rmdir } from 'node:fs/promises';
+import { mkdir, readFile, rmdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
 import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCOPES, loadLanding } from './config.mjs';
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
-import { cafeRuntimeSettings, deployCafeContainer, planCafeContainer } from './cafe-container.mjs';
-import { planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
+import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
+import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerReceipt, cafeWorkerVersionId, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
+import { adoptTurso, planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
+import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const accountIdentifier = /^[a-f0-9]{32}$/i;
+const stagingSignIn = 'https://staging.tampiloka.site/auth/sign-in';
+const identityRedirectBodyLimit = 8 * 1024;
 
 function setting(env, name) {
   if (!env[name]) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
   return env[name];
+}
+
+async function acquireDeployLock(directory) {
+  const lock = join(directory, '.tampiloka-deploy.lock');
+  await mkdir(lock).catch((error) => {
+    if (error.code === 'EEXIST') throw new Error('Deploy lokal sedang berjalan atau lock tertinggal dari proses yang berhenti.');
+    throw error;
+  });
+  return lock;
 }
 
 async function selectDomain(options, env, slug) {
@@ -38,9 +51,7 @@ async function selectDomain(options, env, slug) {
   }
 }
 
-async function coreState(fetcher, plan, env, { site, outletId } = {}) {
-  const token = setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN');
-  const key = setting(env, 'CLIENT_LANDING_PROVISIONING_KEY');
+async function coreState(fetcher, plan, { token, key }, { site, outletId } = {}) {
   const path = `/v1/organizations/${encodeURIComponent(plan.organizationId)}/client-landings/${plan.projectId}`;
   const query = new URLSearchParams({
     origin: plan.origin,
@@ -62,7 +73,10 @@ async function coreState(fetcher, plan, env, { site, outletId } = {}) {
     body: body ? JSON.stringify(body) : undefined,
   }, 'Registrasi Core Identity');
   if (!response.ok) {
-    const error = new Error(`Registrasi Core Identity gagal (HTTP ${response.status}).`);
+    const detail = response.status === 403
+      ? ' Gunakan akun owner/admin organisasi tujuan dengan email terverifikasi.'
+      : '';
+    const error = new Error(`Registrasi Core Identity gagal (HTTP ${response.status}).` + detail);
     error.definitive = [400, 401, 403, 409, 413].includes(response.status);
     throw error;
   }
@@ -146,6 +160,63 @@ async function smokeStaff(fetcher, plan, outletId, portal, token, backend) {
   }
 }
 
+function authorizationParams(destination, endpoint) {
+  if (!destination?.startsWith(endpoint + '?') || /[#\s\p{Cc}]/u.test(destination)) return null;
+  return new URL(destination).searchParams;
+}
+
+function hasSingleParam(params, name, value) {
+  const values = params.getAll(name);
+  return values.length === 1 && values[0] === value;
+}
+
+function hasSignedAuthorizationParams(params, expected) {
+  // Better Auth OAuth Provider 1.7.15 lists the signed fields, including ba_param itself, before adding sig.
+  const signedNames = [...expected.map(([name]) => name), 'exp', 'ba_iat', 'ba_param'].sort();
+  const declaredNames = params.getAll('ba_param').sort();
+  return declaredNames.length === signedNames.length &&
+    signedNames.every((name, index) => name === declaredNames[index]) &&
+    [...params.keys()].every((name) => name === 'sig' || signedNames.includes(name)) &&
+    expected.every(([name, value]) => hasSingleParam(params, name, value)) &&
+    ['exp', 'ba_iat'].every((name) => {
+      const values = params.getAll(name);
+      return values.length === 1 && /^[1-9]\d*$/.test(values[0]);
+    }) &&
+    params.getAll('sig').length === 1 && Boolean(params.get('sig')?.trim());
+}
+
+async function readIdentityRedirect(response) {
+  const location = response?.headers.get('location');
+  if (response?.status === 302) return location;
+  const contentType = response?.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (response?.status !== 200 || location !== null || contentType !== 'application/json' || !response.body) return null;
+
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(identityRedirectBodyLimit);
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > bytes.length - length) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
+    if (payload?.redirect === true && typeof payload.url === 'string' && Object.keys(payload).length === 2) {
+      return payload.url;
+    }
+  } catch {
+    // Keep response bytes and signed URLs out of CLI diagnostics.
+  } finally {
+    reader.releaseLock();
+  }
+  return null;
+}
+
 async function smokeIdentity(fetcher, plan) {
   const discovery = await request(fetcher, plan.issuer + '/.well-known/openid-configuration', {}, 'Discovery Identity');
   const metadata = await discovery.json().catch(() => null);
@@ -156,28 +227,49 @@ async function smokeIdentity(fetcher, plan) {
   }
   const begin = await fetcher(plan.origin + '/auth/sign-in', { redirect: 'manual', signal: AbortSignal.timeout(10000) });
   const destination = begin.headers.get('location');
-  if (begin.status !== 302 || !destination?.startsWith(authorizationEndpoint + '?')) {
+  const searchParams = authorizationParams(destination, authorizationEndpoint);
+  if (begin.status !== 302 || !searchParams) {
     throw new Error('Landing belum mengarahkan login ke Identity.');
   }
-  const { searchParams } = new URL(destination);
-  if (searchParams.get('client_id') !== plan.clientId || searchParams.get('redirect_uri') !== plan.redirectUri ||
-      searchParams.get('scope') !== LANDING_SCOPES || searchParams.get('code_challenge_method') !== 'S256' ||
-      !/^[\w-]{43}$/.test(searchParams.get('state') ?? '') ||
-      !/^[\w-]{43}$/.test(searchParams.get('code_challenge') ?? '')) {
+  const expectedParams = {
+    client_id: plan.clientId, redirect_uri: plan.redirectUri, scope: LANDING_SCOPES, response_type: 'code',
+    resource: plan.issuer + '/api/auth/oauth2/userinfo', code_challenge_method: 'S256',
+    state: searchParams.get('state'), code_challenge: searchParams.get('code_challenge'),
+  };
+  const expected = Object.entries(expectedParams);
+  if (searchParams.size !== expected.length ||
+      !expected.every(([name, value]) => hasSingleParam(searchParams, name, value)) ||
+      !/^[\w-]{43}$/.test(expectedParams.state ?? '') || !/^[\w-]{43}$/.test(expectedParams.code_challenge ?? '')) {
     throw new Error('Rute login belum meminta klien dan callback yang terdaftar.');
   }
-  const authorization = await fetcher(destination, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
-  const next = new URL(authorization.headers.get('location') || plan.redirectUri, plan.issuer);
-  if (authorization.status !== 302 || next.href.startsWith(plan.redirectUri) ||
-      next.searchParams.has('error') || !next.searchParams.has('sig')) {
+  // Better Auth OAuth Provider 1.7.15 returns a 302 for navigation and JSON for fetch.
+  // Both carry the authorization query signed by Identity on the staging web sign-in URL.
+  const authorization = await fetcher(destination, { redirect: 'manual', signal: AbortSignal.timeout(10000) }).catch(() => null);
+  const next = authorizationParams(await readIdentityRedirect(authorization), stagingSignIn);
+  if (!next || !hasSignedAuthorizationParams(next, expected)) {
     throw new Error('Identity belum menerima permintaan OAuth untuk callback staging.');
   }
 }
 
 export async function deployLanding(options, {
-  env = process.env, fetcher = fetch, wait, infisical, report = (message) => stderr.write(message + '\n'),
+  env = process.env, fetcher = fetch, wait, infisical, signIn = signInDeployCli,
+  publishCafeWorker = deployCafeWorker,
+  report = (message) => stderr.write(message + '\n'),
 } = {}) {
+  const { TAMPILOKA_IDENTITY_ADMIN_TOKEN: suppliedToken, ...providerEnv } = env;
   const directory = resolve(options.dir || process.cwd());
+  if (options.adoptTurso && (!options.evidence || !options.domain || !options.yes)) {
+    throw new Error('Gunakan adopt-turso dengan --evidence <file>, --domain <hostname>, dan --yes.');
+  }
+  const generation = options['turso-generation'];
+  if (generation !== undefined && (options.adoptTurso || options.rollback || options.preflight ||
+      !options['provision-turso'] || options['cafe-runtime'] !== 'workers')) {
+    throw new Error('--turso-generation memerlukan deploy dengan --provision-turso dan --cafe-runtime workers.');
+  }
+  const requiredCafeVersion = options['reuse-cafe-worker-version'];
+  if (requiredCafeVersion !== undefined && (generation === undefined || !cafeWorkerVersionId.test(requiredCafeVersion))) {
+    throw new Error('--reuse-cafe-worker-version memerlukan UUID versi Worker dan --turso-generation.');
+  }
   if (options.preflight && options['dry-run']) throw new Error('Pilih --preflight atau --dry-run.');
   const project = await loadLanding(directory);
   const { projectId, slug, site } = project;
@@ -198,7 +290,7 @@ export async function deployLanding(options, {
   // Leave enough space for the eight-character version prefix and hyphen in a DNS label.
   const worker = `tl-stg-${slug.slice(0, 29).replace(/-+$/, '')}-${workerSuffix}`;
   const plan = {
-    command: options.rollback ? 'rollback' : 'deploy',
+    command: options.adoptTurso ? 'adopt-turso' : options.rollback ? 'rollback' : 'deploy',
     dryRun: Boolean(options['dry-run']),
     environment: 'staging', domain, worker, origin, issuer, organizationId, projectId, slug, serviceType,
     primaryOutletSlug, serviceId: `svc_${serviceType}_${projectId}`,
@@ -206,26 +298,65 @@ export async function deployLanding(options, {
     redirectUri: `${origin}/auth/callback`,
     ...(options['native-pos'] && { nativePos: true }),
   };
-  const containerOptions = ['cafe-ref', 'cafe-runtime-revision', 'init-database', 'provision-turso'];
+  const managedOptions = ['cafe-ref', 'cafe-runtime-revision', 'cafe-runtime', 'init-database', 'provision-turso'];
+  if (options['cafe-runtime'] && !['containers', 'workers'].includes(options['cafe-runtime'])) {
+    throw new Error('--cafe-runtime harus containers atau workers.');
+  }
   if ((options['cafe-source'] && serviceType !== 'cafe') ||
-      (containerOptions.some((key) => options[key]) && !options['cafe-source'])) {
-    throw new Error('Opsi container hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
+      (managedOptions.some((key) => options[key]) && !options['cafe-source'])) {
+    throw new Error('Opsi backend terkelola hanya berlaku untuk deploy POS Cafe dengan --cafe-source.');
+  }
+  let cliSession;
+  async function adminToken() {
+    if (suppliedToken) return suppliedToken;
+    if (!cliSession || cliSession.expiresAt - Date.now() < 30_000) {
+      report('Lanjutkan otorisasi Tampiloka staging di browser.');
+      cliSession = await signIn({ issuer, fetcher });
+    }
+    return cliSession.token;
+  }
+  const credentials = async () => ({
+    key: setting(providerEnv, 'CLIENT_LANDING_PROVISIONING_KEY'),
+    token: await adminToken(),
+  });
+  if (options.adoptTurso) {
+    if (serviceType !== 'cafe' || JSON.parse(await readFile(join(directory, 'config/storage.json'), 'utf8')).database !== 'turso') {
+      throw new Error('adopt-turso hanya berlaku untuk proyek POS Cafe staging dengan database Turso.');
+    }
+    let evidence;
+    try {
+      evidence = JSON.parse(await readFile(resolve(options.evidence), 'utf8'));
+    } catch {
+      throw new Error('Gagal membaca JSON --evidence untuk pemulihan Turso.');
+    }
+    const target = planTursoDatabase(plan, providerEnv);
+    const lock = await acquireDeployLock(directory);
+    try {
+      const identity = await coreState(fetcher, plan, await credentials());
+      const database = await adoptTurso(target, plan, identity.outletId, evidence, providerEnv, { fetcher, run: infisical });
+      return { ...plan, outletId: identity.outletId, ...database };
+    } finally {
+      await rmdir(lock);
+    }
   }
   if (options.preflight) {
     if (options['provision-turso']) throw new Error('Gunakan --dry-run untuk melihat rencana --provision-turso.');
-    const identity = await coreState(fetcher, plan, env);
+    const identity = await coreState(fetcher, plan, await credentials());
     return { ...plan, preflight: true, outletId: identity.outletId, registered: identity.registered };
   }
   let cafe = null;
-  let container = null;
-  const turso = options['provision-turso'] ? planTursoDatabase(plan, env) : null;
+  let managedCafe = null;
+  const turso = options['provision-turso'] ? planTursoDatabase(plan, env, generation) : null;
   const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
   if (serviceType === 'cafe' && !options.rollback) {
     const portal = configuredOrigin(setting(env, portalSetting), portalSetting);
     if (portal === origin || portal === issuer) throw new Error('Gunakan origin portal, landing, dan Identity yang terpisah.');
     if (options['cafe-source']) {
-      container = await planCafeContainer(directory, options, plan, turso);
-      cafe = { container: container.worker, portal, release: container.release };
+      managedCafe = await planCafeBackend(directory, options, plan, turso, portal);
+      cafe = {
+        binding: managedCafe.worker, portal, release: managedCafe.release,
+        ...(managedCafe.workers && { bindingEntrypoint: CAFE_WORKERS_ENTRYPOINT }),
+      };
     } else {
       const backendSetting = 'TAMPILOKA_CAFE_STAGING_ORIGIN';
       const backend = configuredOrigin(setting(env, backendSetting), backendSetting);
@@ -236,9 +367,11 @@ export async function deployLanding(options, {
     if (options['native-pos']) cafe.nativePos = { serviceId: plan.serviceId, outletSlug: primaryOutletSlug };
   }
   const build = await buildLanding(project, origin, issuer, cafe);
-  const backendReport = container ? {
-    cafeSourceCommit: container.sourceCommit, cafeRelease: container.release, cafeWorker: container.worker,
+  const backendReport = managedCafe ? {
+    cafeSourceCommit: managedCafe.sourceCommit, cafeRelease: managedCafe.release, cafeWorker: managedCafe.worker,
+    ...(managedCafe.workers && { cafeRuntime: 'workers' }),
     ...(turso && { tursoDatabaseName: turso.name }),
+    ...(turso?.generation && { tursoDatabaseGeneration: turso.generation, outletId: turso.outletId }),
   } : {};
   if (plan.dryRun) return { ...plan, ...backendReport, build: build.digest };
 
@@ -248,52 +381,90 @@ export async function deployLanding(options, {
     throw new Error('ID akun dan zona Cloudflare harus 32 digit heksadesimal.');
   }
   const cloud = cloudflare({
-    accountId, zoneId, domain, worker, projectId, fetcher, token: setting(env, 'CLOUDFLARE_API_TOKEN'),
+    accountId, zoneId, domain, worker, projectId, fetcher, env, token: setting(env, 'CLOUDFLARE_API_TOKEN'),
   });
-  const lock = join(directory, '.tampiloka-deploy.lock');
-  await mkdir(lock).catch((error) => {
-    if (error.code === 'EEXIST') throw new Error('Deploy lokal sedang berjalan atau lock tertinggal dari proses yang berhenti.');
-    throw error;
-  });
+  const lock = await acquireDeployLock(directory);
 
   try {
-    const identity = await coreState(fetcher, plan, env);
+    const identity = await coreState(fetcher, plan, await credentials());
+    if (turso?.generation && identity.outletId !== turso.outletId) {
+      throw new Error('ID outlet Core berbeda dari rencana --turso-generation.');
+    }
     if (cafe?.backend) await smokeCafe(fetcher, cafe.backend, plan, identity.outletId, cafe);
-    const { route, previous } = await cloud.preflight();
+    const { route, active: initialActive } = await cloud.preflight();
+    const previous = initialActive?.bootstrap ? null : initialActive;
     if (options.rollback) {
       if (!identity.registered || !route || !previous) throw new Error('Deploy staging sebelumnya belum tercatat.');
       const version = await cloud.previous(previous);
-      return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env, wait });
+      return await rollbackLanding({ cloud, version, previous, fetcher, plan, outletId: identity.outletId, env: providerEnv, adminToken, wait });
     }
-    let containerDeployed = false;
-    if (container) {
-      const database = turso ? await provisionTurso(turso, plan, identity.outletId, env, { fetcher, run: infisical }) : {};
-      const runtime = cafeRuntimeSettings(container, plan, identity.outletId, { ...env, ...database });
-      if (!await cloud.cafeContainerExists(container)) {
-        report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
-        await deployCafeContainer(container, runtime, env);
-        containerDeployed = true;
+    let managedCafeDeployed = false;
+    let tursoDatabaseId;
+    if (managedCafe) {
+      const active = Boolean(identity.registered || route || previous);
+      if (turso?.generation && active && (
+        previous?.backendRelease !== managedCafe.release || previous.backendEntrypoint !== CAFE_WORKERS_ENTRYPOINT
+      )) {
+        throw new Error('--turso-generation tidak dapat mengganti database pada layanan atau Worker aktif.');
       }
-      await cloud.assertCafeContainerPrivate(container);
+      const receipt = managedCafe.workers ? cafeWorkerReceipt(accountId, managedCafe.release, env) : null;
+      const recordedVersion = await receipt?.read();
+      if (requiredCafeVersion && recordedVersion !== requiredCafeVersion) throw new Error(unverifiedCafeWorker);
+      const reuse = await cloud.cafeBackendExists(managedCafe, recordedVersion);
+      if (requiredCafeVersion && !reuse) throw new Error(unverifiedCafeWorker);
+      if (reuse) await cloud.assertCafeBackendPrivate(managedCafe);
+      else if (receipt) {
+        await cloud.assertCafeBackendRoutesClear(managedCafe);
+        await receipt.prepare();
+      }
+      const { tursoDatabaseId: databaseId, ...database } = turso
+        ? await provisionTurso(turso, plan, identity.outletId, providerEnv, {
+          fetcher, run: infisical, requireExisting: Boolean(turso.generation && (active || reuse)),
+        })
+        : {};
+      tursoDatabaseId = databaseId;
+      const runtime = cafeRuntimeSettings(managedCafe, plan, identity.outletId, { ...providerEnv, ...database });
+      if (!reuse) {
+        if (receipt) {
+          report('Build dan deploy POS Cafe ke Cloudflare Workers staging.');
+          const versionId = await publishCafeWorker(managedCafe, runtime, providerEnv, {
+            async beforeUpload() {
+              if (await cloud.cafeBackendExists(managedCafe, await receipt.read())) {
+                throw new Error(unverifiedCafeWorker);
+              }
+              await cloud.assertCafeBackendRoutesClear(managedCafe);
+            },
+          });
+          await receipt.record(versionId);
+          await cloud.cafeBackendExists(managedCafe, versionId);
+        } else {
+          report('Build dan deploy POS Cafe ke Cloudflare Containers staging.');
+          await deployCafeContainer(managedCafe, runtime, providerEnv);
+        }
+        managedCafeDeployed = true;
+        await cloud.assertCafeBackendPrivate(managedCafe);
+      }
     }
 
     let version = previous;
-    let previewsMayBeEnabled = false;
     let releaseId;
     let routingAttempted = false;
     let identityWriteUncertain = false;
     try {
       if (previous?.digest !== build.digest || previous.configDigest !== (build.configDigest ?? null) ||
-          previous.backendRelease !== (build.backendRelease ?? null) || previous.missingBackendRelease) {
+          previous.backendRelease !== (build.backendRelease ?? null) || previous.missingBackendRelease ||
+          (cafe?.bindingEntrypoint && previous.backendEntrypoint !== cafe.bindingEntrypoint)) {
         report('Unggah dan periksa versi Worker staging.');
-        version = await cloud.prepare(build, container?.worker);
-        previewsMayBeEnabled = true;
-        const previewUrl = await cloud.enablePreview(version);
-        await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
-        if (container) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
-        else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
+        const prepared = await cloud.prepare(build, managedCafe?.worker, cafe?.bindingEntrypoint, initialActive);
+        version = prepared.version;
+        await cloud.verifyPreview(version, async (previewUrl) => {
+          await smokeLanding(fetcher, previewUrl, projectId, build.digest, wait);
+          if (managedCafe) await waitForCafeRelease(fetcher, previewUrl, plan, identity.outletId, cafe, wait);
+          else if (cafe) await smokeCafe(fetcher, previewUrl, plan, identity.outletId, cafe);
+        }, wait);
+        if (prepared.active?.bootstrap) await cloud.assertLandingUnrouted();
         const active = await cloud.current();
-        if (active?.deploymentId !== previous?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
+        if (active?.deploymentId !== prepared.active?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
         releaseId = await cloud.release(version);
       }
 
@@ -303,91 +474,141 @@ export async function deployLanding(options, {
         await cloud.attach();
       }
       await smokeLanding(fetcher, origin, projectId, build.digest, wait);
-      const backend = container
+      const backend = managedCafe
         ? await waitForCafeRelease(fetcher, origin, plan, identity.outletId, cafe, wait)
         : cafe && await smokeCafe(fetcher, origin, plan, identity.outletId, cafe);
-      if (previewsMayBeEnabled || previous?.digest === build.digest) {
-        await cloud.disablePreview();
-        previewsMayBeEnabled = false;
-      }
+      if (!releaseId) await cloud.disablePreview(undefined, wait);
 
       report('Daftarkan origin, outlet, layanan, dan callback di Core Identity.');
       let registered;
+      const authorization = await credentials();
       identityWriteUncertain = true;
       try {
-        registered = await coreState(fetcher, plan, env, { site, outletId: identity.outletId });
+        registered = await coreState(fetcher, plan, authorization, { site, outletId: identity.outletId });
       } catch (error) {
         if (error.definitive) identityWriteUncertain = false;
         throw error;
       }
 
-      await coreState(fetcher, plan, env).then((current) => {
-        if (!current.registered) throw new Error('Core belum mengonfirmasi registrasi landing.');
-      });
+      const current = await coreState(fetcher, plan, await credentials());
+      if (!current.registered) throw new Error('Core belum mengonfirmasi registrasi landing.');
       await smokeIdentity(fetcher, plan);
-      if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
-      const cafeBackend = container ? (containerDeployed ? 'deployed' : 'reused') : 'connected';
-      return { ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId, ...(cafe && { cafeBackend }), verified: true };
+      if (cafe) await smokeStaff(fetcher, plan, registered.outletId, cafe.portal, await adminToken(), backend);
+      const cafeBackend = managedCafe ? (managedCafeDeployed ? 'deployed' : 'reused') : 'connected';
+      return {
+        ...plan, ...backendReport, build: build.digest, versionId: version.id, serviceId: registered.serviceId,
+        ...(tursoDatabaseId && { tursoDatabaseId }), ...(cafe && { cafeBackend }), verified: true,
+      };
     } catch (error) {
       const cleanupFailed = [];
-      if (previewsMayBeEnabled) {
-        try { await cloud.disablePreview(); } catch { cleanupFailed.push('matikan preview Worker'); }
-      }
-      if (!identityWriteUncertain) {
-        if (releaseId && previous) {
-          try {
-            const active = await cloud.current();
-            if (active?.deploymentId === releaseId) {
-              await cloud.release(previous);
-              if (route) await smokeLanding(fetcher, origin, projectId, previous.digest, wait);
-            } else if (active?.deploymentId !== previous.deploymentId) {
-              cleanupFailed.push('periksa versi aktif yang telah berubah');
-            }
-          } catch { cleanupFailed.push('pulihkan versi Worker sebelumnya'); }
+      let restored = false;
+      if (!identityWriteUncertain && releaseId && previous) {
+        try {
+          restored = await restoreLanding({
+            cloud, version: previous, releaseId, fetcher, plan, outletId: identity.outletId,
+            env: providerEnv, adminToken, wait, route,
+          });
+        } catch (recoveryError) {
+          cleanupFailed.push(recoveryError.message);
         }
       }
       const status = identityWriteUncertain
         ? ' Registrasi Identity mungkin sudah tersimpan. Jalankan ulang perintah yang sama untuk melanjutkan verifikasi.'
         : ' Jalankan ulang perintah yang sama untuk mencoba lagi.';
-      const cleanup = cleanupFailed.length ? ` Pemulihan perlu diperiksa: ${cleanupFailed.join(', ')}.` : '';
+      const cleanup = cleanupFailed.length ? ` Periksa pemulihan di Cloudflare staging. ${cleanupFailed.join(' ')}` : '';
+      const recovery = restored ? ' Versi Worker sebelumnya dipulihkan.' : '';
       const routing = routingAttempted ? ' Cloudflare mungkin sudah menautkan domain. Rute dipertahankan agar deployment lain tetap aman.' : '';
-      throw new Error(error.message + status + cleanup + routing);
+      throw new Error(error.message + recovery + status + cleanup + routing, { cause: error });
     }
   } finally {
     await rmdir(lock);
   }
 }
 
-async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, wait }) {
-  const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
-  const portal = plan.serviceType === 'cafe' && configuredOrigin(setting(env, portalSetting), portalSetting);
-  if (portal && (!version.configDigest || version.missingBackendRelease)) {
+async function assertLandingReleaseBackend(cloud, version, plan, env) {
+  if (version.missingBackendRelease) {
     throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi atau rilis backend. Rollback dihentikan.');
   }
+  // The Worker can have Cafe versions even when the current command uses --landing-only.
+  if (!version.bindingDetails) {
+    throw new Error('Cloudflare belum mengonfirmasi binding backend untuk rollback.');
+  }
+  if (!version.backendRelease) return;
+  const release = version.backendRelease;
+  const workers = version.backendEntrypoint === CAFE_WORKERS_ENTRYPOINT;
+  const backend = { workers, release, worker: 'tl-pos-stg-' + release.slice(0, 32), owner: `Tampiloka POS ${plan.projectId} ${release}` };
+  const receipt = workers ? cafeWorkerReceipt(env.CLOUDFLARE_ACCOUNT_ID, release, env) : null;
+  if (!await cloud.cafeBackendExists(backend, await receipt?.read())) {
+    throw new Error('Versi Worker POS untuk rollback belum aktif.');
+  }
+  await cloud.assertCafeBackendPrivate(backend);
+}
+
+function rollbackPortal(plan, version, env) {
+  const portalSetting = 'TAMPILOKA_STAGING_PORTAL_ORIGIN';
+  return plan.serviceType === 'cafe' && version.configDigest && configuredOrigin(setting(env, portalSetting), portalSetting);
+}
+
+async function smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait }) {
+  await smokeLanding(fetcher, plan.origin, plan.projectId, version.digest, wait);
+  if (!portal) return;
+  const backend = await waitForCafeRelease(fetcher, plan.origin, plan, outletId, { release: version.backendRelease }, wait);
+  if (backend.configDigest !== version.configDigest) {
+    throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
+  }
+  await smokeStaff(fetcher, plan, outletId, portal, await adminToken(), backend);
+}
+
+async function restoreLanding({ cloud, version, releaseId, fetcher, plan, outletId, env, adminToken, wait, route }) {
+  if (!releaseId) throw new Error('Cloudflare belum mengonfirmasi deployment yang gagal.');
+  const active = await cloud.current();
+  if (active?.deploymentId === version.deploymentId) return false;
+  if (active?.deploymentId !== releaseId) throw new Error('Deployment staging berubah sebelum pemulihan.');
+  let portal;
+  try {
+    portal = route && rollbackPortal(plan, version, env);
+    await assertLandingReleaseBackend(cloud, version, plan, env);
+    if ((await cloud.current())?.deploymentId !== releaseId) throw new Error('Deployment staging berubah sebelum pemulihan.');
+  } catch (error) {
+    throw new Error(`Versi ${version.id} belum dipulihkan. ${error.message}`, { cause: error });
+  }
+  await cloud.release(version);
+  if (route) {
+    try {
+      await smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait });
+    } catch (error) {
+      throw new Error(`Versi ${version.id} telah diaktifkan, tetapi verifikasi pemulihan gagal. ${error.message}`, { cause: error });
+    }
+  }
+  return true;
+}
+
+async function rollbackLanding({ cloud, version, previous, fetcher, plan, outletId, env, adminToken, wait }) {
+  if (plan.serviceType === 'cafe' && !version.configDigest) {
+    throw new Error('Versi POS sebelumnya belum mencatat fingerprint konfigurasi atau rilis backend. Rollback dihentikan.');
+  }
+  const portal = rollbackPortal(plan, version, env);
+  await assertLandingReleaseBackend(cloud, version, plan, env);
   const attempted = await cloud.current();
   if (attempted?.deploymentId !== previous.deploymentId) throw new Error('Deployment staging berubah sebelum rollback.');
 
   let releaseId;
   try {
     releaseId = await cloud.release(version);
-    await smokeLanding(fetcher, plan.origin, plan.projectId, version.digest, wait);
-    if (portal) {
-      const backend = await waitForCafeRelease(fetcher, plan.origin, plan, outletId, {
-        release: version.backendRelease,
-      }, wait);
-      await smokeStaff(fetcher, plan, outletId, portal, setting(env, 'TAMPILOKA_IDENTITY_ADMIN_TOKEN'), backend);
-      if (backend.configDigest !== version.configDigest) throw new Error('Fingerprint konfigurasi POS tidak cocok dengan versi rollback.');
-    }
+    await smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait });
     await smokeIdentity(fetcher, plan);
   } catch (error) {
+    let restored;
     try {
-      if (!releaseId || (await cloud.current())?.deploymentId !== releaseId) throw new Error('Deployment staging berubah.');
-      await cloud.release(previous);
-      await smokeLanding(fetcher, plan.origin, plan.projectId, previous.digest, wait);
-    } catch {
-      throw new Error('Rollback gagal dan versi sebelumnya belum terverifikasi. Periksa deployment staging Cloudflare.');
+      restored = await restoreLanding({
+        cloud, version: previous, releaseId, fetcher, plan, outletId, env, adminToken, wait, route: true,
+      });
+    } catch (recoveryError) {
+      throw new Error(error.message + ' Pemulihan otomatis gagal. Periksa deployment Cloudflare staging. ' + recoveryError.message,
+        { cause: error });
     }
-    throw new Error(error.message + ' Rollback dibatalkan dan versi aktif dipulihkan.');
+    const status = restored ? ' Rollback dibatalkan dan versi aktif dipulihkan.' : ' Rollback dibatalkan dan versi awal masih aktif.';
+    throw new Error(error.message + status, { cause: error });
   }
   return { ...plan, build: version.digest, versionId: version.id, verified: true };
 }

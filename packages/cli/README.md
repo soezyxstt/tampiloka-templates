@@ -51,14 +51,28 @@ dan `landing/style.css`. `--landing` bisa membaca JSON awal untuk `headline`,
 ## Publikasikan ke Cloudflare staging
 
 Jalankan perintah ini melalui `infisical run` dengan konfigurasi Tampiloka
-staging yang sudah diverifikasi. Tetapkan `TAMPILOKA_IDENTITY_URL`,
-`CLIENT_LANDING_PROVISIONING_KEY`, dan `TAMPILOKA_IDENTITY_ADMIN_TOKEN`
-di environment runtime. Token harus aktif dan berasal dari owner/admin organisasi
-dengan email terverifikasi. Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
+staging yang sudah diverifikasi. Tetapkan `TAMPILOKA_IDENTITY_URL=https://auth-staging.tampiloka.site`
+dan sediakan `CLIENT_LANDING_PROVISIONING_KEY` melalui Infisical. Core staging
+harus sudah mendaftarkan klien publik `tampiloka-deploy-cli`.
+
+CLI membuka browser default pada perangkat yang sama. Masuk dengan akun
+owner/admin organisasi tujuan yang memiliki email terverifikasi, lalu setujui
+permintaan akses. CLI menerima callback lewat port loopback sementara dan
+menukar kode dengan PKCE S256. Access token berlaku paling lama 15 menit dan
+tetap di memori proses. Jika token hampir habis saat deployment masih berjalan,
+CLI membuka browser lagi. `--dry-run` tidak memerlukan login. Pemanggil
+otomasi yang sudah memiliki access token OAuth berdurasi singkat dapat
+meneruskannya sebagai `TAMPILOKA_IDENTITY_ADMIN_TOKEN` hanya untuk proses CLI.
+
+Untuk deployment, sediakan `CLOUDFLARE_ACCOUNT_ID`,
 `CLOUDFLARE_API_TOKEN`, `TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID`, dan
 `TAMPILOKA_STAGING_DOMAIN_SUFFIX`. Scope token Cloudflare pada akun dan zona
-staging dengan izin baca zona/DNS serta pengelolaan Worker. Akun memerlukan
-subdomain `workers.dev` untuk smoke versi sebelum memasang domain kustom.
+staging. Gunakan Workers Scripts Write pada akun staging untuk inventaris dan
+pembuatan Worker, unggahan dan pembacaan versi, deployment, subdomain Worker,
+serta custom domain.
+Pada zona tujuan, gunakan Zone Read, DNS Read, dan Workers Routes Write untuk
+membaca route dan memasang domain kustom. Akun memerlukan subdomain
+`workers.dev` untuk smoke versi sebelum memasang domain kustom.
 
 ```sh
 tampiloka deploy --dir ./kedai-senja --org org_contoh \
@@ -90,6 +104,19 @@ diautentikasi untuk outlet yang dimaksud sebelum melaporkan sukses. `--landing-o
 POS. Gunakan proyek terpisah untuk jalur itu. Tipe layanan, organisasi dan origin
 yang terdaftar bersifat tetap bagi satu ID proyek.
 
+Pada deploy pertama, CLI memeriksa inventaris dan rute, lalu memakai
+[Create Worker](https://developers.cloudflare.com/api/resources/workers/subresources/beta/subresources/workers/methods/create/)
+dengan `workers.dev` dan URL preview nonaktif.
+[Cloudflare menolak nama yang sudah dipakai](https://developers.cloudflare.com/workers/platform/infrastructure-as-code/#cloudflare-rest-api).
+CLI menyimpan bukti reservasi dalam `$XDG_STATE_HOME/tampiloka/landing-workers`
+(bawaan `~/.local/state/tampiloka/landing-workers`). Gunakan state lokal yang
+sama saat mengulang deploy pertama. CLI mengunggah modul sementara yang hanya
+mengembalikan HTTP 404 ke ID Worker yang dicatat, lalu membaca kembali modul,
+anotasi, dan daftar binding kosong sebelum mengaktifkannya melalui API deployment.
+CLI memastikan Worker tetap privat sebelum mengunggah versi landing, kemudian
+memakai URL preview untuk memverifikasi versi sebelum mengaktifkannya dan
+memasang domain. Rollback hanya memilih rilis landing.
+
 Jalankan ulang perintah yang sama jika ada respons provider yang hilang. CLI
 memeriksa state Cloudflare/Core dan mengenali versi dari hash build. Jika
 registrasi Core mungkin sudah tersimpan, CLI mempertahankan rute dan melanjutkan
@@ -104,6 +131,51 @@ Identity dan build pada hosting backend memiliki lifecycle masing-masing.
 Serialkan deployment satu proyek pada satu runner. Jika proses dihentikan
 mendadak, hapus direktori kosong `.tampiloka-deploy.lock` hanya setelah
 memastikan proses sebelumnya sudah berhenti.
+
+### Deploy POS staging di Cloudflare Workers
+
+Gunakan `--cafe-runtime workers` dengan `--cafe-source` dan SHA commit Cafe yang
+memuat `apps/starter/wrangler.pos.jsonc` dan entrypoint privat `CafeBackend`.
+Pilih `database: "turso"` dan
+`objectStorage: "s3"` dengan bucket R2 privat. CLI memasang dependensi dari
+lockfile Cafe, memverifikasi kepemilikan database sebelum upload, dan
+menerbitkan backend yang hanya melayani lewat service binding `CafeBackend`.
+CLI memeriksa `workers.dev`, preview URL, custom domain, dan Workers Routes
+pada zona tujuan. Token memerlukan izin baca Workers Routes pada zona tujuan.
+CLI memverifikasi entrypoint dalam arsip Git sebelum upload. Handler HTTP
+bawaan mengembalikan 404 untuk setiap permintaan langsung, termasuk melalui
+Workers Route di zona lain. Permintaan aset langsung juga melewati handler itu.
+
+CLI menyimpan ID versi yang dikembalikan Wrangler di
+`$XDG_STATE_HOME/tampiloka/cafe-workers` (bawaan `~/.local/state/tampiloka/cafe-workers`).
+Gunakan state lokal yang sama untuk deploy ulang dan rollback. CLI
+mengharuskan satu versi aktif yang cocok dengan catatan tersebut dan memiliki
+handler yang diharapkan. Jika catatan hilang, upload terputus tanpa menghasilkan
+ID, atau versi aktif berubah, deploy dengan `--cafe-runtime-revision` baru.
+
+Untuk mengulang satu generasi Turso yang sudah disiapkan, sertakan
+`--reuse-cafe-worker-version <uuid>` bersama `--turso-generation`. CLI
+mengharuskan ID itu cocok dengan catatan upload dan versi privat yang aktif.
+Database dan kredensial Turso harus sudah tercatat untuk generasi tersebut.
+
+Jalur ini ditujukan untuk Cloudflare Workers Free. Verifikasi staging dibatasi
+pada satu pesanan kasir. Gunakan hasil uji workerd lokal untuk membandingkan
+jumlah subrequest dengan batas 50. Ukur CPU terhadap batas 10 ms pada runtime
+Cloudflare sebelum memperluas cakupan.
+
+```sh
+tampiloka deploy --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --yes \
+  --cafe-source ../tampiloka-cafe --cafe-ref <sha-commit-cafe> \
+  --cafe-runtime workers --provision-turso --native-pos --dry-run --json
+```
+
+`--provision-turso` menggunakan alur dan konfigurasi staging di bawah. Untuk
+database yang disiapkan terpisah, gunakan `--init-database` saat database
+masih kosong. Setiap rilis tetap memerlukan konfigurasi Identity, Portal,
+dan secret media seperti di bawah. Jalankan pemeriksaan rencana dengan
+`--dry-run` sebelum menjalankan deploy. Katalog yang disajikan di browser
+bersifat baca-saja dan staf mengoperasikan kasir di Portal.
 
 ### Deploy POS baru di Cloudflare Containers
 
@@ -128,7 +200,7 @@ tampiloka deploy --dir ./kedai-senja --org org_contoh \
   --cafe-source ../tampiloka-cafe --cafe-ref <sha-commit-cafe> --init-database
 ```
 
-`--cafe-source` memilih build dan deploy backend dari Git. `--cafe-ref`
+Pada jalur Containers, `--cafe-source` memilih build dan deploy backend dari Git. `--cafe-ref`
 memilih SHA penuh, dengan HEAD checkout sebagai bawaan. CLI mengarsipkan commit
 itu, menambahkan konfigurasi, menu, meja, dan aset publik klien, serta membangun
 image Node dari digest dan lockfile yang dipatok. Periksa isi katalog klien sebelum
@@ -212,6 +284,23 @@ keduanya ditulis bersama. CLI memakai kembali pasangan yang valid dan
 meneruskannya ke Container lewat pipe. Simpan kedua key tersebut untuk deploy
 ulang.
 
+Untuk provisioning Cafe Workers staging dengan nama database yang berbeda,
+tambahkan `--cafe-runtime workers --turso-generation <outlet-id>:<id>` ke
+perintah `deploy --provision-turso`. Ambil ID outlet Core dari
+`deploy --preflight`. ID generasi berisi 1–32 huruf kecil, angka, atau tanda
+hubung dan diawali huruf atau angka. Gunakan opsi dan scope Infisical yang
+sama untuk dry run, deploy, dan setiap percobaan ulang. Dry run menampilkan
+generasi, ID outlet, dan nama database yang akan dipakai.
+
+CLI membuat database generasi ini bila nama tujuan belum ada dan folder
+outlet belum memiliki receipt atau kredensial database. Percobaan ulang
+memakai receipt dan kredensial yang cocok dari folder dan lock yang sama.
+Untuk layanan atau Worker aktif, rilis Workers serta receipt dan
+kredensial database harus sudah cocok. Jika nama tujuan sudah ada tanpa
+receipt atau hasil pembuatan belum dapat dipastikan, hentikan dan periksa
+operasi yang sama sebelum mencoba lagi. Gunakan ID generasi yang sama pada
+percobaan ulang.
+
 Jika runner berhenti mendadak atau hasil write provider belum pasti, periksa `TAMPILOKA_TURSO_PROVISION_LOCK` pada
 folder staging yang sama. Nilai Base64URL memuat ID operasi, waktu mulai UTC,
 nama runner, PID, dan nama database. Konfirmasikan bahwa runner sudah berhenti
@@ -219,11 +308,70 @@ dan hasil write provider sudah diketahui, lalu hapus hanya key lock itu melalui 
 perintah. Jangan hapus receipt atau kredensial untuk membuka lock. Lock lokal
 `.tampiloka-deploy.lock` mengikuti prosedur di atas.
 
-Jika Turso membuat database sebelum CLI sempat menyimpan receipt, deploy akan
-berhenti saat menemukan nama tersebut. Periksa riwayat dan ID database di
-Turso. Setelah kepemilikan diverifikasi, database itu dapat dipakai melalui
-jalur database yang disiapkan terpisah. Jika receipt sudah tersimpan dan
-operasi terakhir hanya membaca status, ulangi perintah yang sama.
+Jika deploy staging terisolasi membuat database lalu berhenti sebelum menulis
+receipt, cocokkan catatan HTTP 404 persis sebelum deploy dengan catatan HTTP 200
+persis sesudahnya untuk database yang sama. Catat UUID dan hostname dari
+respons sesudah deploy. Pastikan kedua pemeriksaan menunjukkan folder outlet
+tanpa key provisioning maupun kredensial SQL dan pastikan tidak ada runner
+atau penulis lain yang dapat membuat database atau meminta token. Tinjau log
+dan urutan operasi pada revisi CLI yang dijalankan untuk memastikan kegagalan
+terjadi sebelum penyimpanan receipt dan sebelum permintaan token pertama.
+Simpan catatan asli bersama berkas bukti operator. Jika asal database atau
+status penerbitan token belum pasti, hentikan pemulihan receipt.
+
+Buat berkas JSON privat seperti contoh berikut. Nilai `isolatedPreReceiptFailure`
+adalah konfirmasi operator atas rangkaian bukti tersebut. Isi scope Identity
+dengan hasil preflight Core dan scope Infisical dengan folder staging yang
+dipakai saat deploy. Daftar `provisioningKeys` mencakup lock, receipt,
+kredensial terkelola, serta `TURSO_DATABASE_URL` dan `TURSO_AUTH_TOKEN`.
+Berkas bukti hanya memuat metadata.
+
+```json
+{
+  "version": 1,
+  "isolatedPreReceiptFailure": true,
+  "before": { "http": 404, "provisioningKeys": [] },
+  "after": { "http": 200, "provisioningKeys": [] },
+  "binding": {
+    "environment": "staging",
+    "origin": "https://kedai-senja.clients-staging.example.test",
+    "issuer": "https://auth-staging.tampiloka.site",
+    "organizationId": "org_contoh",
+    "projectId": "<ID proyek dari preflight>",
+    "serviceId": "<ID layanan dari preflight>",
+    "outletSlug": "utama",
+    "outletId": "<ID outlet dari preflight>",
+    "infisicalDomain": "https://app.infisical.com",
+    "infisicalProjectId": "<UUID proyek Infisical>",
+    "infisicalPath": "/clients/kedai-senja/utama/secrets"
+  },
+  "database": {
+    "organization": "tampiloka",
+    "group": "staging",
+    "name": "<nama database dari rencana deploy>",
+    "id": "<UUID database dari respons Turso setelah deploy>",
+    "hostname": "<hostname DNS dari respons Turso setelah deploy>"
+  }
+}
+```
+
+Dalam runtime Infisical staging yang sama, gunakan perintah berikut dengan
+akun owner atau admin organisasi yang sama. Nonaktifkan pelacakan shell
+seperti pada contoh deploy di atas.
+
+```sh
+tampiloka adopt-turso --dir ./kedai-senja --org org_contoh \
+  --domain kedai-senja.clients-staging.example.test --evidence /path/to/turso-evidence.json --yes
+```
+
+CLI memeriksa binding Core dan mengambil lease Infisical. Di bawah lease, CLI
+mencocokkan UUID, nama, grup, hostname, dan status akses Turso terkini dengan
+target dan bukti, lalu membuat receipt standar di folder yang masih kosong
+dari state provisioning. Operasi ini hanya menyimpan receipt. Setelah sukses,
+ulang perintah deploy semula dengan `--provision-turso`. Deploy memeriksa
+kembali identitas database dari receipt sebelum menerbitkan dan menyimpan
+token SQL. Jika receipt sudah tersimpan dan operasi terakhir hanya membaca
+status, ulangi perintah deploy yang sama.
 
 Setelah permintaan penerbitan token dikirim, respons gagal (termasuk HTTP
 502, 503, atau 504) atau respons sukses tanpa JWT yang valid membuat CLI
@@ -270,9 +418,9 @@ diverifikasi untuk versi skema baru. Simpan database asal selama masa
 rollback. Startup menolak marker yang berbeda, termasuk saat nama outlet
 dan slug cocok.
 
-Backend Container memakai Worker internal per rilis dengan service binding ke
+Kedua jalur terkelola memakai Worker internal per rilis dengan service binding ke
 landing. CLI menjalankan build dan deploy backend sebelum menerbitkan landing,
-kemudian memeriksa identitas rilis yang dibangun ke dalam aplikasi Next dan
+kemudian memeriksa identitas rilis yang ditanam saat build dan
 binding Identity pada URL verifikasi sebelum mengaktifkan domain. Rollback
 memverifikasi identitas rilis yang tercatat pada versi tujuan. Token dan nilai database hanya dikirim melalui environment
 dan stdin runtime. Setelah rotasi secret, gunakan nilai baru untuk
