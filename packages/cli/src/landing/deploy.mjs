@@ -7,7 +7,7 @@ import { buildLanding, cafeConfigDigest, configuredOrigin, hostname, LANDING_SCO
 import { cloudflare, request, smokeLanding } from './cloudflare.mjs';
 import { cafeRuntimeSettings, deployCafeContainer, deployCafeWorker, planCafeBackend } from './cafe-container.mjs';
 import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerReceipt, cafeWorkerVersionId, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
-import { adoptTurso, planTursoDatabase, provisionTurso } from './turso-provisioning.mjs';
+import { adoptTurso, planTursoDatabase, provisionTurso, verifyExistingTursoGeneration } from './turso-provisioning.mjs';
 import { signInDeployCli } from './identity-auth.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -366,7 +366,15 @@ export async function deployLanding(options, {
     cafe.configDigest = await cafeConfigDigest(directory);
     if (options['native-pos']) cafe.nativePos = { serviceId: plan.serviceId, outletSlug: primaryOutletSlug };
   }
-  const build = await buildLanding(project, origin, issuer, cafe);
+  // Record the generation database identity in the landing version
+  // annotation (see cloudflare.mjs prepare) without embedding it in the
+  // landing bundle/digest. Legacy versions have no such suffix and parse
+  // with null Turso fields; the Infisical receipt below remains the proof
+  // for those.
+  const build = {
+    ...(await buildLanding(project, origin, issuer, cafe)),
+    ...(turso?.generation && { tursoDatabaseName: turso.name, tursoDatabaseGeneration: turso.generation }),
+  };
   const backendReport = managedCafe ? {
     cafeSourceCommit: managedCafe.sourceCommit, cafeRelease: managedCafe.release, cafeWorker: managedCafe.worker,
     ...(managedCafe.workers && { cafeRuntime: 'workers' }),
@@ -402,10 +410,34 @@ export async function deployLanding(options, {
     let tursoDatabaseId;
     if (managedCafe) {
       const active = Boolean(identity.registered || route || previous);
-      if (turso?.generation && active && (
-        previous?.backendRelease !== managedCafe.release || previous.backendEntrypoint !== CAFE_WORKERS_ENTRYPOINT
-      )) {
-        throw new Error('--turso-generation tidak dapat mengganti database pada layanan atau Worker aktif.');
+      if (turso?.generation && active) {
+        // Upgrading the Cafe backend on the same generation database changes
+        // managedCafe.release (it hashes the Cafe source commit), so a
+        // release difference alone must not block the deploy. Stay fail
+        // closed instead on every signal that the database would change:
+        // the active landing must be a Workers backend, any Turso identity
+        // recorded in its annotation must match this generation exactly
+        // (legacy versions such as the live 7a7987ad deployment record none
+        // and rely on the receipt check), and the Infisical receipt plus
+        // credentials for this exact generation must already exist.
+        // provisionTurso below re-verifies the receipt under its lease with
+        // requireExisting, so this path can neither create a database on an
+        // active service nor mint replacement credentials.
+        const recordedDatabase = previous?.tursoDatabaseName ?? null;
+        const recordedGeneration = previous?.tursoDatabaseGeneration ?? null;
+        if (previous?.backendEntrypoint !== CAFE_WORKERS_ENTRYPOINT ||
+            (recordedDatabase !== null && recordedDatabase !== turso.name) ||
+            (recordedGeneration !== null && recordedGeneration !== turso.generation)) {
+          throw new Error('--turso-generation tidak dapat mengganti database pada layanan atau Worker aktif.');
+        }
+        try {
+          await verifyExistingTursoGeneration(turso, identity.outletId, providerEnv, { run: infisical });
+        } catch (error) {
+          throw new Error(
+            `--turso-generation tidak dapat mengganti database pada layanan atau Worker aktif. ${error.message}`,
+            { cause: error },
+          );
+        }
       }
       const receipt = managedCafe.workers ? cafeWorkerReceipt(accountId, managedCafe.release, env) : null;
       const recordedVersion = await receipt?.read();

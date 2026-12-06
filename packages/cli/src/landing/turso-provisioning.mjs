@@ -371,6 +371,47 @@ async function withProvisioningLease(target, store, operation) {
   }
 }
 
+// Read-only proof that the Infisical folder already holds the receipt and
+// credentials for this exact generation database. It never acquires the
+// provisioning lease, contacts Turso, creates a database, or mints a token.
+// provisionTurso re-verifies the same binding under the lease (with
+// requireExisting on active targets) before anything is published, so a
+// race between this check and that one still fails closed.
+export async function verifyExistingTursoGeneration(target, outletId, env, { run = runInfisical } = {}) {
+  if (!target?.generation) throw new Error('Verifikasi generasi Turso memerlukan target --turso-generation.');
+  const store = infisicalStore(env, run);
+  if (target.outletId !== outletId || !store.scope.every((value, index) => value === target.scope[index])) {
+    throw new Error('Scope outlet Core atau Infisical berbeda dari rencana --turso-generation.');
+  }
+  const state = await store.read();
+  if (state[urlKey] !== undefined || state[tokenKey] !== undefined) {
+    throw new Error('Folder berisi kredensial Turso yang disiapkan terpisah. Gunakan deploy tanpa --provision-turso.');
+  }
+  const rawReceipt = state[receiptKey];
+  if (rawReceipt === undefined) throw new Error('Receipt Turso untuk generasi ini belum tersimpan.');
+  // Exact-pack comparison: the receipt is only valid for the binding built
+  // from this generation, database name, Turso org/group, project, service,
+  // outlet, and Infisical scope.
+  checkReceipt(rawReceipt, databaseBinding(target, outletId, store));
+  const receipt = JSON.parse(Buffer.from(rawReceipt, 'base64url').toString());
+  const credentials = storedCredentials(state[credentialsKey]);
+  if (!credentials[urlKey] || !credentials[tokenKey]) {
+    throw new Error('Kredensial Turso untuk generasi ini belum tersimpan.');
+  }
+  for (const key of [urlKey, tokenKey]) {
+    if (env[key] !== undefined && env[key] !== credentials[key]) {
+      throw new Error(`Nilai runtime ${key} tidak cocok dengan folder Infisical tujuan.`);
+    }
+  }
+  if (credentials[urlKey] !== `libsql://${receipt.hostname}`) {
+    throw new Error('URL database Turso pada folder Infisical tidak cocok dengan receipt generasi ini.');
+  }
+  return {
+    tursoDatabaseName: target.name, tursoDatabaseGeneration: target.generation,
+    tursoDatabaseId: receipt.id, outletId,
+  };
+}
+
 export async function provisionTurso(target, plan, outletId, env, {
   fetcher = fetch, run = runInfisical, requireExisting = false,
 } = {}) {
