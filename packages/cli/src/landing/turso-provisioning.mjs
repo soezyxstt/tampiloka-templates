@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname as runnerHostname } from 'node:os';
 import { configuredOrigin } from './config.mjs';
+import { environmentProfile } from './environment.mjs';
 
 const leaseKey = 'TAMPILOKA_TURSO_PROVISION_LOCK';
 const receiptKey = 'TAMPILOKA_TURSO_DATABASE_RECEIPT';
@@ -20,18 +21,19 @@ function isTursoHostname(value) {
     value.split('.').every((label) => dnsLabel.test(label));
 }
 
-function setting(env, name, pattern) {
+function setting(env, name, pattern, label = 'staging') {
   const value = env[name];
   if (typeof value !== 'string' || !pattern.test(value)) {
-    throw new Error(`Atur ${name} untuk provisioning Turso staging Tampiloka.`);
+    throw new Error(`Atur ${name} untuk provisioning Turso ${label} Tampiloka.`);
   }
   return value;
 }
 
 export function planTursoDatabase(plan, env, selection) {
-  const organization = setting(env, 'TAMPILOKA_TURSO_ORG', slug);
-  const group = setting(env, 'TAMPILOKA_TURSO_GROUP', slug);
-  const binding = [plan.environment, plan.issuer, plan.organizationId, plan.projectId, plan.serviceId, plan.primaryOutletSlug];
+  const profile = environmentProfile(plan.environment);
+  const organization = setting(env, 'TAMPILOKA_TURSO_ORG', slug, profile.label);
+  const group = setting(env, 'TAMPILOKA_TURSO_GROUP', slug, profile.label);
+  const binding = [profile.id, plan.issuer, plan.organizationId, plan.projectId, plan.serviceId, plan.primaryOutletSlug];
   let nameBinding = binding;
   let generation;
   let outletId;
@@ -40,12 +42,12 @@ export function planTursoDatabase(plan, env, selection) {
     const match = typeof selection === 'string' && /^(out_[a-zA-Z0-9_-]{1,96}):([a-z0-9][a-z0-9-]{0,31})$/.exec(selection);
     if (!match || match[0] !== selection) throw new Error('--turso-generation harus <outlet-id>:<id> dengan ID generasi 1–32 huruf kecil, angka, atau tanda hubung.');
     [, outletId, generation] = match;
-    scope = infisicalScope(env);
+    scope = infisicalScope(env, profile.id);
     nameBinding = [...binding, outletId, organization, group, ...scope, generation];
   }
   const suffix = createHash('sha256').update(JSON.stringify(nameBinding)).digest('hex').slice(0, 20);
-  const name = `tl-stg-${plan.slug.slice(0, 12).replace(/-+$/, '')}-${suffix}`;
-  return { organization, group, name, binding, ...(generation && { generation, outletId, scope }) };
+  const name = `${profile.tursoPrefix}${plan.slug.slice(0, 12).replace(/-+$/, '')}-${suffix}`;
+  return { organization, group, name, binding, environment: profile.id, ...(generation && { generation, outletId, scope }) };
 }
 
 const pipeToInfisical = `
@@ -100,35 +102,37 @@ export function runInfisical(args, env, { input, collect = false, timeout = 30_0
   });
 }
 
-function infisicalScope(env) {
+function infisicalScope(env, environment = 'staging') {
   const domain = configuredOrigin(env.TAMPILOKA_INFISICAL_DOMAIN, 'TAMPILOKA_INFISICAL_DOMAIN');
-  const projectId = setting(env, 'TAMPILOKA_INFISICAL_PROJECT_ID', uuid);
-  const path = setting(env, 'TAMPILOKA_INFISICAL_CAFE_PATH', /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/);
-  return [domain, projectId, 'staging', path];
+  const projectId = setting(env, 'TAMPILOKA_INFISICAL_PROJECT_ID', uuid, environmentProfile(environment).label);
+  const path = setting(env, 'TAMPILOKA_INFISICAL_CAFE_PATH', /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/, environmentProfile(environment).label);
+  return [domain, projectId, environmentProfile(environment).infisicalEnv, path];
 }
 
-function infisicalStore(env, run) {
-  const scope = infisicalScope(env);
+function infisicalStore(env, run, environment = 'staging') {
+  const profile = environmentProfile(environment);
+  const scope = infisicalScope(env, profile.id);
   const [domain, projectId, , path] = scope;
-  const token = setting(env, 'TAMPILOKA_INFISICAL_ACCESS_TOKEN', jwt);
+  const token = setting(env, 'TAMPILOKA_INFISICAL_ACCESS_TOKEN', jwt, profile.label);
   const inherited = ['PATH', 'HOME', 'LANG', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
     'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy'];
   const runtime = {
     ...Object.fromEntries(inherited.filter((key) => env[key]).map((key) => [key, env[key]])),
     INFISICAL_TOKEN: token, INFISICAL_DISABLE_TELEMETRY: '1',
   };
-  const flags = ['--domain', domain, '--projectId', projectId, '--env', 'staging', '--path', path, '--silent', '--log-level=error'];
+  const flags = ['--domain', domain, '--projectId', projectId, '--env', profile.infisicalEnv, '--path', path, '--silent', '--log-level=error'];
   const exec = (subcommand, args, options) =>
     run(['secrets-manager', 'secrets', subcommand, ...flags, ...args], runtime, options);
   return {
     scope,
+    environment: profile.label,
     async read() {
       let rows;
       try {
         // The child's JSON is consumed only via an anonymous pipe.
         rows = JSON.parse(await exec('get', ['--include-imports=false', '--secret-overriding=false', '--expand=false', '--output', 'json'], { collect: true }));
       } catch {
-        throw new Error('Baca state Turso di folder Infisical staging Tampiloka gagal.');
+        throw new Error(`Baca state Turso di folder Infisical ${profile.label} Tampiloka gagal.`);
       }
       const values = Object.create(null);
       if (Array.isArray(rows) || rows === null) {
@@ -265,7 +269,7 @@ async function createState(store, key, value, stage) {
     // A response can be lost after an atomic create commits.
     const state = await store.read().catch(() => null);
     if (state?.[key] === value) return;
-    throw Object.assign(new Error(`${stage} gagal. Periksa folder Infisical staging sebelum mencoba lagi.`), {
+    throw Object.assign(new Error(`${stage} gagal. Periksa folder Infisical ${store.environment ?? 'staging'} sebelum mencoba lagi.`), {
       uncertainWrite: state?.[key] === undefined,
     });
   }
@@ -379,7 +383,7 @@ async function withProvisioningLease(target, store, operation) {
 // race between this check and that one still fails closed.
 export async function verifyExistingTursoGeneration(target, outletId, env, { run = runInfisical } = {}) {
   if (!target?.generation) throw new Error('Verifikasi generasi Turso memerlukan target --turso-generation.');
-  const store = infisicalStore(env, run);
+  const store = infisicalStore(env, run, target.environment);
   if (target.outletId !== outletId || !store.scope.every((value, index) => value === target.scope[index])) {
     throw new Error('Scope outlet Core atau Infisical berbeda dari rencana --turso-generation.');
   }
@@ -415,27 +419,32 @@ export async function verifyExistingTursoGeneration(target, outletId, env, { run
 export async function provisionTurso(target, plan, outletId, env, {
   fetcher = fetch, run = runInfisical, requireExisting = false,
 } = {}) {
-  const store = infisicalStore(env, run);
+  const store = infisicalStore(env, run, target.environment);
   if (target.generation && (target.outletId !== outletId || !store.scope.every((value, index) => value === target.scope[index]))) {
     throw new Error('Scope outlet Core atau Infisical berbeda dari rencana --turso-generation.');
   }
-  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
+  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/, environmentProfile(target.environment).label);
   return withProvisioningLease(target, store, (lease) =>
     provisionLocked(target, plan, outletId, env, platformToken, fetcher, store, lease, requireExisting));
 }
 
 export async function adoptTurso(target, plan, outletId, evidence, env, { fetcher = fetch, run = runInfisical } = {}) {
   if (target.generation) throw new Error('adopt-turso hanya menerima target Turso standar.');
-  const store = infisicalStore(env, run);
-  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/);
-  const [infisicalDomain, infisicalProjectId, environment, infisicalPath] = store.scope;
+  // plan.environment / evidence binding.environment are CLI ids
+  // (staging|production); store.scope[2] is the Infisical slug
+  // (staging|prod) derived through environmentProfile().infisicalEnv.
+  // Never compare the two representations directly.
+  const profile = environmentProfile(plan.environment);
+  const store = infisicalStore(env, run, target.environment ?? profile.id);
+  const platformToken = setting(env, 'TAMPILOKA_TURSO_PLATFORM_TOKEN', /^[^\s]+$/, profile.label);
+  const [infisicalDomain, infisicalProjectId, infisicalEnv, infisicalPath] = store.scope;
   const expected = {
-    environment, origin: plan.origin, issuer: plan.issuer, organizationId: plan.organizationId,
+    environment: profile.id, origin: plan.origin, issuer: plan.issuer, organizationId: plan.organizationId,
     projectId: plan.projectId, serviceId: plan.serviceId, outletSlug: plan.primaryOutletSlug, outletId,
     infisicalDomain, infisicalProjectId, infisicalPath,
   };
   const { id, hostname, organization, group, name } = evidence?.database ?? {};
-  if (plan.environment !== environment || evidence?.version !== 1 || evidence.isolatedPreReceiptFailure !== true ||
+  if (infisicalEnv !== profile.infisicalEnv || evidence?.version !== 1 || evidence.isolatedPreReceiptFailure !== true ||
       evidence.before?.http !== 404 || evidence.after?.http !== 200 ||
       ![evidence.before, evidence.after].every(({ provisioningKeys }) => Array.isArray(provisioningKeys) && !provisioningKeys.length) ||
       !Object.entries(expected).every(([key, value]) => typeof value === 'string' && value && evidence.binding?.[key] === value) ||

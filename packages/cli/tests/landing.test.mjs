@@ -10,7 +10,7 @@ import { deployLanding } from '../src/landing/deploy.mjs';
 import { cafeWorkerReceipt } from '../src/landing/cafe-worker-proof.mjs';
 import { main, parseArguments } from '../src/index.mjs';
 
-const issuer = 'https://identity.example.test';
+const issuer = 'https://auth-staging.tampiloka.site';
 const domain = 'kedai.clients-staging.example.test';
 const origin = 'https://' + domain;
 const organizationId = 'org_test';

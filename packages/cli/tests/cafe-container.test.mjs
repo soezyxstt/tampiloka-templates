@@ -17,7 +17,7 @@ const plan = {
   organizationId: 'org_test',
   serviceId: 'svc_test',
   origin: 'https://test.staging.example.test',
-  issuer: 'https://identity.example.test',
+  issuer: 'https://auth-staging.tampiloka.site',
   slug: 'kedai',
   primaryOutletSlug: 'garut',
 };
@@ -583,7 +583,7 @@ for (const mode of ['fresh', 'reuse', 'unverified']) test(`Workers ${mode} publi
     return ok(subdomain);
   };
   const signIn = async (input) => {
-    assert.deepEqual(input, { issuer, fetcher });
+    assert.deepEqual(input, { issuer, environment: 'staging', fetcher });
     signIns++;
     return { token: 'fixture-oauth-access', expiresAt: Date.now() + 60000 };
   };

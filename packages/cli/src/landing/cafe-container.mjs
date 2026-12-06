@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { COMPATIBILITY_DATE } from './config.mjs';
 import { assertCafeWorkerEntry, cafeWorkerEntryPath, readCafeWorkerUpload } from './cafe-worker-proof.mjs';
+import { environmentProfile, posWorkerName } from './environment.mjs';
 
 const commitHash = /^[0-9a-f]{40}$/;
 const runtimeRevision = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/;
@@ -77,6 +78,7 @@ async function projectFiles(directory) {
 }
 
 export async function planCafeBackend(directory, options, plan, turso, portal) {
+  const profile = environmentProfile(plan.environment);
   const workers = options['cafe-runtime'] === 'workers';
   const source = resolve(options['cafe-source']);
   const selection = options['cafe-ref'] ?? 'HEAD';
@@ -116,7 +118,7 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
   if (!['turso', 'postgresql'].includes(database)) throw new Error('Deploy container Cafe memerlukan Turso atau PostgreSQL.');
   if (!['s3', 'uploadthing'].includes(storage)) throw new Error('Object storage Cafe tidak dikenal.');
   const initialize = Boolean(options['init-database'] || turso);
-  if (initialize && database !== 'turso') throw new Error('Inisialisasi atau provisioning otomatis memerlukan database Turso staging.');
+  if (initialize && database !== 'turso') throw new Error(`Inisialisasi atau provisioning otomatis memerlukan database Turso ${profile.label}.`);
   const files = await projectFiles(directory);
   if (initialize && JSON.parse(files.get('content/menu.json')).sample !== false) {
     throw new Error('Verifikasi katalog klien dan tetapkan sample=false sebelum menggunakan --init-database.');
@@ -137,7 +139,7 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
     hash.update(await readFile(new URL('./cafe-worker-proof.mjs', import.meta.url)));
   }
   hash.update(JSON.stringify({
-    sourceCommit, packageRevision, database, storage, initialize,
+    sourceCommit, packageRevision, database, storage, initialize, environment: profile.id,
     projectId: plan.projectId, origin: plan.origin, issuer: plan.issuer,
     ...(workers && { portal }),
     organizationId: plan.organizationId, serviceId: plan.serviceId,
@@ -147,24 +149,25 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
     for (const [path, bytes] of collection) hash.update(JSON.stringify([path, bytes.length])).update(bytes);
   }
   const release = hash.digest('hex');
-  const worker = `tl-pos-stg-${release.slice(0, 32)}`;
+  const worker = posWorkerName(release, profile);
   const owner = `Tampiloka POS ${plan.projectId} ${release}`;
-  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner, workers, portal };
+  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner, workers, portal, environment: profile.id };
 }
 
 export function cafeRuntimeSettings(cafe, plan, outletId, env) {
+  const label = environmentProfile(plan?.environment ?? cafe?.environment).label;
   const required = ['TAMPILOKA_INTROSPECTION_API_KEY', 'CAFE_MEDIA_SECRET'];
   if (cafe.database === 'turso') required.push('TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN');
   else required.push('DATABASE_URL');
   if (cafe.storage === 's3') required.push('S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY');
   else required.push('UPLOADTHING_TOKEN');
   for (const name of required) {
-    if (typeof env[name] !== 'string' || !env[name].trim()) throw new Error(`Atur ${name} di runtime Infisical staging Tampiloka.`);
+    if (typeof env[name] !== 'string' || !env[name].trim()) throw new Error(`Atur ${name} di runtime Infisical ${label} Tampiloka.`);
   }
   if (Buffer.byteLength(env.CAFE_MEDIA_SECRET) < 32) throw new Error('CAFE_MEDIA_SECRET harus berukuran minimal 32 byte.');
   const urlName = cafe.database === 'turso' ? 'TURSO_DATABASE_URL' : 'DATABASE_URL';
   const schemes = cafe.database === 'turso' ? /^libsql:\/\// : /^postgres(?:ql)?:\/\//;
-  if (!schemes.test(env[urlName])) throw new Error(`${urlName} harus menunjuk database server staging.`);
+  if (!schemes.test(env[urlName])) throw new Error(`${urlName} harus menunjuk database server ${label}.`);
   if (cafe.storage === 's3') {
     let endpoint;
     try { endpoint = new URL(env.S3_ENDPOINT); } catch { /* report the key name only */ }
@@ -255,7 +258,7 @@ export async function deployCafeContainer(cafe, settings, env, { dryRun = false 
   const manifest = await readFile(join(dirname(wrangler), '../package.json'), 'utf8')
     .then(JSON.parse).catch(() => null);
   if (manifest?.name !== 'wrangler' || manifest.version !== '4.154.0') {
-    throw new Error('Gunakan Wrangler 4.154.0 dari lockfile Cafe untuk container staging.');
+    throw new Error(`Gunakan Wrangler 4.154.0 dari lockfile Cafe untuk container ${cafe.environment ?? 'staging'}.`);
   }
   await run('docker', ['info', '--format', '{{.ServerVersion}}'], { stage: 'Periksa daemon Docker' });
 
