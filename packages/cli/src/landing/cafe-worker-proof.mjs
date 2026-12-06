@@ -31,10 +31,10 @@ export async function readCafeWorkerUpload(path, worker) {
   throw new Error(unverifiedCafeWorker);
 }
 
-export function cafeWorkerReceipt(accountId, release, env) {
+export function cafeWorkerReceipt(accountId, release, env, environment = 'staging') {
   const state = env.XDG_STATE_HOME && isAbsolute(env.XDG_STATE_HOME)
     ? env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
-  const directory = join(state, 'tampiloka', 'cafe-workers', accountId.toLowerCase());
+  const directory = join(state, 'tampiloka', 'cafe-workers', accountId.toLowerCase(), environment);
   const path = join(directory, release + '.version');
   return {
     async read() {

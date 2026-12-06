@@ -3,8 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { request } from './cloudflare.mjs';
-
-const ISSUER = 'https://auth-staging.tampiloka.site';
+import { environmentProfile } from './environment.mjs';
 const CLIENT_ID = 'tampiloka-deploy-cli';
 const SCOPE = 'tampiloka:workspaces';
 const CALLBACK_PATH = '/oauth/callback';
@@ -34,9 +33,10 @@ async function launchBrowser(url) {
 }
 
 export async function signInDeployCli({
-  issuer, fetcher = fetch, openBrowser = launchBrowser, timeout = 5 * 60_000,
+  issuer, environment = 'staging', fetcher = fetch, openBrowser = launchBrowser, timeout = 5 * 60_000,
 }) {
-  if (issuer !== ISSUER) throw new Error('Login CLI memerlukan issuer Identity staging Tampiloka.');
+  const expected = environmentProfile(environment).issuer;
+  if (issuer !== expected) throw new Error(`Login CLI memerlukan issuer Identity ${environment} Tampiloka.`);
   const verifier = randomBytes(32).toString('base64url');
   const state = randomBytes(32).toString('base64url');
   let host;
@@ -104,14 +104,14 @@ export async function signInDeployCli({
         grant_type: 'authorization_code', client_id: CLIENT_ID, resource: issuer,
         code: authorizationCode, code_verifier: verifier, redirect_uri: redirectUri,
       }),
-    }, 'Pertukaran kode Identity staging');
-    if (!response.ok) throw new Error(`Pertukaran kode Identity staging gagal (HTTP ${response.status}).`);
+    }, `Pertukaran kode Identity ${environment}`);
+    if (!response.ok) throw new Error(`Pertukaran kode Identity ${environment} gagal (HTTP ${response.status}).`);
     const result = await response.json().catch(() => null);
     if (!result || !/^Bearer$/i.test(result.token_type) ||
         !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(result.access_token) ||
         result.scope !== SCOPE || !Number.isInteger(result.expires_in) ||
         result.expires_in <= 0 || result.expires_in > 900 || result.refresh_token) {
-      throw new Error('Respons token Identity staging tidak sesuai registrasi CLI.');
+      throw new Error(`Respons token Identity ${environment} tidak sesuai registrasi CLI.`);
     }
     return { token: result.access_token, expiresAt: Date.now() + result.expires_in * 1000 };
   } finally {

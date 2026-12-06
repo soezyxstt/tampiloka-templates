@@ -12,7 +12,7 @@ import { planTursoDatabase, provisionTurso } from '../src/landing/turso-provisio
 
 const projectId = '96edeeb4-203b-4c17-bcc1-4bb8861fe33d';
 const organizationId = 'org_test';
-const issuer = 'https://identity.example.test';
+const issuer = 'https://auth-staging.tampiloka.site';
 const portal = 'https://portal.example.test';
 const domain = 'kedai.staging.example.test';
 const origin = 'https://' + domain;

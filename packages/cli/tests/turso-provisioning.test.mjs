@@ -10,7 +10,7 @@ import { deployLanding } from '../src/landing/deploy.mjs';
 import { adoptTurso, planTursoDatabase, provisionTurso, runInfisical, verifyExistingTursoGeneration } from '../src/landing/turso-provisioning.mjs';
 
 const plan = {
-  environment: 'staging', origin: 'https://kedai.example.test', issuer: 'https://identity.example.test', organizationId: 'org_test',
+  environment: 'staging', origin: 'https://kedai.example.test', issuer: 'https://auth-staging.tampiloka.site', organizationId: 'org_test',
   projectId: '96edeeb4-203b-4c17-bcc1-4bb8861fe33d', serviceId: 'svc_cafe_96edeeb4-203b-4c17-bcc1-4bb8861fe33d',
   slug: 'kedai', primaryOutletSlug: 'garut',
 };

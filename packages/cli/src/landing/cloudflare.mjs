@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { COMPATIBILITY_DATE } from './config.mjs';
 import { landingWorkerId, landingWorkerProof, unverifiedLandingWorker } from './landing-worker-proof.mjs';
 import { CAFE_WORKERS_ENTRYPOINT, cafeWorkerVersionId as versionId, unverifiedCafeWorker } from './cafe-worker-proof.mjs';
+import { environmentProfile } from './environment.mjs';
 
 const api = 'https://api.cloudflare.com/client/v4';
 const digest = /^[0-9a-f]{64}$/;
@@ -33,7 +34,10 @@ export async function request(fetcher, url, init, stage) {
   }
 }
 
-export function cloudflare({ accountId, zoneId, token, worker, domain, projectId, fetcher, env = process.env }) {
+export function cloudflare({ accountId, zoneId, token, worker, domain, projectId, fetcher, env = process.env, environment = 'staging' }) {
+  const profile = environmentProfile(environment);
+  const posPrefix = profile.posWorkerPrefix;
+  const label = profile.label;
   const account = `/accounts/${accountId}/workers`;
   const script = `${account}/scripts/${worker}`;
   const owner = `Tampiloka landing ${projectId} ${domain}`;
@@ -108,7 +112,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     if (!Array.isArray(existing)) throw new Error('Daftar domain Cloudflare tidak valid.');
     if (existing.length > 1 || existing.some((route) =>
       route.hostname !== domain || route.service !== worker || route.zone_id !== zoneId || !route.enabled)) {
-      throw new Error('Hostname digunakan atau konfigurasi rute Cloudflare berubah. Periksa domain staging.');
+      throw new Error(`Hostname digunakan atau konfigurasi rute Cloudflare berubah. Periksa domain ${label}.`);
     }
     return existing[0] ?? null;
   }
@@ -123,7 +127,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   }
 
   async function assertDnsClear() {
-    const records = await call('Periksa DNS staging', `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
+    const records = await call(`Periksa DNS ${label}`, `/zones/${zoneId}/dns_records?${new URLSearchParams({ 'name.exact': domain })}`);
     if (!Array.isArray(records) || records.length) throw new Error('Domain sudah memiliki record DNS.');
   }
 
@@ -166,7 +170,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       throw new Error('Binding Workers POS belum mencatat rilis backend.');
     }
     if (cafeBindings.length > 1 || (backendRelease && hasBindingArray &&
-        (binding?.type !== 'service' || binding.service !== 'tl-pos-stg-' + backendRelease.slice(0, 32) ||
+        (binding?.type !== 'service' || binding.service !== posPrefix + backendRelease.slice(0, 32) ||
           (binding.environment != null && binding.environment !== 'production') ||
           (binding.entrypoint != null && binding.entrypoint !== CAFE_WORKERS_ENTRYPOINT)))) {
       throw new Error('Binding POS tidak cocok dengan metadata rilis Worker.');
@@ -332,7 +336,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       const response = await request(fetcher, origin + '/health', { cache: 'no-store' }, stage).catch(() => null);
       if (response?.status === 404) return;
     }
-    throw new Error(`${stage}: privasi Worker belum terverifikasi. Periksa Cloudflare staging.`);
+    throw new Error(`${stage}: privasi Worker belum terverifikasi. Periksa Cloudflare ${label}.`);
   }
 
   async function readPreviewWorker(expectedId) {
@@ -343,18 +347,18 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     if (resource?.name !== worker || typeof resource.id !== 'string' || !landingWorkerId.test(resource.id) ||
         (expectedId && resource.id !== expectedId) || !host || host[0] !== suffix || host[1] !== worker ||
         (settings.url !== undefined && settings.url !== `https://${suffix.slice(1)}`)) {
-      throw new Error('URL verifikasi versi tidak tersedia atau metadata Worker tidak cocok. Periksa subdomain workers.dev akun staging.');
+      throw new Error(`URL verifikasi versi tidak tersedia atau metadata Worker tidak cocok. Periksa subdomain workers.dev akun ${label}.`);
     }
     return { id: resource.id, suffix };
   }
 
   async function release(version, wait = delay) {
-    const result = await call('Terapkan versi Worker staging', `${script}/deployments`, {
+    const result = await call(`Terapkan versi Worker ${label}`, `${script}/deployments`, {
       method: 'POST',
       json: { strategy: 'percentage', versions: [{ percentage: 100, version_id: version.id }] },
     });
     if (!versionId.test(result?.id)) {
-      throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+      throw new Error(`Cloudflare belum mengonfirmasi ID deployment ${label}.`);
     }
     if (result.versions !== undefined) {
       // Responses that echo the created deployment must confirm exactly the
@@ -362,7 +366,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       // mismatched echo.
       if (!Array.isArray(result.versions) || result.versions.length !== 1 ||
           result.versions[0]?.version_id !== version.id || result.versions[0]?.percentage !== 100) {
-        throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.');
+        throw new Error(`Cloudflare belum mengonfirmasi ID deployment ${label}.`);
       }
       return result.id;
     }
@@ -383,7 +387,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         lastError = error;
       }
     }
-    throw new Error('Cloudflare belum mengonfirmasi ID deployment staging.',
+    throw new Error(`Cloudflare belum mengonfirmasi ID deployment ${label}.`,
       lastError ? { cause: lastError } : undefined);
   }
 
@@ -395,7 +399,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       const zone = await call('Periksa zona Cloudflare', `/zones/${zoneId}`);
       if (zone?.id !== zoneId || zone.status !== 'active' || zone.account?.id !== accountId ||
           !domain.endsWith('.' + zone.name)) {
-        throw new Error('Domain harus subdomain dari zona Cloudflare aktif milik akun staging.');
+        throw new Error(`Domain harus subdomain dari zona Cloudflare aktif milik akun ${label}.`);
       }
       const route = await inspectWorkerDomains();
       if (!route) await assertDnsClear();
@@ -410,7 +414,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       if (deployed && !active) {
         throw new Error('Cloudflare belum mengonfirmasi deployment Worker landing.');
       }
-      if (route && !active?.digest) throw new Error('Domain staging sudah terpasang tanpa versi landing aktif.');
+      if (route && !active?.digest) throw new Error(`Domain ${label} sudah terpasang tanpa versi landing aktif.`);
       return { route, active };
     },
     async cafeBackendExists(cafe, expectedVersion) {
@@ -429,11 +433,11 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         }
       }
       if (active?.length !== 1 || active[0].percentage !== 100 || !versionId.test(active[0].version_id)) {
-        throw new Error('Worker POS memiliki state di luar rilis staging ini.');
+        throw new Error(`Worker POS memiliki state di luar rilis ${label} ini.`);
       }
       const version = await call('Periksa versi Worker POS', `${backend}/versions/${active[0].version_id}`);
       if (version?.annotations?.['workers/message'] !== cafe.owner || version.annotations?.['workers/tag'] !== cafe.release) {
-        throw new Error('Worker POS memiliki versi di luar rilis staging ini.');
+        throw new Error(`Worker POS memiliki versi di luar rilis ${label} ini.`);
       }
       return true;
     },
@@ -481,6 +485,8 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
             ` turso-database=${build.tursoDatabaseName} turso-generation=${build.tursoDatabaseGeneration}` : ''),
         'workers/tag': build.digest,
       }, cafeBinding ? [{
+        // Cloudflare service-binding target environment (always the prod
+        // Worker deployment), unrelated to the CLI --env selection.
         name: 'CAFE_BACKEND', type: 'service', service: cafeBinding, environment: 'production',
         ...(cafeEntrypoint && { entrypoint: cafeEntrypoint }),
       }] : undefined);
@@ -536,7 +542,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         method: 'PUT', json: { hostname: domain, service: worker, zone_id: zoneId, enabled: true, previews_enabled: false },
       });
       if (!route?.id || route.hostname !== domain || route.service !== worker || route.zone_id !== zoneId || !route.enabled) {
-        throw new Error('Cloudflare belum mengonfirmasi domain staging yang tepat.');
+        throw new Error(`Cloudflare belum mengonfirmasi domain ${label} yang tepat.`);
       }
     },
     async previous(active) {
@@ -546,7 +552,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
         entry.versions[0].version_id !== active.id);
       const id = previous?.versions[0].version_id;
       const version = versionId.test(id) && await readOwnedVersion('Periksa versi sebelumnya', id);
-      if (!version || version.bootstrap) throw new Error('Belum ada versi staging sebelumnya.');
+      if (!version || version.bootstrap) throw new Error(`Belum ada versi ${label} sebelumnya.`);
       return version;
     },
   };

@@ -132,6 +132,38 @@ Serialkan deployment satu proyek pada satu runner. Jika proses dihentikan
 mendadak, hapus direktori kosong `.tampiloka-deploy.lock` hanya setelah
 memastikan proses sebelumnya sudah berhenti.
 
+### Deploy production (`--env production --confirm-production`)
+
+`--env` hanya menerima `staging` (bawaan) atau `production`; hanya berlaku
+untuk `deploy`, `adopt-turso`, dan `rollback`. Nilai `prod` bukan ID CLI —
+itu hanya slug Infisical untuk production. Setiap pemanggilan
+`--env production`, termasuk `--dry-run` dan `--preflight`, wajib memakai
+`--confirm-production`; live deploy production juga wajib
+`--domain <hostname>` dan `--yes` eksplisit (tanpa prompt interaktif).
+`--confirm-production` tanpa `--env production` ditolak.
+
+Variabel production (nama saja; nilai hanya lewat runtime Infisical):
+`TAMPILOKA_PRODUCTION_DOMAIN_SUFFIX`, `TAMPILOKA_PRODUCTION_PORTAL_ORIGIN`,
+`TAMPILOKA_PRODUCTION_CLOUDFLARE_ZONE_ID`, dan
+`TAMPILOKA_CAFE_PRODUCTION_ORIGIN` untuk backend Cafe terhubung.
+`TAMPILOKA_IDENTITY_URL` tetap satu variabel bersama, tetapi nilainya harus
+persis `https://auth.tampiloka.site` untuk production (staging persis
+`https://auth-staging.tampiloka.site`); issuer lain ditolak sebelum provider
+mana pun dihubungi. Jalankan CLI dengan `infisical run --env prod ...` agar
+slug Infisical cocok dengan `--env production` (staging memakai
+`--env staging`); receipt Turso mengikat scope ini dan gagal tertutup bila
+tidak cocok. Nama sumber daya production terpisah secara struktural:
+Worker landing `tl-prd-*`, Worker POS `tl-pos-prd-*`, database Turso
+`tl-prd-*` (staging: `tl-stg-*`/`tl-pos-stg-*`).
+
+Prasyarat production: klien publik `tampiloka-deploy-cli` terdaftar di
+Identity production, sign-in web production mengembalikan redirect OAuth
+tertanda, portal production terdaftar sebagai origin klien Cafe,
+`CLIENT_LANDING_PROVISIONING_KEY` production tersedia, serta zona dan token
+Cloudflare production aktif dengan scope per zona yang direkomendasikan.
+Perubahan perilaku yang disengaja: URL Identity staging nonstandar tidak
+lagi diterima.
+
 ### Deploy POS staging di Cloudflare Workers
 
 Gunakan `--cafe-runtime workers` dengan `--cafe-source` dan SHA commit Cafe yang

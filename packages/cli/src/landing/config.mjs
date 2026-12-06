@@ -30,7 +30,7 @@ function object(value, path, keys) {
 }
 
 export function hostname(value) {
-  if (typeof value !== 'string') throw new Error('Hostname staging belum diatur.');
+  if (typeof value !== 'string') throw new Error('Hostname belum diatur.');
   const labels = value.toLowerCase().split('.');
   if (value.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1)) ||
       labels.some((label) => !slug.test(label) || label.length > 63)) {
@@ -170,9 +170,9 @@ export async function cafeConfigDigest(directory) {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-export async function buildLanding({ projectId, site, style }, origin, issuer, cafe = null) {
+export async function buildLanding({ projectId, site, style }, origin, issuer, cafe = null, environment = 'staging') {
   const worker = await readFile(new URL('./worker.mjs', import.meta.url), 'utf8');
-  const snapshot = { projectId, site, origin, issuer, style, scopes: LANDING_SCOPES, cafe,
+  const snapshot = { projectId, site, origin, issuer, style, scopes: LANDING_SCOPES, cafe, environment,
     ...(cafe?.nativePos && { nativeOrigins: NATIVE_WEBVIEW_ORIGINS }),
   };
   const digest = createHash('sha256').update(worker).update(COMPATIBILITY_DATE).update(JSON.stringify(snapshot)).digest('hex');
