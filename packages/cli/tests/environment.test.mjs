@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { parseArguments } from '../src/index.mjs';
-import { normalizeSite, writeLanding } from '../src/landing/config.mjs';
+import { LANDING_SCOPES, normalizeSite, writeLanding } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { ENVIRONMENTS, environmentProfile, landingWorkerName, posWorkerName, resolveEnvironment } from '../src/landing/environment.mjs';
 import { signInDeployCli } from '../src/landing/identity-auth.mjs';
@@ -626,6 +626,234 @@ test('cafeWorkerReceipt is segmented per environment with cross-environment read
   const staging = cafeWorkerReceipt(account, release, env, 'staging');
   assert.equal(await staging.read(), null);
   assert.equal(await cafeWorkerReceipt(account, release, env).read(), null);
+});
+
+test('cafeWorkerReceipt falls back to the legacy unsegmented receipt for staging only', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'tampiloka-environment-legacy-receipt-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const env = { XDG_STATE_HOME: directory };
+  const account = 'A'.repeat(32);
+  const release = 'a'.repeat(64);
+  const legacyVersion = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const legacyPath = join(directory, 'tampiloka', 'cafe-workers', 'a'.repeat(32), release + '.version');
+  await mkdir(dirname(legacyPath), { recursive: true });
+  await writeFile(legacyPath, legacyVersion + '\n');
+
+  // Pre-PR #70 staging receipts live at the unsegmented path.
+  assert.equal(await cafeWorkerReceipt(account, release, env, 'staging').read(), legacyVersion);
+  assert.equal(await cafeWorkerReceipt(account, release, env).read(), legacyVersion);
+  // Production must never fall back to the legacy unsegmented path.
+  assert.equal(await cafeWorkerReceipt(account, release, env, 'production').read(), null);
+});
+
+test('cafeWorkerReceipt prefers the segmented receipt over the legacy unsegmented receipt for staging', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'tampiloka-environment-segmented-receipt-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const env = { XDG_STATE_HOME: directory };
+  const account = 'A'.repeat(32);
+  const release = 'a'.repeat(64);
+  const legacyVersion = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const segmentedVersion = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const accountDirectory = join(directory, 'tampiloka', 'cafe-workers', 'a'.repeat(32));
+  await mkdir(join(accountDirectory, 'staging'), { recursive: true });
+  await writeFile(join(accountDirectory, release + '.version'), legacyVersion + '\n');
+  await writeFile(join(accountDirectory, 'staging', release + '.version'), segmentedVersion + '\n');
+
+  assert.equal(await cafeWorkerReceipt(account, release, env, 'staging').read(), segmentedVersion);
+  assert.equal(await cafeWorkerReceipt(account, release, env).read(), segmentedVersion);
+});
+
+test('staging rollback to a pre-PR #70 release with only a legacy unsegmented receipt succeeds', async (t) => {
+  const { directory, projectId } = await project(t, { template: 'cafe' });
+  const stateHome = join(directory, 'state');
+  const accountId = '1'.repeat(32);
+  const zoneId = '2'.repeat(32);
+  const domain = 'kedai.clients-staging.example.test';
+  const origin = 'https://' + domain;
+  const portal = 'https://portal.staging.example.test';
+  const backendRelease = 'e'.repeat(64);
+  const posWorker = 'tl-pos-stg-' + backendRelease.slice(0, 32);
+  const backendVersionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const targetId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const activeId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const targetDigest = 'a'.repeat(64);
+  const targetConfig = 'c'.repeat(64);
+
+  // Pre-PR #70 staging receipt: unsegmented path only, no segmented file.
+  const legacyReceipt = join(stateHome, 'tampiloka', 'cafe-workers', accountId, backendRelease + '.version');
+  await mkdir(dirname(legacyReceipt), { recursive: true });
+  await writeFile(legacyReceipt, backendVersionId + '\n');
+
+  const env = {
+    XDG_STATE_HOME: stateHome,
+    ...stagingEnv,
+    TAMPILOKA_STAGING_PORTAL_ORIGIN: portal,
+    TAMPILOKA_STAGING_CLOUDFLARE_ZONE_ID: zoneId,
+    CLOUDFLARE_ACCOUNT_ID: accountId,
+    CLOUDFLARE_API_TOKEN: 'fixture-cloudflare',
+    CLIENT_LANDING_PROVISIONING_KEY: 'fixture-key',
+    TAMPILOKA_IDENTITY_ADMIN_TOKEN: 'fixture-admin-token',
+  };
+  const options = { dir: directory, org: organizationId, domain, yes: true, rollback: true };
+  const plan = await deployLanding({ ...options, 'dry-run': true }, { env, fetcher: noNetwork });
+  assert.equal(plan.environment, 'staging');
+  assert.equal(plan.serviceType, 'cafe');
+
+  const account = `/client/v4/accounts/${accountId}/workers`;
+  const script = `${account}/scripts/${plan.worker}`;
+  const zone = `/client/v4/zones/${zoneId}`;
+  const route = { id: 'route1', hostname: domain, service: plan.worker, zone_id: zoneId, enabled: true };
+  const deployments = [
+    { id: '22222222-2222-4222-8222-222222222222', versions: [{ version_id: activeId, percentage: 100 }] },
+    { id: randomUUID(), versions: [{ version_id: targetId, percentage: 100 }] },
+  ];
+  const versionSpecs = new Map([
+    [targetId, { digest: targetDigest, configDigest: targetConfig, backendRelease, worker: posWorker }],
+    [activeId, { digest: 'b'.repeat(64), configDigest: 'b'.repeat(64) }],
+  ]);
+  function landingVersion(id) {
+    const spec = versionSpecs.get(id);
+    const config = spec.configDigest ? ' config-sha256=' + spec.configDigest : '';
+    const backend = spec.backendRelease ? ' backend-release=' + spec.backendRelease : '';
+    const bindings = spec.backendRelease ? [{
+      name: 'CAFE_BACKEND', type: 'service', service: spec.worker, entrypoint: 'CafeBackend',
+    }] : [];
+    return {
+      id,
+      annotations: {
+        'workers/message': `Tampiloka landing ${projectId} ${domain}${config}${backend}`,
+        'workers/tag': spec.digest,
+      },
+      resources: { bindings },
+    };
+  }
+  const published = [];
+  const proof = [];
+  const success = (result) => Response.json({ success: true, result });
+  const fetcher = async (url, init = {}) => {
+    const { origin: base, pathname, searchParams } = new URL(url);
+    const method = init.method || 'GET';
+    if (base === stagingIssuer) {
+      if (pathname === '/.well-known/openid-configuration') {
+        return Response.json({
+          issuer: stagingIssuer,
+          authorization_endpoint: stagingIssuer + '/api/auth/oauth2/authorize',
+          code_challenge_methods_supported: ['S256'],
+        });
+      }
+      if (pathname === '/api/auth/oauth2/authorize') {
+        const next = new URL('https://staging.tampiloka.site/auth/sign-in');
+        next.search = searchParams.toString();
+        next.searchParams.set('exp', '1800000000');
+        next.searchParams.set('ba_iat', '1799999400000');
+        for (const name of [...next.searchParams.keys(), 'ba_param'].sort()) next.searchParams.append('ba_param', name);
+        next.searchParams.set('sig', 'fixture');
+        return Response.redirect(next.href);
+      }
+      assert.match(pathname, /\/v1\/organizations\/org_test\/client-landings\//);
+      return Response.json({
+        projectId, organizationId, origin, clientId: plan.clientId, redirectUri: plan.redirectUri,
+        serviceId: plan.serviceId, serviceType: plan.serviceType, outletId: 'out_test', registered: true,
+      });
+    }
+    if (base === origin) {
+      if (pathname === '/auth/sign-in') {
+        const destination = new URL(stagingIssuer + '/api/auth/oauth2/authorize');
+        destination.search = new URLSearchParams({
+          client_id: plan.clientId,
+          redirect_uri: plan.redirectUri,
+          scope: LANDING_SCOPES,
+          response_type: 'code',
+          resource: stagingIssuer + '/api/auth/oauth2/userinfo',
+          code_challenge_method: 'S256',
+          state: 's'.repeat(43),
+          code_challenge: 'c'.repeat(43),
+        }).toString();
+        return Response.redirect(destination.href);
+      }
+      const spec = versionSpecs.get(deployments[0].versions[0].version_id);
+      if (pathname === '/health') return Response.json({ ok: true, projectId, build: spec.digest });
+      if (pathname === '/') return new Response('<html></html>', { headers: { 'content-type': 'text/html', 'x-tampiloka-build': spec.digest } });
+      if (pathname === '/style.css') return new Response('', { headers: { 'content-type': 'text/css' } });
+      if (pathname === '/api/v1/deployment') return Response.json({
+        ready: true, projectId, organizationId, issuer: stagingIssuer,
+        serviceId: plan.serviceId, outletId: 'out_test',
+        tenantSlug: 'kedai', outletSlug: 'utama',
+        databaseTenantId: 'tenant_kedai', databaseOutletId: 'outlet_utama',
+        configDigest: spec.configDigest, buildRelease: spec.backendRelease,
+      });
+      if (pathname === '/api/v1/snapshot') return Response.json({ error: { code: 'AUTH_TOKEN_REQUIRED' } }, { status: 401 });
+      if (pathname === '/api/snapshot') {
+        assert.equal(searchParams.get('surface'), 'staff');
+        if (method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: {
+            'access-control-allow-origin': portal,
+            'access-control-allow-methods': 'GET',
+            'access-control-allow-headers': init.headers['access-control-request-headers'],
+          } });
+        }
+        assert.equal(init.headers.origin, portal);
+        assert.equal(init.headers.authorization, 'Bearer fixture-admin-token');
+        assert.equal(init.headers['x-tampiloka-outlet-id'], 'out_test');
+        assert.equal(init.headers['x-tampiloka-service-id'], plan.serviceId);
+        return Response.json({
+          data: { runtime: { demo: false }, outlet: { id: 'outlet_utama', tenantId: 'tenant_kedai', slug: 'utama' } },
+        }, { headers: { 'access-control-allow-origin': portal } });
+      }
+      assert.fail(`Unexpected landing request: ${method} ${pathname}`);
+    }
+    assert.equal(base, 'https://api.cloudflare.com');
+    if (pathname === zone) return success({ id: zoneId, status: 'active', account: { id: accountId }, name: 'example.test' });
+    if (pathname === zone + '/workers/routes') {
+      proof.push('routes');
+      return success([]);
+    }
+    if (pathname === account + '/domains') {
+      if (searchParams.get('service') === posWorker) {
+        proof.push('domains');
+        return success([]);
+      }
+      return success([route]);
+    }
+    if (pathname.startsWith(`${account}/scripts/${posWorker}/`)) {
+      assert.equal(method, 'GET');
+      if (pathname.endsWith('/deployments')) {
+        proof.push('deployment');
+        return success({ deployments: [{ versions: [{ version_id: backendVersionId, percentage: 100 }] }] });
+      }
+      if (pathname.endsWith('/versions/' + backendVersionId)) {
+        proof.push('handlers');
+        return success({
+          id: backendVersionId,
+          annotations: { 'workers/message': `Tampiloka POS ${projectId} ${backendRelease}`, 'workers/tag': backendRelease },
+          resources: { script: { handlers: ['fetch'], named_handlers: [{ name: 'CafeBackend', handlers: ['fetch'] }] } },
+        });
+      }
+      assert.ok(pathname.endsWith('/subdomain'));
+      proof.push('subdomain');
+      return success({ enabled: false, previews_enabled: false });
+    }
+    if (pathname === script + '/deployments') {
+      if (method === 'GET') return success({ deployments });
+      const deployment = { id: randomUUID(), ...JSON.parse(init.body) };
+      deployments.unshift(deployment);
+      published.push(deployment.versions[0].version_id);
+      return success({ id: deployment.id });
+    }
+    const id = pathname.split('/').at(-1);
+    assert.equal(pathname, `${script}/versions/${id}`);
+    return success(landingVersion(id));
+  };
+
+  const result = await deployLanding(options, { env, fetcher, wait: async () => {}, report: () => {} });
+  assert.equal(result.environment, 'staging');
+  assert.equal(result.verified, true);
+  assert.equal(result.versionId, targetId);
+  assert.equal(result.build, targetDigest);
+  assert.deepEqual(published, [targetId]);
+  assert.equal(deployments[0].versions[0].version_id, targetId);
+  // assertLandingReleaseBackend verified the POS Worker from the legacy receipt only.
+  assert.deepEqual(proof, ['deployment', 'handlers', 'subdomain', 'domains', 'routes']);
 });
 
 // --- Rollback under production ---

@@ -34,17 +34,28 @@ export async function readCafeWorkerUpload(path, worker) {
 export function cafeWorkerReceipt(accountId, release, env, environment = 'staging') {
   const state = env.XDG_STATE_HOME && isAbsolute(env.XDG_STATE_HOME)
     ? env.XDG_STATE_HOME : join(homedir(), '.local', 'state');
-  const directory = join(state, 'tampiloka', 'cafe-workers', accountId.toLowerCase(), environment);
+  const account = accountId.toLowerCase();
+  const directory = join(state, 'tampiloka', 'cafe-workers', account, environment);
   const path = join(directory, release + '.version');
+  // Pre-PR #70 staging receipts were stored unsegmented. Reads may fall back
+  // to that legacy path for staging only; writes always use the segmented path
+  // above, and production must never fall back.
+  const legacyPath = join(state, 'tampiloka', 'cafe-workers', account, release + '.version');
   return {
     async read() {
-      const saved = await readFile(path, 'utf8').catch(error => {
-        if (error.code === 'ENOENT') return null;
-        throw new Error(unverifiedCafeWorker);
-      });
-      if (saved === null) return null;
-      if (!cafeWorkerVersionId.test(saved.trim())) throw new Error(unverifiedCafeWorker);
-      return saved.trim();
+      const readReceipt = async (candidate) => {
+        const saved = await readFile(candidate, 'utf8').catch(error => {
+          if (error.code === 'ENOENT') return null;
+          throw new Error(unverifiedCafeWorker);
+        });
+        if (saved === null) return null;
+        if (!cafeWorkerVersionId.test(saved.trim())) throw new Error(unverifiedCafeWorker);
+        return saved.trim();
+      };
+      const segmented = await readReceipt(path);
+      if (segmented !== null) return segmented;
+      if (environment !== 'staging') return null;
+      return readReceipt(legacyPath);
     },
     async prepare() {
       await mkdir(directory, { recursive: true, mode: 0o700 });

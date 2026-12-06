@@ -163,6 +163,7 @@ tertanda, portal production terdaftar sebagai origin klien Cafe,
 Cloudflare production aktif dengan scope per zona yang direkomendasikan.
 Perubahan perilaku yang disengaja: URL Identity staging nonstandar tidak
 lagi diterima.
+Adopting `--env` causes a one-time staging Cafe Worker release-hash rotation (same Turso DB & credentials reused; legacy staging receipts remain readable for rollback).
 
 ### Deploy POS staging di Cloudflare Workers
 
