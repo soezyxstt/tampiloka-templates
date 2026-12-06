@@ -497,7 +497,7 @@ export async function deployLanding(options, {
         if (prepared.active?.bootstrap) await cloud.assertLandingUnrouted();
         const active = await cloud.current();
         if (active?.deploymentId !== prepared.active?.deploymentId) throw new Error('Deployment staging berubah selama verifikasi. Ulangi setelah deploy lain selesai.');
-        releaseId = await cloud.release(version);
+        releaseId = await cloud.release(version, wait);
       }
 
       if (!route) {
@@ -604,7 +604,7 @@ async function restoreLanding({ cloud, version, releaseId, fetcher, plan, outlet
   } catch (error) {
     throw new Error(`Versi ${version.id} belum dipulihkan. ${error.message}`, { cause: error });
   }
-  await cloud.release(version);
+  await cloud.release(version, wait);
   if (route) {
     try {
       await smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait });
@@ -626,7 +626,7 @@ async function rollbackLanding({ cloud, version, previous, fetcher, plan, outlet
 
   let releaseId;
   try {
-    releaseId = await cloud.release(version);
+    releaseId = await cloud.release(version, wait);
     await smokeLandingRelease({ fetcher, plan, version, outletId, portal, adminToken, wait });
     await smokeIdentity(fetcher, plan);
   } catch (error) {
