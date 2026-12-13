@@ -38,8 +38,8 @@ async function compareTable(db, client, name) {
     let lastRowid = null;
     for (;;) {
       const sql = lastRowid === null
-        ? `SELECT rowid AS _cutover_rowid, ${fields} FROM ${table} ORDER BY rowid LIMIT ?`
-        : `SELECT rowid AS _cutover_rowid, ${fields} FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`;
+        ? `SELECT CAST(rowid AS TEXT) AS _cutover_rowid, ${fields} FROM ${table} ORDER BY rowid LIMIT ?`
+        : `SELECT CAST(rowid AS TEXT) AS _cutover_rowid, ${fields} FROM ${table} WHERE rowid > CAST(? AS INTEGER) ORDER BY rowid LIMIT ?`;
       const args = lastRowid === null ? [size] : [lastRowid, size];
       const { rows } = await client.execute({ sql, args });
       actual.push(...rows.map(rowHash));
