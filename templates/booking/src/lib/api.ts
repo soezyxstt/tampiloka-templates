@@ -12,16 +12,31 @@ export async function api<T>(
   method = "GET",
   body?: unknown,
   signal?: AbortSignal,
+  timeoutMs = 15000,
 ): Promise<T> {
+  const timeoutSignal =
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  const combinedSignal =
+    signal && timeoutSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal, timeoutSignal])
+      : (signal ?? timeoutSignal);
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
     cache: "no-store",
     headers: body === undefined ? {} : { "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal,
+    signal: combinedSignal,
   }).catch((cause) => {
-    if (cause instanceof Error && cause.name === "AbortError") throw cause;
+    if (
+      signal?.aborted &&
+      cause instanceof Error &&
+      cause.name === "AbortError"
+    )
+      throw cause;
     throw new ApiError("NETWORK_ERROR", "Connection interrupted. Please retry.", 0);
   });
   const data = await response.json().catch(() => null);

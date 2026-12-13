@@ -57,18 +57,71 @@ export function integer(value: unknown, field: string, min = 0, max = 1_000_000_
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) fail(422, 'INVALID_INPUT', `${field} tidak valid.`);
   return value;
 }
+const decoder = new TextDecoder();
 export async function body(request: Request): Promise<Record<string, any>> {
   const length = Number(request.headers.get('content-length') || 0);
   if (length > 65_536) fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
-  const raw = await request.text(); if (raw.length > 65_536) fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
+  let raw: string;
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > 65_536) {
+          await reader.cancel().catch(() => undefined);
+          fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    raw = decoder.decode(combined);
+  } else {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > 65_536) fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
+    raw = decoder.decode(buf);
+  }
   let value; try { value = JSON.parse(raw || '{}'); } catch { fail(400, 'INVALID_JSON', 'Format data tidak valid.'); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'INVALID_JSON', 'Data permintaan harus berupa objek.'); return value;
 }
 export function sameOrigin(request: Request, env: Env) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) return;
+  const selfOrigin = new URL(request.url).origin;
+  const allowed = (value: string) => value === selfOrigin || (Boolean(env.ALLOWED_ORIGIN) && value === env.ALLOWED_ORIGIN);
   const origin = request.headers.get('origin');
-  if (origin && origin !== new URL(request.url).origin && origin !== env.ALLOWED_ORIGIN) fail(403, 'ORIGIN_FORBIDDEN', 'Permintaan dari situs ini tidak diizinkan.');
-  if (request.headers.get('sec-fetch-site') === 'cross-site') fail(403, 'ORIGIN_FORBIDDEN', 'Permintaan dari situs ini tidak diizinkan.');
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (origin) {
+    if (!allowed(origin) || fetchSite === 'cross-site') fail(403, 'ORIGIN_FORBIDDEN', 'Permintaan dari situs ini tidak diizinkan.');
+    return;
+  }
+  if (fetchSite) {
+    if (fetchSite !== 'same-origin' && fetchSite !== 'none') fail(403, 'ORIGIN_FORBIDDEN', 'Permintaan dari situs ini tidak diizinkan.');
+    return;
+  }
+  const referer = request.headers.get('referer');
+  if (referer) {
+    let refOrigin = '';
+    try { refOrigin = new URL(referer).origin; } catch { /* Invalid referer fails closed below. */ }
+    if (!allowed(refOrigin)) fail(403, 'ORIGIN_FORBIDDEN', 'Permintaan dari situs ini tidak diizinkan.');
+    return;
+  }
+  const contentType = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  const hasBrowserFetchHeaders = Boolean(request.headers.get('sec-fetch-mode') || request.headers.get('sec-fetch-dest'));
+  if (hasBrowserFetchHeaders || contentType !== 'application/json') {
+    fail(403, 'ORIGIN_FORBIDDEN', 'Permintaan dari situs ini tidak diizinkan.');
+  }
 }
 export async function rateLimit(env: Env, key: string, limit: number, seconds = 900) {
   const stamp = now(); const expires = new Date(Date.now() + seconds * 1000).toISOString();

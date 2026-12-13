@@ -17,7 +17,7 @@ export default async function TableOrderPage({ params, searchParams }: { params:
   }
   if (process.env.CAFE_DEMO_DB !== '1') return <SetupRequired />;
   const { getFullApplicationSnapshot, getSurfaceSnapshot } = await import('@/src/db/service');
-  const full = await getFullApplicationSnapshot(outletSlug);
+  const full = await getFullApplicationSnapshot(outletSlug, { surface: 'customer' });
   const table = full.tables.find((item: any) => item.qrToken === tableToken && item.active);
   if (!table) notFound();
   const snapshot = getSurfaceSnapshot(full, 'customer', table.id);

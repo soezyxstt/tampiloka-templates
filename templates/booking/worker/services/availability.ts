@@ -18,6 +18,8 @@ import {
   timestamp,
 } from "../../src/domain/validation.ts";
 import {
+  buildZoneTimeline,
+  localPartsAt,
   localTime,
   scheduleContains,
   TICK,
@@ -102,9 +104,10 @@ export async function availability(
   s: Session,
   input: unknown,
   ignoreBooking = "",
+  preloaded?: Bootstrap,
 ): Promise<Availability> {
-  await expire(env, s);
-  const data = await bootstrap(env, s);
+  if (!preloaded) await expire(env, s);
+  const data = preloaded ?? (await bootstrap(env, s));
   requireCapability(data.capabilities, "booking");
   const raw = object(input),
     selection = parseSelection(raw, data),
@@ -122,34 +125,6 @@ export async function availability(
       "DATE_OUTSIDE_WINDOW",
       "The selected date is outside the booking window.",
     );
-  const bounds = [
-    Date.parse(`${date}T00:00:00Z`) - 14 * 3600000,
-    Date.parse(`${date}T00:00:00Z`) + 39 * 3600000,
-  ];
-  const occupied = await all<{ resource: string; unit: number; tick: number }>(
-    env,
-    "SELECT resource,unit,tick FROM allocations WHERE scope=? AND tick>=? AND tick<=? AND booking_id<>?",
-    s.scope,
-    Math.floor(bounds[0] / TICK),
-    Math.ceil(bounds[1] / TICK),
-    ignoreBooking,
-  );
-  const used = new Set(
-    occupied.map((x) => `${x.resource}|${x.unit}|${x.tick}`),
-  );
-  const blackouts = await all<{
-    resource_id: string;
-    location_id: string;
-    starts_at: number;
-    ends_at: number;
-  }>(
-    env,
-    "SELECT resource_id,location_id,starts_at,ends_at FROM blackouts WHERE scope=? AND preset=? AND starts_at<? AND ends_at>?",
-    s.scope,
-    data.config.preset,
-    bounds[1],
-    bounds[0],
-  );
   const kinds = adapters[data.config.preset].resourceKinds(selection.options);
   const candidates = data.resources.filter(
     (r) =>
@@ -170,16 +145,89 @@ export async function availability(
       "PRACTITIONER_UNAVAILABLE",
       "The selected practitioner does not provide this service at this location.",
     );
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  const bounds = [
+    midnight - 14 * 3600000 - service.bufferBefore * 60000,
+    midnight + 38 * 3600000 + (quote.duration + service.bufferAfter) * 60000,
+  ];
+  const relevantResources = [
+    `loc:${location.id}`,
+    `svc:${service.id}`,
+    ...candidates.map((r) => r.id),
+  ];
+  const placeholders = relevantResources.map(() => "?").join(",");
+  const [occupied, blackouts] = await Promise.all([
+    all<{ resource: string; unit: number; tick: number }>(
+      env,
+      `SELECT resource,unit,tick FROM allocations WHERE scope=? AND tick>=? AND tick<=? AND booking_id<>? AND resource IN (${placeholders})`,
+      s.scope,
+      Math.floor(bounds[0] / TICK),
+      Math.ceil(bounds[1] / TICK),
+      ignoreBooking,
+      ...relevantResources,
+    ),
+    all<{
+      resource_id: string;
+      location_id: string;
+      starts_at: number;
+      ends_at: number;
+    }>(
+      env,
+      "SELECT resource_id,location_id,starts_at,ends_at FROM blackouts WHERE scope=? AND preset=? AND starts_at<? AND ends_at>?",
+      s.scope,
+      data.config.preset,
+      bounds[1],
+      bounds[0],
+    ),
+  ]);
+  const used = new Map<string, Set<number>>();
+  for (const x of occupied) {
+    const key = `${x.resource}|${x.unit}`;
+    let ticks = used.get(key);
+    if (!ticks) {
+      ticks = new Set<number>();
+      used.set(key, ticks);
+    }
+    ticks.add(x.tick);
+  }
+  const locationBlackouts = blackouts.filter(
+    (b) => !b.resource_id && (!b.location_id || b.location_id === location.id),
+  );
+  const resourceBlackouts = new Map<
+    string,
+    { starts_at: number; ends_at: number }[]
+  >();
+  for (const b of blackouts) {
+    if (b.resource_id && (!b.location_id || b.location_id === location.id)) {
+      let list = resourceBlackouts.get(b.resource_id);
+      if (!list) {
+        list = [];
+        resourceBlackouts.set(b.resource_id, list);
+      }
+      list.push(b);
+    }
+  }
+  const candidatesByKind = new Map<string, Resource[]>();
+  for (const kind of kinds) {
+    candidatesByKind.set(
+      kind,
+      candidates.filter((r) => r.kind === kind),
+    );
+  }
   const availableUnit = (
     resource: string,
     capacity: number,
     start: number,
     end: number,
   ) => {
+    const startTick = start / TICK,
+      endTick = end / TICK;
     for (let unit = 0; unit < capacity; unit++) {
+      const ticks = used.get(`${resource}|${unit}`);
+      if (!ticks) return unit;
       let free = true;
-      for (let tick = start / TICK; tick < end / TICK; tick++)
-        if (used.has(`${resource}|${unit}|${tick}`)) {
+      for (let tick = startTick; tick < endTick; tick++)
+        if (ticks.has(tick)) {
           free = false;
           break;
         }
@@ -187,8 +235,9 @@ export async function availability(
     }
     return -1;
   };
+  const timeline = buildZoneTimeline(bounds[0], bounds[1], location.timezone);
   const slots: AvailableSlot[] = [];
-  for (const start of utcCandidates(date, location.timezone)) {
+  for (const start of utcCandidates(date, location.timezone, 15, timeline)) {
     if (
       start < stamp + data.config.policy.minNoticeMinutes * 60000 ||
       start > stamp + data.config.policy.horizonDays * 86400000
@@ -203,16 +252,13 @@ export async function availability(
         occupiedStart,
         occupiedEnd,
         location.timezone,
+        timeline,
       )
     )
       continue;
     if (
-      blackouts.some(
-        (b) =>
-          !b.resource_id &&
-          (!b.location_id || b.location_id === location.id) &&
-          b.starts_at < occupiedEnd &&
-          b.ends_at > occupiedStart,
+      locationBlackouts.some(
+        (b) => b.starts_at < occupiedEnd && b.ends_at > occupiedStart,
       )
     )
       continue;
@@ -238,7 +284,7 @@ export async function availability(
     for (const kind of kinds) {
       let selected: Resource | undefined;
       let unit = -1;
-      for (const resource of candidates.filter((r) => r.kind === kind)) {
+      for (const resource of candidatesByKind.get(kind) || []) {
         if (
           selection.practitionerId &&
           ["practitioner", "therapist", "professional"].includes(kind) &&
@@ -251,13 +297,12 @@ export async function availability(
             occupiedStart,
             occupiedEnd,
             location.timezone,
+            timeline,
           ) ||
-          blackouts.some(
-            (b) =>
-              b.resource_id === resource.id &&
-              b.starts_at < occupiedEnd &&
-              b.ends_at > occupiedStart,
-          )
+          (resourceBlackouts.get(resource.id)?.some(
+            (b) => b.starts_at < occupiedEnd && b.ends_at > occupiedStart,
+          ) ??
+            false)
         )
           continue;
         unit = availableUnit(
@@ -279,7 +324,7 @@ export async function availability(
       if (selected.profile) professional = selected;
     }
     if (valid) {
-      const local = localTime(start, location.timezone);
+      const local = localPartsAt(timeline, start);
       slots.push({
         startsAt: start,
         endsAt: end,
@@ -300,9 +345,11 @@ export async function selectedSlot(
   s: Session,
   input: Record<string, unknown>,
   ignoreBooking = "",
+  preloaded?: Bootstrap,
 ) {
-  const startsAt = timestamp(input.startsAt),
-    data = await bootstrap(env, s),
+  const startsAt = timestamp(input.startsAt);
+  if (!preloaded) await expire(env, s);
+  const data = preloaded ?? (await bootstrap(env, s)),
     location = data.locations.find((l) => l.id === input.locationId);
   if (!location)
     fail(422, "LOCATION_UNAVAILABLE", "Choose an available location.");
@@ -311,6 +358,7 @@ export async function selectedSlot(
     s,
     { ...input, date: localTime(startsAt, location.timezone).date },
     ignoreBooking,
+    data,
   );
   const slot = result.slots.find((x) => x.startsAt === startsAt);
   if (!slot)

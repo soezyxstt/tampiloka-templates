@@ -37,8 +37,16 @@ export function useApp() { const value = useContext(App); if (!value)
     throw new Error('School context missing'); return value; }
 export function useText() { const { lang } = useApp(); return (id: string, en: string) => lang === 'id' ? id : en; }
 export const local = (text: Text | undefined, lang: Locale) => text?.[lang] ?? '';
-export const money = (amount: number, lang: Locale = 'id') => new Intl.NumberFormat(lang === 'id' ? 'id-ID' : 'en-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(amount);
-export const when = (s: string, lang: Locale = 'id') => new Intl.DateTimeFormat(lang === 'id' ? 'id-ID' : 'en-GB', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta' }).format(new Date(s));
+const moneyFormatters: Record<Locale, Intl.NumberFormat> = {
+    id: new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }),
+    en: new Intl.NumberFormat('en-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }),
+};
+const dateFormatters: Record<Locale, Intl.DateTimeFormat> = {
+    id: new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta' }),
+    en: new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Jakarta' }),
+};
+export const money = (amount: number, lang: Locale = 'id') => moneyFormatters[lang].format(amount);
+export const when = (s: string, lang: Locale = 'id') => dateFormatters[lang].format(new Date(s));
 export function Link({ to, children, className, onClick, ...rest }: {
     to: Record<string, string>;
     children: ReactNode;

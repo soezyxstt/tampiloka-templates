@@ -14,6 +14,7 @@ function browserAliases(): Plugin {
   return { name: 'cafe-browser-runtime', enforce: 'pre', resolveId(source, importer) {
     if (source === 'node:crypto') return resolve(root, 'src/demo-runtime/crypto.ts');
     if (source === 'next/image') return resolve(root, 'demos/image.tsx');
+    if (source === 'next/dynamic') return resolve(root, 'demos/dynamic.tsx');
     const candidate = source.startsWith('@/') ? resolve(root, source.slice(2)) : source.startsWith('.') && importer ? resolve(dirname(importer.split('?')[0]), source) : isAbsolute(source) ? resolve(source.split('?')[0]) : source;
     return replacements.get(candidate) || null;
   } };

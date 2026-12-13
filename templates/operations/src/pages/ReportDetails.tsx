@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useOperations } from '../lib/store';
 import { Disclosure, Empty, Notice, Table } from '../components/ui';
 import { RouteLink } from '../components/Workspace';
@@ -6,8 +7,10 @@ type ReportData = ReturnType<typeof import('../domain/report').report>;
 
 export function ReportDetails({data}:{data:ReportData}) {
  const {state,t}=useOperations();
- const location=(id:string)=>state?.locations.find(l=>l.id===id)?.name||state?.transferDestinations.find(l=>l.id===id)?.name||id;
- const product=(id:string)=>state?.products.find(p=>p.id===id);
+ const locationNames=useMemo(()=>{const m=new Map<string,string>();for(const l of state?.transferDestinations||[])m.set(l.id,l.name);for(const l of state?.locations||[])m.set(l.id,l.name);return m;},[state?.locations,state?.transferDestinations]);
+ const productById=useMemo(()=>new Map((state?.products||[]).map(p=>[p.id,p])),[state?.products]);
+ const location=(id:string)=>locationNames.get(id)||id;
+ const product=(id:string)=>productById.get(id);
  const empty=<Empty>{t('Tidak ada catatan sesuai filter.','No records match the filters.')}</Empty>;
  const statusLabels:Record<string,string>={confirmed:t('Terkonfirmasi','Confirmed'),review:t('Perlu diperiksa','Under review'),pending:t('Menunggu konfirmasi','Pending'),failed:t('Gagal','Failed'),not_required:t('Tidak diperlukan','Not required'),draft:t('Draf','Draft'),sent:t('Dalam perjalanan','In transit'),arrived:t('Tiba belum dibukukan','Arrived, unposted'),discrepancy:t('Selisih terbuka','Open discrepancy'),closed:t('Selesai','Closed'),cancelled:t('Dibatalkan','Cancelled'),counting:t('Sedang dihitung','Counting'),recorded:t('Tercatat','Recorded')};
  const status=(value:string)=>statusLabels[value]||value;

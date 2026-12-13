@@ -16,13 +16,16 @@ export function MotionProvider({ children }: { children: ReactNode }) {
 
 export function Reveal({ children, className, delay = 0 }: { children: ReactNode; className?: string; delay?: number }) {
   const reduce = useReducedMotion();
+  // On SSR and initial hydration, useReducedMotion() returns null; skip initial hidden state
+  // so server-rendered content is immediately visible without opacity:0 flash or mismatch.
+  const skipInitial = reduce !== false;
   return (
     <motion.div
       className={className}
-      initial={reduce ? false : { opacity: 0, y: 10 }}
+      initial={skipInitial ? false : { opacity: 0, y: 10 }}
       whileInView={{ opacity: 1, y: 0 }}
       viewport={{ once: true, margin: '0px 0px -24px' }}
-      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1], delay: reduce ? 0 : Math.min(delay, 0.2) }}
+      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1], delay: skipInitial ? 0 : Math.min(delay, 0.2) }}
     >
       {children}
     </motion.div>

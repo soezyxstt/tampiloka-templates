@@ -44,7 +44,7 @@ export function report(s: OperationsState, userId: string, query: URLSearchParam
   return {...r,selection:{lines,amount:productId?lines.reduce((sum,l)=>sum+l.amount,0):r.amount,unattributedAmount:r.amount-attributed}};
  }).filter(r=>!productId||r.selection.lines.length>0);
  // Money-only refunds have no honest SKU attribution. Retain them explicitly outside SKU totals.
- const unattributedRefunds=refundCandidates.filter(r=>r.amount!==r.lines.reduce((sum,l)=>sum+l.amount,0)).map(r=>({id:r.id,paymentId:r.paymentId,locationId:r.locationId,recordedAt:r.recordedAt,amount:r.amount-r.lines.reduce((sum,l)=>sum+l.amount,0),scope:'location_time_without_sku' as const}));
+ const unattributedRefunds=refundCandidates.flatMap(r=>{const unattributed=r.amount-r.lines.reduce((sum,l)=>sum+l.amount,0);return unattributed!==0?[{id:r.id,paymentId:r.paymentId,locationId:r.locationId,recordedAt:r.recordedAt,amount:unattributed,scope:'location_time_without_sku' as const}]:[];});
  const lines=sales.flatMap(x=>x.selection.lines),sum=selectedLines(lines);
  const refundAmount=refunds.reduce((a,r)=>a+r.selection.amount,0);
  const confirmedReceipts=payments.filter(p=>p.status==='confirmed').reduce((a,p)=>a+p.selection.amount,0);
@@ -53,7 +53,8 @@ export function report(s: OperationsState, userId: string, query: URLSearchParam
  const metadata={temporalKind:'current_metadata' as const,asOfRevision:view.revision,asOf:view.updatedAt};
  const transfers=view.transfers.filter(t=>(allowed.has(t.fromId)||allowed.has(t.toId))&&inTime({recordedAt:t.createdAt})&&t.lines.some(l=>sku(l.productId))&&hasStatus(t.status)).map(t=>({...t,selection:{lines:t.lines.filter(l=>sku(l.productId))},...metadata}));
  const shifts=view.shifts.filter(sh=>allowed.has(sh.locationId)&&inTime({recordedAt:sh.openedAt})&&!productId&&hasStatus(sh.closedAt?'closed':'open')).map(sh=>({...sh,...metadata}));
- const cashEntries=view.cashEntries.filter(e=>view.shifts.some(sh=>sh.id===e.shiftId&&allowed.has(sh.locationId))&&inTime(e)&&!productId&&hasStatus('posted'));
+ const allowedShiftIds=new Set(view.shifts.filter(sh=>allowed.has(sh.locationId)).map(sh=>sh.id));
+ const cashEntries=view.cashEntries.filter(e=>allowedShiftIds.has(e.shiftId)&&inTime(e)&&!productId&&hasStatus('posted'));
  const counts=view.counts.filter(c=>allowed.has(c.locationId)&&sku(c.productId)&&inTime({recordedAt:c.cutoff})&&hasStatus(c.status)).map(c=>({...c,...metadata}));
  const historicalMutations=view.mutations.filter(beforeEnd),quantityAt=stockLookup(historicalMutations);
  const origins=new Map(view.transfers.map(t=>[t.id,t.fromId]));

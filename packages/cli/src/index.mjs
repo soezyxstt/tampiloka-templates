@@ -1,5 +1,3 @@
-import {validateSchool,createSchool,doctorSchool} from './school.mjs';
-import {validateOperations,createOperations,doctorOperations} from './operations.mjs';
 import { readFile, writeFile, readdir, mkdir, lstat, realpath, rename, rm, rmdir, copyFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, basename, resolve, join, relative, sep } from 'node:path';
@@ -10,7 +8,6 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { parseJsonc } from './jsonc.mjs';
 import { landingOptions, loadLanding, writeLanding } from './landing/config.mjs';
-import { deployLanding } from './landing/deploy.mjs';
 
 const VERSION = '1.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -187,9 +184,10 @@ async function interactive(options, registry) {
 const EXCLUDE_DIRS=new Set(['node_modules','.git','.next','.local','.data','.wrangler','.turbo','dist','dist-demos','dist-worker','build','coverage','test-results','playwright-report','design-runs','payload']);
 const ROOT_DIRS=new Set(['src','worker','migrations','migrations-postgresql','content','config','public','scripts','tests','docs']);
 const ROOT_FILES=new Set(['package.json','components.json','tsconfig.json','tsconfig.node.json','vite.config.ts','vite.config.mts','wrangler.json','wrangler.jsonc','wrangler.toml','index.html','README.md','eslint.config.mjs','.gitignore','.env.example','.dev.vars.example']);
+const COPY_CONCURRENCY = 24;
 export async function copyTree(source,destination,{template=false}={}) {
+  const dirs=[destination],files=[];
   async function walk(from,to,depth){
-    await mkdir(to,{recursive:true});
     for(const entry of await readdir(from,{withFileTypes:true})){
       if(entry.isSymbolicLink()||EXCLUDE_DIRS.has(entry.name))continue;
       if(/^wrangler\.demo\.(?:jsonc?|toml)$/.test(entry.name))continue;
@@ -197,11 +195,22 @@ export async function copyTree(source,destination,{template=false}={}) {
       if(/\.(?:pem|key|p12|pfx|db|sqlite|sqlite3|log|tsbuildinfo)$/.test(entry.name)||/^(?:credentials|service[-_]account)/i.test(entry.name))continue;
       if(template&&depth===0&&!(entry.isDirectory()?ROOT_DIRS:ROOT_FILES).has(entry.name))continue;
       const input=join(from,entry.name),output=join(to,entry.name);
-      if(entry.isDirectory())await walk(input,output,depth+1);
-      else if(entry.isFile())await copyFile(input,output,constants.COPYFILE_EXCL);
+      if(entry.isDirectory()){dirs.push(output);await walk(input,output,depth+1);}
+      else if(entry.isFile())files.push([input,output]);
     }
   }
   await walk(source,destination,0);
+  for(let i=0;i<dirs.length;i+=COPY_CONCURRENCY){
+    await Promise.all(dirs.slice(i,i+COPY_CONCURRENCY).map(dir=>mkdir(dir,{recursive:true})));
+  }
+  let cursor=0;
+  const workers=Array.from({length:Math.min(COPY_CONCURRENCY,files.length)},async()=>{
+    while(cursor<files.length){
+      const [input,output]=files[cursor++];
+      await copyFile(input,output,constants.COPYFILE_EXCL);
+    }
+  });
+  await Promise.all(workers);
 }
 async function normalizeDependencies(root,pkg,packages,nested=false){
   for(const field of ['dependencies','devDependencies','optionalDependencies','peerDependencies'])for(const [name,version] of Object.entries(pkg[field]||{})){
@@ -229,13 +238,17 @@ async function createCommerce(sourceRoot,temp,target,options,template) {
   }
   await normalizeDependencies(temp,pkg,shared);
   const uiPath=join(temp,'packages/ui-core'),uiPackage=await json(join(uiPath,'package.json'));
-  delete uiPackage.exports['./demo'];delete uiPackage.exports['./demo.css'];
+  delete uiPackage.exports['./demo'];delete uiPackage.exports['./demo.css'];delete uiPackage.exports['./demo-tour'];delete uiPackage.exports['./demo-action-tour'];
   await writeJson(join(uiPath,'package.json'),uiPackage);
   for(const path of ['src/demo-shell.tsx','src/demo-tour.tsx','src/demo-action-tour.tsx','src/demo.css','src/assets','src/tampiloka-wordmark-dark.svg'])await rm(join(uiPath,path),{recursive:true,force:true});
   const mainPath=join(temp,'src/main.tsx'),appPath=join(temp,'src/App.tsx');
   const main=await readFile(mainPath,'utf8'),app=await readFile(appPath,'utf8');
   const clientMain=main.replace(/^import\s+['"]@tampiloka\/ui-core\/demo\.css['"];?\s*$/m,'');
-  const clientApp=app.replace(/^import \{ DemoToolbar \} from ['"]\.\/components\/DemoToolbar['"];?\s*$/m,'').replace('<DemoToolbar />','');
+  const clientApp=app
+    .replace(/^import \{ DemoToolbar \} from ['"]\.\/components\/DemoToolbar['"];?\s*$/m,'')
+    .replace(/^const DemoToolbar = lazy\([^\n]*['"]\.\/components\/DemoToolbar['"][^\n]*\);\s*$/m,'')
+    .replace('{data.demo && <Suspense fallback={null}><DemoToolbar /></Suspense>}','')
+    .replace('<DemoToolbar />','');
   if(clientMain===main||clientApp===app||clientApp.includes('DemoToolbar'))throw new Error('Failed to remove Commerce demo imports.');
   await writeFile(mainPath,clientMain);await writeFile(appPath,clientApp);await rm(join(temp,'src/components/DemoToolbar.tsx'));await rm(join(temp,'src/lib/demo-tour.ts'));
   const registry=await import(pathToFileURL(join(sourceRoot,'packages/registry/src/index.mjs')).href);
@@ -283,7 +296,9 @@ async function createBooking(sourceRoot,temp,target,options,template) {
   const registry=await import(pathToFileURL(join(sourceRoot,'packages/registry/src/index.mjs')).href);
   const chosen=registry.bookingPresets[options.preset];
   const script=`import {presetContent} from ${JSON.stringify(pathToFileURL(join(source,'content/presets.ts')).href)};console.log(JSON.stringify(presetContent(${JSON.stringify(options.preset)})));`;
-  const result=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','-e',script],{encoding:'utf8'});
+  const result=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','-e',script],{encoding:'utf8',timeout:30_000,maxBuffer:16*1024*1024});
+  if(result.error)throw new Error(`Gagal menyiapkan data booking: ${result.error.message}`);
+  if(result.signal)throw new Error(`Penyiapan data booking dihentikan (${result.signal}).`);
   if(result.status!==0)throw new Error('Node 22.18 atau lebih baru diperlukan untuk menyiapkan data booking. '+result.stderr);
   const content=JSON.parse(result.stdout),config=content.config;
   Object.assign(config,{level:options.level,layout:options.layout||chosen.layout,palette:options.theme||chosen.palette});
@@ -354,8 +369,8 @@ export async function createProject(target,initial,sourceRoot,registry) {
     if(options.card)assertChoice(options.card,['open','framed','soft'],'Kartu');
     if(options.button)assertChoice(options.button,['solid','outline'],'Tombol');
     if(options.color)throw new Error('--color hanya untuk cafe. Untuk commerce ubah token brand di config dan CSS proyek.');
-  } else if(template.id==='operations'){validateOperations(options);
-  } else if(template.id==='school'){validateSchool(options,registry);
+  } else if(template.id==='operations'){const {validateOperations}=await import('./operations.mjs');validateOperations(options);
+  } else if(template.id==='school'){const {validateSchool}=await import('./school.mjs');validateSchool(options,registry);
   } else if(template.id==='booking'){
     options.level=options.level||template.defaultLevel;assertChoice(options.level,Object.keys(registry.bookingLevels),'Level');
     if(options.layout)assertChoice(options.layout,registry.bookingLayouts,'Layout');
@@ -372,7 +387,9 @@ export async function createProject(target,initial,sourceRoot,registry) {
   // Canonical parent prevents a symlink from turning a seemingly external path into the source template.
   let ancestor=parent;while(!await exists(ancestor))ancestor=dirname(ancestor);
   const canonical=join(await realpath(ancestor),relative(ancestor,parent),target),source=await realpath(sourceRoot);
-  if(canonical===source||canonical.startsWith(join(source,'templates')+sep)||canonical.startsWith(join(source,'packages')+sep))throw new Error('Buat proyek klien di luar folder sumber templates/ dan packages/.');
+  const normalizeCase=p=>process.platform==='win32'?p.toLowerCase():p;
+  const normCanonical=normalizeCase(canonical),normSource=normalizeCase(source);
+  if(normCanonical===normSource||normCanonical.startsWith(normalizeCase(join(source,'templates')+sep))||normCanonical.startsWith(normalizeCase(join(source,'packages')+sep)))throw new Error('Buat proyek klien di luar folder sumber templates/ dan packages/.');
   const result={command:'create',dryRun:Boolean(options['dry-run']),template:template.id,preset:options.preset,database:options.database,objectStorage:options['object-storage'],...(options.level?{level:options.level}:{}),...(template.id==='school'?{layout:options.layout,palette:options.theme,typography:options.typography,modules:registry.schoolModulesFor(options.level,options.features)}:{}),...(template.id==='commerce'?{modules:registry.commerceModulesFor(options.level,options.features)}:{}),...(options.modules?{modules:[options.modules]}:{}),directory:destination};
   if(options['dry-run']){emit(options,result,`Rencana proyek ${destination}\n${template.id} / ${options.modules?'modules: '+options.modules:options.preset}${options.level?` / ${options.level}`:''}\nTidak ada file yang ditulis.`);return result;}
   await mkdir(parent,{recursive:true});
@@ -394,11 +411,12 @@ export async function createProject(target,initial,sourceRoot,registry) {
         timezone: outlet?.timezone,
       };
       for (const [key, value] of Object.entries(cafeOptions)) if (value) args.push(`--${key}`, value);
-      const run=spawnSync(process.execPath,args,{encoding:'utf8'});
+      const run=spawnSync(process.execPath,args,{encoding:'utf8',timeout:60_000,maxBuffer:16*1024*1024});
       if(run.error)throw run.error;
+      if(run.signal)throw new Error(`Pembuatan cafe dihentikan (${run.signal}).`);
       if(run.status!==0)throw new Error(run.stderr.trim()||'Pembuatan cafe gagal.');
-    }else if(template.id==='operations')await createOperations(sourceRoot,temp,target,options,template,copyTree,normalizeDependencies);
-    else if(template.id==='school')await createSchool(sourceRoot,temp,target,options,template,registry,copyTree,normalizeDependencies);
+    }else if(template.id==='operations'){const {createOperations}=await import('./operations.mjs');await createOperations(sourceRoot,temp,target,options,template,copyTree,normalizeDependencies);}
+    else if(template.id==='school'){const {createSchool}=await import('./school.mjs');await createSchool(sourceRoot,temp,target,options,template,registry,copyTree,normalizeDependencies);}
     else if(template.id==='booking')await createBooking(sourceRoot,temp,target,options,template);
     else await createCommerce(sourceRoot,temp,target,options,template);
     await configureStorage(temp,template.id,{...options,target});
@@ -408,7 +426,13 @@ export async function createProject(target,initial,sourceRoot,registry) {
     if(process.platform!=='win32'){await mkdir(destination);reservedDestination=true;}
     await rename(temp,destination);
     reservedDestination=false;
-  }catch(error){await rm(temp,{recursive:true,force:true});if(reservedDestination)await rmdir(destination).catch(()=>{});throw error;}
+  }catch(error){
+    await rm(temp,{recursive:true,force:true}).catch(()=>{});
+    if(reservedDestination){
+      try{await rmdir(destination);}catch(cleanupError){if(cleanupError.code!=='ENOENT')throw new Error(`${error.message} (gagal membersihkan folder tujuan ${destination}: ${cleanupError.message})`,{cause:error});}
+    }
+    throw error;
+  }
   const shellDestination = "'" + destination.replaceAll("'", "'\"'\"'") + "'";
   emit(options,result,`Proyek siap: ${destination}\nTemplate: ${template.id} · Preset: ${options.preset}${options.level?` · Level: ${options.level}`:''}\n\nBerikutnya:\n  cd ${shellDestination}\n  ${template.id==='cafe'?`npm ci\n  npm run ${options.modules?'dev':'demo'}`:template.id==='school'?'pnpm install\n  pnpm demo':template.id==='operations'?'pnpm install\n  pnpm dev':'pnpm install\n  cp .dev.vars.example .dev.vars\n  pnpm dev'}\n\nPeriksa: tampiloka doctor --dir ${shellDestination}\nPanduan klien ada di ${template.id==='cafe'?'docs/client-setup.md':'CLIENT_SETUP.md'}.`);
   return result;
@@ -483,14 +507,15 @@ export async function doctor(options,sourceRoot,registry) {
   }
   checks.push(...await storageChecks(directory,template.id));
   if(template.id==='cafe'){
-    const child=spawnSync(process.execPath,[join(directory,'scripts/cafe.mjs'),'doctor','--dir',directory,'--json'],{encoding:'utf8'});
+    const child=spawnSync(process.execPath,[join(directory,'scripts/cafe.mjs'),'doctor','--dir',directory,'--json'],{encoding:'utf8',timeout:30_000,maxBuffer:16*1024*1024});
     if(child.error)throw child.error;
+    if(child.signal)throw new Error(`Pemeriksaan cafe dihentikan (${child.signal}).`);
     let result;try{result=JSON.parse(child.stdout);}catch{throw new Error(child.stderr||'Pemeriksaan cafe gagal.');}
     result.checks.push(...checks);result.ok=result.ok&&checks.every(c=>c.status!=='fail');
     emit(options,result,result.checks.map(c=>`${c.status.toUpperCase()} ${c.name}: ${c.detail}`).join('\n'));if(child.status||!result.ok)process.exitCode=child.status||1;return result;
   }
-  if(template.id==='school'){const result=await doctorSchool(directory,registry);result.checks.push(...checks);result.ok=result.ok&&checks.every(c=>c.status!=='fail');emit(options,result,result.checks.map(c=>`${c.status.toUpperCase()} ${c.name}: ${c.detail}`).join('\n'));if(!result.ok)process.exitCode=1;return result;}
-  if(template.id==='operations'){const result=await doctorOperations(directory);emit(options,result,result.checks.map(c=>`${c.status.toUpperCase()} ${c.name}: ${c.detail}`).join('\n'));if(!result.ok)process.exitCode=1;return result;}
+  if(template.id==='school'){const {doctorSchool}=await import('./school.mjs');const result=await doctorSchool(directory,registry);result.checks.push(...checks);result.ok=result.ok&&checks.every(c=>c.status!=='fail');emit(options,result,result.checks.map(c=>`${c.status.toUpperCase()} ${c.name}: ${c.detail}`).join('\n'));if(!result.ok)process.exitCode=1;return result;}
+  if(template.id==='operations'){const {doctorOperations}=await import('./operations.mjs');const result=await doctorOperations(directory);emit(options,result,result.checks.map(c=>`${c.status.toUpperCase()} ${c.name}: ${c.detail}`).join('\n'));if(!result.ok)process.exitCode=1;return result;}
   if(template.id==='booking'){
     const config=await json(join(directory,'config/booking.json')),pkg=await json(join(directory,'package.json')),wrangler=await json(join(directory,'wrangler.jsonc'));
     try{assertChoice(config.level,Object.keys(registry.bookingLevels),'Level');assertChoice(config.preset,Object.keys(registry.bookingPresets),'Preset');assertChoice(config.layout,registry.bookingLayouts,'Layout');assertChoice(config.palette,registry.bookingPalettes,'Palette');new Intl.DateTimeFormat('en',{timeZone:config.timezone});checks.push({name:'Konfigurasi booking',status:'pass',detail:`${config.preset} / ${config.level} / ${config.layout} / ${config.palette}`});}catch(e){checks.push({name:'Konfigurasi booking',status:'fail',detail:e.message});}
@@ -523,11 +548,13 @@ export async function main(argv) {
   if(options.version){stdout.write(`${VERSION}\n`);return;}
   if(options.help||command==='help'){stdout.write(HELP);return;}
   if (command === 'adopt-turso') {
+    const { deployLanding } = await import('./landing/deploy.mjs');
     const result = await deployLanding({ ...options, adoptTurso: true }, options.json ? { report: () => {} } : undefined);
     emit(options, result, `Receipt Turso ${result.environment} tersimpan untuk ${result.tursoDatabaseName} · outlet ${result.outletId}`);
     return result;
   }
   if (command === 'deploy' || command === 'rollback') {
+    const { deployLanding } = await import('./landing/deploy.mjs');
     const result = await deployLanding({ ...options, rollback: command === 'rollback' }, options.json ? { report: () => {} } : undefined);
     const message = result.preflight
       ? `Rencana Core ${result.origin} · layanan ${result.serviceId} · outlet ${result.outletId ?? '—'}`

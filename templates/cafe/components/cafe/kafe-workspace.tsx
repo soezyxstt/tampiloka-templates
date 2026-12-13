@@ -1,8 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CustomerApp } from './customer-app';
-import { StaffApp } from './staff-app';
+import dynamic from 'next/dynamic';
 import { DemoPaymentControls } from './demo-payment-controls';
 import { Button, DialogModal } from './ui-primitives';
 import { cafeConfig, hasStaffModules, isModuleEnabled, THEMES } from '@/src/config/cafe';
@@ -10,6 +9,31 @@ import { useCafeLanguage } from '@/lib/language';
 import { localizeSampleMenu } from '@/src/catalog/sample-menu';
 import { localizeSystemMessage } from '@/lib/system-messages';
 import { createSnapshotRefreshGate } from '@/lib/snapshot-refresh-gate';
+
+const CustomerApp = dynamic(
+  () => import('./customer-app').then((mod) => ({ default: mod.CustomerApp })),
+);
+const StaffApp = dynamic(
+  () => import('./staff-app').then((mod) => ({ default: mod.StaffApp })),
+);
+
+const REQUEST_TIMEOUT_MS = 15_000;
+
+function createTimeoutSignal(ms: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
+
+function snapshotFingerprint(data: unknown): string {
+  if (!data || typeof data !== 'object') return '';
+  try {
+    const { serverTime: _serverTime, ...rest } = data as Record<string, unknown>;
+    return JSON.stringify(rest);
+  } catch {
+    return '';
+  }
+}
 
 export type WorkspaceView = 'pelanggan' | 'staf';
 type CustomerContext = { tableId: string; principalId: string };
@@ -28,6 +52,7 @@ export function KafeWorkspace({ initialSnapshot, initialView = 'pelanggan', init
   const commandPending = useRef(false);
   const flushPeerRefresh = useRef<(() => void) | undefined>(undefined);
   const latestRequest = useRef(0);
+  const lastSnapshotHash = useRef<string>(snapshotFingerprint(initialSnapshot));
   const staticCatalog = initialSnapshot?.runtime?.mode === 'catalog';
 
   useEffect(() => {
@@ -43,18 +68,27 @@ export function KafeWorkspace({ initialSnapshot, initialView = 'pelanggan', init
     if (!silent) setBusy(true);
     const params = new URLSearchParams({ surface: view === 'staf' ? 'staff' : 'customer', table: context.current.tableId, principal: context.current.principalId });
     try {
-      const response = await fetch(`/api/v1/snapshot?${params}`, { cache: 'no-store' });
+      const response = await fetch(`/api/v1/snapshot?${params}`, {
+        cache: 'no-store',
+        signal: createTimeoutSignal(REQUEST_TIMEOUT_MS),
+      });
       const json = await response.json();
       if (!response.ok) throw new Error(localizeSystemMessage(json?.error?.message || t('Gagal memuat data.', 'Could not load data.'), language));
       if (request === latestRequest.current && json?.data) {
-        setSnapshot(json.data);
+        const nextHash = snapshotFingerprint(json.data);
+        if (!nextHash || nextHash !== lastSnapshotHash.current) {
+          lastSnapshotHash.current = nextHash;
+          setSnapshot(json.data);
+        }
         setConnectionError('');
         setLastUpdated(`${t('Diperbarui', 'Updated')} ${new Intl.DateTimeFormat(language === 'id' ? 'id-ID' : 'en', { hour: '2-digit', minute: '2-digit', timeZone: cafeConfig.timezone }).format(new Date())}`);
       }
     } catch (error) {
-      setConnectionError(error instanceof Error ? error.message : t('Koneksi terputus. Data terakhir tetap tersedia.', 'Connection lost. The latest data is still available.'));
+      if (request === latestRequest.current) {
+        setConnectionError(error instanceof Error ? error.message : t('Koneksi terputus. Data terakhir tetap tersedia.', 'Connection lost. The latest data is still available.'));
+      }
     } finally {
-      if (!silent) setBusy(false);
+      if (!silent && request === latestRequest.current) setBusy(false);
     }
   }, [staticCatalog, language, t]);
 
@@ -69,14 +103,18 @@ export function KafeWorkspace({ initialSnapshot, initialView = 'pelanggan', init
   useEffect(() => {
     if (staticCatalog) return;
     const timer = setInterval(() => {
-      if ((activeView === 'staf' || !document.hidden) && !commandPending.current) void loadSnapshot(activeView, true);
+      if (!document.hidden && !commandPending.current) void loadSnapshot(activeView, true);
     }, 8000);
+    const onVisibilityChange = () => {
+      if (!document.hidden && !commandPending.current) void loadSnapshot(activeView, true);
+    };
     const online = () => { void loadSnapshot(activeView, true); };
     const offline = () => setConnectionError(t('Koneksi terputus. Keranjang Anda tetap tersimpan.', 'Connection lost. Your cart is still saved.'));
     const gate = createSnapshotRefreshGate(() => commandPending.current, () => { void loadSnapshot(activeView, true); });
     const dataChanged = () => gate.changed();
     const flush = () => gate.flush();
     flushPeerRefresh.current = flush;
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('online', online);
     window.addEventListener('offline', offline);
     window.addEventListener('cafe:data-changed', dataChanged);
@@ -84,7 +122,7 @@ export function KafeWorkspace({ initialSnapshot, initialView = 'pelanggan', init
     dataChanged();
     return () => {
       if (flushPeerRefresh.current === flush) flushPeerRefresh.current = undefined;
-      clearInterval(timer); window.removeEventListener('online', online); window.removeEventListener('offline', offline); window.removeEventListener('cafe:data-changed', dataChanged);
+      clearInterval(timer); document.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('online', online); window.removeEventListener('offline', offline); window.removeEventListener('cafe:data-changed', dataChanged);
     };
   }, [activeView, loadSnapshot, staticCatalog, t]);
 
@@ -104,11 +142,15 @@ export function KafeWorkspace({ initialSnapshot, initialView = 'pelanggan', init
       const response = await fetch('/api/v1/snapshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: createTimeoutSignal(REQUEST_TIMEOUT_MS),
         body: JSON.stringify({ command, payload, surface: activeView === 'staf' ? 'staff' : 'customer', tableId: context.current.tableId, principalId: context.current.principalId }),
       });
       const json = await response.json();
       if (!response.ok) throw new Error(localizeSystemMessage(json?.error?.message || t('Permintaan gagal diproses.', 'Request failed.'), language));
-      if (json?.data?.snapshot) setSnapshot(json.data.snapshot);
+      if (json?.data?.snapshot) {
+        lastSnapshotHash.current = snapshotFingerprint(json.data.snapshot);
+        setSnapshot(json.data.snapshot);
+      }
       setConnectionError('');
       return json?.data;
     } catch (error) {

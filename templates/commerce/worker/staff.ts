@@ -1,6 +1,6 @@
 import type { Coupon, Product, StaffSnapshot, StoreConfig } from '../src/shared/contracts.ts';
 import type { SqlStatement, Env, Row, Session } from './types.ts';
-import { all, auditStatement, configFor, couponFrom, ordersFrom, productsFor, q, reviewsFor, wishlistFor } from './db.ts';
+import { all, auditStatement, configFor, couponFrom, ordersFrom, productsFor, q, reviewsFor, safeJsonParse, wishlistFor } from './db.ts';
 import { capabilities, fail, featureKeys, id, integer, now, requireFeature, staff, text, validateModules } from './security.ts';
 
 export async function snapshot(env:Env,session:Session):Promise<StaffSnapshot> {
@@ -11,10 +11,10 @@ export async function snapshot(env:Env,session:Session):Promise<StaffSnapshot> {
     cap.inventory?all(env,'SELECT m.*,v.name AS variant_name,p.name AS product_name FROM inventory_movements m JOIN variants v ON v.scope=m.scope AND v.id=m.variant_id JOIN products p ON p.scope=v.scope AND p.id=v.product_id WHERE m.scope=? ORDER BY m.created_at DESC,m.rowid DESC LIMIT 250',session.scope):Promise.resolve([]),
     all(env,'SELECT * FROM audit_events WHERE scope=? ORDER BY created_at DESC,rowid DESC LIMIT 250',session.scope),
     cap.orders?q(env,"SELECT COUNT(*) AS orders,COALESCE(SUM(CASE WHEN status NOT IN ('completed','cancelled') THEN 1 ELSE 0 END),0) AS pending,COALESCE(SUM(CASE WHEN payment_status='paid' THEN total ELSE 0 END),0) AS revenue,COALESCE(AVG(CASE WHEN payment_status='paid' THEN total END),0) AS average,COALESCE(SUM(CASE WHEN payment_status='refunded' THEN total ELSE 0 END),0) AS refunded,COUNT(DISTINCT json_extract(customer_json,'$.phone')) AS customers FROM orders WHERE scope=?",session.scope).first<Row>():Promise.resolve(null),
-    cap.orders?all(env,"SELECT (SELECT latest.customer_json FROM orders latest WHERE latest.scope=grouped.scope AND COALESCE(json_extract(latest.customer_json,'$.phone'),'')=grouped.phone ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1) AS customer_json,grouped.order_count,grouped.total_spent,grouped.last_order_at FROM (SELECT scope,COALESCE(json_extract(customer_json,'$.phone'),'') AS phone,COUNT(*) AS order_count,COALESCE(SUM(CASE WHEN payment_status='paid' THEN total ELSE 0 END),0) AS total_spent,MAX(created_at) AS last_order_at FROM orders WHERE scope=? GROUP BY scope,COALESCE(json_extract(customer_json,'$.phone'),'')) grouped ORDER BY grouped.last_order_at DESC",session.scope):Promise.resolve([]),
+    cap.orders?all(env,"WITH ranked AS (SELECT COALESCE(json_extract(customer_json,'$.phone'),'') AS phone,customer_json,ROW_NUMBER() OVER (PARTITION BY COALESCE(json_extract(customer_json,'$.phone'),'') ORDER BY created_at DESC,id DESC) AS rn,COUNT(*) OVER (PARTITION BY COALESCE(json_extract(customer_json,'$.phone'),'')) AS order_count,COALESCE(SUM(CASE WHEN payment_status='paid' THEN total ELSE 0 END) OVER (PARTITION BY COALESCE(json_extract(customer_json,'$.phone'),'')),0) AS total_spent,MAX(created_at) OVER (PARTITION BY COALESCE(json_extract(customer_json,'$.phone'),'')) AS last_order_at FROM orders WHERE scope=?) SELECT customer_json,order_count,total_spent,last_order_at FROM ranked WHERE rn=1 ORDER BY last_order_at DESC",session.scope):Promise.resolve([]),
   ]);
   const orders=await ordersFrom(env,rows);
-  const customers=customerRows.map(r=>({...JSON.parse(r.customer_json),orderCount:r.order_count,totalSpent:r.total_spent,lastOrderAt:r.last_order_at}));
+  const customers=customerRows.map(r=>({...safeJsonParse<{name:string;phone:string;email?:string;address?:string;city?:string;postalCode?:string}>(r.customer_json,{name:'',phone:''}),orderCount:r.order_count,totalSpent:r.total_spent,lastOrderAt:r.last_order_at}));
   return {orders,pagination:{limit:250,total:totals?.orders||0,hasMore:(totals?.orders||0)>orders.length},products,customers,coupons:coupons.map(couponFrom),inventory:inventory.map(m=>({id:m.id,variantId:m.variant_id,productName:m.product_name,variantName:m.variant_name,delta:m.delta,reason:m.reason,orderId:m.order_id,createdAt:m.created_at})),audit:audit.map(a=>({id:a.id,action:a.action,entityId:a.entity_id,detail:a.detail,actor:a.actor,createdAt:a.created_at})),metrics:{revenue:totals?.revenue||0,orders:totals?.orders||0,pendingOrders:totals?.pending||0,lowStock:products.filter(p=>p.active).flatMap(p=>p.variants).filter(v=>v.stock<5).length,customers:totals?.customers||0,averageOrderValue:Math.round(totals?.average||0),refunded:totals?.refunded||0},role,config,capabilities:cap};
 }
 export async function staffOrders(env:Env,session:Session,limit=50,offset=0,search='',status='all') {
@@ -80,7 +80,8 @@ export async function adjustInventory(env:Env,session:Session,input:Row) {
   const variantId=text(input.variantId,'Varian',100,true);const delta=integer(input.delta,'Perubahan stok',-1_000_000,1_000_000);if(!delta)fail(422,'INVALID_DELTA','Perubahan stok tidak boleh nol.');const reason=text(input.reason,'Alasan',300,true);
   const row=await q(env,'SELECT id FROM variants WHERE scope=? AND id=?',session.scope,variantId).first();if(!row)fail(404,'VARIANT_NOT_FOUND','Varian tidak ditemukan.');
   await env.DB.batch([q(env,'UPDATE variants SET stock=stock+? WHERE scope=? AND id=?',delta,session.scope,variantId),q(env,'INSERT INTO inventory_movements(scope,id,variant_id,delta,reason,created_at) VALUES(?,?,?,?,?,?)',session.scope,id(),variantId,delta,reason,now()),auditStatement(env,session,'inventory.adjusted',variantId,`${delta>0?'+':''}${delta}: ${reason}`)]);
-  const products=await productsFor(env,session.scope,true);return {variant:products.flatMap(p=>p.variants).find(v=>v.id===variantId)!};
+  const v=(await q(env,'SELECT * FROM variants WHERE scope=? AND id=?',session.scope,variantId).first<Row>())!;
+  return {variant:{id:v.id,productId:v.product_id,name:v.name,sku:v.sku,price:v.price,stock:v.stock,options:safeJsonParse<Record<string,string>>(v.options_json,{})}};
 }
 export async function saveCoupon(env:Env,session:Session,input:Row) {
   staff(session,true,true);requireFeature(capabilities(await configFor(env,session)),'coupons');
@@ -148,7 +149,7 @@ export async function submitReview(env:Env,session:Session,input:Row) {
   requireFeature(capabilities(await configFor(env,session)),'reviews');const productId=text(input.productId,'Produk',100,true);const orderId=text(input.orderId,'Pesanan',100,true);const rating=integer(input.rating,'Penilaian',1,5);const comment=text(input.comment,'Ulasan',1000,true);
   const order=await q(env,"SELECT customer_json FROM orders WHERE scope=? AND id=? AND session_id=? AND status='completed' AND payment_status='paid'",session.scope,orderId,session.tokenHash).first<Row>();
   if(!order||!await q(env,'SELECT product_id FROM order_items WHERE scope=? AND order_id=? AND product_id=?',session.scope,orderId,productId).first())fail(403,'REVIEW_NOT_ELIGIBLE','Ulasan tersedia setelah pesanan barang ini selesai dan dibayar.');
-  const reviewId=id();const author=JSON.parse(order.customer_json).name.split(' ')[0];
+  const reviewId=id();const author=safeJsonParse<{name?:string}>(order.customer_json,{}).name?.split(' ')[0]||'Pembeli';
   try{await q(env,'INSERT INTO reviews(scope,id,session_id,product_id,order_id,author,rating,comment,created_at) VALUES(?,?,?,?,?,?,?,?,?)',session.scope,reviewId,session.tokenHash,productId,orderId,author,rating,comment,now()).run();}catch(error){if(/UNIQUE/.test(String(error)))fail(409,'REVIEW_EXISTS','Ulasan untuk barang dalam pesanan ini sudah ada.');throw error;}
   return {review:(await reviewsFor(env,session.scope)).find(r=>r.id===reviewId)!};
 }
@@ -159,8 +160,8 @@ export async function exportOrders(env:Env,session:Session) {
   const data=[
     ['Nomor','Tanggal','Nama','Telepon','Status','Pembayaran','Metode','Subtotal','Diskon promo','Diskon poin','Poin ditukar','Ongkir','Pajak','Pajak termasuk harga','Biaya layanan','Total'],
     ...rows.map(r=>{
-      const c=JSON.parse(r.customer_json);
-      return [r.number,r.created_at,c.name,c.phone,r.status,r.payment_status,r.payment_method,
+      const c=safeJsonParse<{name?:string;phone?:string}>(r.customer_json,{name:'',phone:''});
+      return [r.number,r.created_at,c.name||'',c.phone||'',r.status,r.payment_status,r.payment_method,
         r.subtotal,r.discount-(r.points_discount||0),r.points_discount||0,r.points_redeemed||0,
         r.shipping_base_fee??r.shipping_fee,r.tax_amount||0,r.tax_included?'Ya':'Tidak',r.service_fee||0,r.total];
     }),

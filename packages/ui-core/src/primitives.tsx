@@ -3,6 +3,7 @@
 import {
   forwardRef,
   useId,
+  useMemo,
   type ButtonHTMLAttributes,
   type ComponentPropsWithoutRef,
   type CSSProperties,
@@ -253,6 +254,10 @@ export function Select({
   triggerClassName,
   contentClassName,
 }: SimpleSelectProps) {
+  const items = useMemo(
+    () => options.map((o) => ({ value: o.value, label: o.label, disabled: o.disabled })),
+    [options],
+  );
   return (
     <UiSelectRoot
       value={value}
@@ -260,7 +265,7 @@ export function Select({
       onValueChange={(next) => {
         if (typeof next === 'string') onValueChange?.(next);
       }}
-      items={options.map((o) => ({ value: o.value, label: o.label, disabled: o.disabled }))}
+      items={items}
       placeholder={placeholder}
       disabled={disabled}
       name={name}
@@ -320,7 +325,7 @@ export function RadioItem({
     <UiRadio
       className={mergeClassName('tl-radio', className)}
       data-value={props.value}
-      render={render ?? <button value={props.value} />}
+      render={render ?? <button type="button" value={props.value} />}
       {...props}
     >
       <UiRadioIndicator className="tl-radio-indicator" />
@@ -494,6 +499,7 @@ export interface DrawerProps {
   side?: 'bottom' | 'right' | 'left' | 'top';
   title?: string;
   description?: string;
+  'aria-label'?: string;
   children: ReactNode;
   footer?: ReactNode;
   className?: string;
@@ -507,6 +513,7 @@ export function Drawer({
   side = 'bottom',
   title,
   description,
+  'aria-label': ariaLabel,
   children,
   footer,
   className,
@@ -518,9 +525,17 @@ export function Drawer({
       <DrawerBackdrop />
       <DrawerContent className={className}>
         {showHandle && <DrawerHandle />}
-        {title && (
+        {title ? (
           <header className="tl-drawer-header">
             <DrawerTitle>{title}</DrawerTitle>
+            {description && <DrawerDescription>{description}</DrawerDescription>}
+            <UiDrawerClose className="tl-drawer-close" aria-label={closeLabel}>
+              ×
+            </UiDrawerClose>
+          </header>
+        ) : (
+          <header className="tl-drawer-header tl-drawer-header-untitled">
+            <DrawerTitle className="tl-sr-only">{ariaLabel || 'Panel'}</DrawerTitle>
             {description && <DrawerDescription>{description}</DrawerDescription>}
             <UiDrawerClose className="tl-drawer-close" aria-label={closeLabel}>
               ×

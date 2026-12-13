@@ -1,4 +1,4 @@
-import type { Bootstrap, CartLine, Coupon, CreateOrderInput, Order, Product, Quote, QuoteInput, StaffSnapshot, StoreConfig } from '../shared/contracts';
+import type { Bootstrap, CartLine, Coupon, CreateOrderInput, Order, Product, Quote, QuoteInput, Review, StaffSnapshot, StoreConfig } from '../shared/contracts';
 import { errorText } from './language';
 
 export class ApiError extends Error {
@@ -6,18 +6,20 @@ export class ApiError extends Error {
 }
 
 export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`/api${path}`, { credentials: 'same-origin', ...init, headers: { 'Content-Type': 'application/json', ...init.headers } });
+  const timeoutSignal = AbortSignal.timeout(10_000);
+  const signal = init.signal && 'any' in AbortSignal ? AbortSignal.any([init.signal, timeoutSignal]) : init.signal || timeoutSignal;
+  const response = await fetch(`/api${path}`, { credentials: 'same-origin', ...init, signal, headers: { 'Content-Type': 'application/json', ...init.headers } });
   const body = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(body?.error?.message || 'Permintaan belum berhasil. Coba lagi.', body?.error?.code || 'REQUEST_FAILED', response.status);
   return body as T;
 }
-const send = <T>(path: string, data: unknown, method = 'POST') => request<T>(path, { method, body: JSON.stringify(data) });
+const send = <T>(path: string, data: unknown, method = 'POST', signal?: AbortSignal) => request<T>(path, { method, body: JSON.stringify(data), signal });
 export interface StaffOrderPage { orders: Order[]; total: number; hasMore: boolean; limit: number; offset: number }
 export const api = {
   bootstrap: () => request<Bootstrap>('/bootstrap'),
   configure: (data: { level?: string; preset?: string }) => send<Bootstrap>('/demo/config', data),
   resetDemo: () => send<Bootstrap>('/session/demo', { reset: true }),
-  quote: (data: QuoteInput) => send<Quote>('/quote', data),
+  quote: (data: QuoteInput, signal?: AbortSignal) => send<Quote>('/quote', data, 'POST', signal),
   order: (data: CreateOrderInput) => send<Order>('/orders', data),
   orderAttempt: (key: string) => request<{ order: Order | null }>(`/orders/attempt/${encodeURIComponent(key)}`),
   orders: () => request<{ orders: Order[] }>('/orders/my'),
@@ -41,6 +43,6 @@ export const api = {
   coupon: (coupon: Partial<Coupon>) => send<unknown>('/staff/coupons', coupon),
   settings: (config: Partial<StoreConfig>) => send<unknown>('/staff/settings', config, 'PUT'),
   wishlist: (productId: string) => send<{ wishlist: string[] }>('/wishlist', { productId }),
-  review: (data: { productId: string; orderId: string; rating: number; comment: string }) => send<unknown>('/reviews', data),
+  review: (data: { productId: string; orderId: string; rating: number; comment: string }) => send<{ review: Review }>('/reviews', data),
 };
 export type { CartLine };

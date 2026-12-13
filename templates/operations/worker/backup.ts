@@ -32,11 +32,13 @@ export async function signBackup(backup:unknown,secret:string) {
 }
 export async function verifyBackup(text:string,secret:string) {
  check(encoder.encode(text).byteLength<=BACKUP_MAX_BYTES,'BACKUP_TOO_LARGE','Backup exceeds restore body limit');
- const envelope=JSON.parse(text);
- check(envelope&&typeof envelope.signature==='string'&&/^[a-f0-9]{64}$/.test(envelope.signature),'BACKUP_SIGNATURE','Invalid signed envelope');
- const signature=Uint8Array.from(envelope.signature.match(/../g) as string[],v=>parseInt(v,16));
- check(await crypto.subtle.verify('HMAC',await key(secret),signature,encoder.encode(canonical(envelope.backup))),'BACKUP_SIGNATURE','Backup integrity check failed');
- return envelope.backup;
+ let envelope:unknown;
+ try { envelope=JSON.parse(text); } catch { check(false,'BACKUP_SIGNATURE','Invalid signed envelope'); }
+ check(envelope&&typeof envelope==='object'&&typeof (envelope as Record<string,unknown>).signature==='string'&&/^[a-f0-9]{64}$/.test(String((envelope as Record<string,unknown>).signature)),'BACKUP_SIGNATURE','Invalid signed envelope');
+ const envObj=envelope as {backup:unknown;signature:string};
+ const signature=Uint8Array.from(envObj.signature.match(/../g) as string[],v=>parseInt(v,16));
+ check(await crypto.subtle.verify('HMAC',await key(secret),signature,encoder.encode(canonical(envObj.backup))),'BACKUP_SIGNATURE','Backup integrity check failed');
+ return envObj.backup;
 }
 /** No cleanup until a complete signed envelope has been written and read back. */
 export async function writeBackup(policy:ReturnType<typeof backupPolicy>,backup:{createdAt:string;state:{revision:number}},now:string) {

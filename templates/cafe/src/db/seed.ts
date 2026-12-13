@@ -73,8 +73,9 @@ export async function ensureSeeded(): Promise<void> {
   if (seedingPromise) {
     return seedingPromise;
   }
-  seedingPromise = seedIfNeeded().finally(() => {
+  seedingPromise = seedIfNeeded().catch((error) => {
     seedingPromise = null;
+    throw error;
   });
   return seedingPromise;
 }
@@ -1691,5 +1692,6 @@ export async function resetDemoData(options: { level?: DemoSeedLevel; empty?: bo
     for (const table of tablesToReset) await tx.delete(table);
     await seedDemoData(tx, level);
   });
+  seedingPromise = Promise.resolve();
   return { ok: true };
 }

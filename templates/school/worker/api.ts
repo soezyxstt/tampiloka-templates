@@ -54,10 +54,17 @@ function mediaStorage(env: Env) {
 }
 function storageLimit(error: unknown) {
     for (let cause = error; cause instanceof Error; cause = cause.cause) {
-        if ('code' in cause && cause.code === 'SQLITE_FULL') return true;
+        if ('code' in cause && (cause.code === 'SQLITE_FULL' || cause.code === '53100' || cause.code === '53200' || cause.code === '53300')) return true;
         if ('status' in cause && (cause.status === 429 || cause.status === 507)) return true;
     }
     return false;
+}
+async function providerJson<T>(res: Response, errorCode: string): Promise<T> {
+    try {
+        return await res.json() as T;
+    } catch {
+        throw new DomainError(errorCode, 502);
+    }
 }
 const response = (data: unknown, status = 200, cookies: string[] = []) => { const headers = new Headers({ 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); for (const c of cookies)
     headers.append('Set-Cookie', c); return new Response(JSON.stringify(data), { status, headers }); };
@@ -134,7 +141,7 @@ async function context(request: Request, env: Env) {
             actor = session ? state.users.find(x => x.id === session.user_id && !x.disabled) ?? null : null;
         }
     }
-    return { store, config, preset, cookies, ctx: { actor, level, demo, now: new Date().toISOString(), id: crypto.randomUUID() } satisfies Context };
+    return { store, state, config, preset, cookies, ctx: { actor, level, demo, now: new Date().toISOString(), id: crypto.randomUUID() } satisfies Context };
 }
 async function session(env: Env, request: Request, id: string) { const token = random(); await env.DB.prepare('INSERT INTO school_sessions(token_hash,namespace,user_id,expires_at) VALUES(?,?,?,?)').bind(await digest(token), 'production', id, Date.now() + 43200000).run(); return setCookie(request, 'school_session', token, 43200); }
 const midtransBase = (env: Env) => env.MIDTRANS_ENVIRONMENT === 'production' ? 'https://api.midtrans.com' : 'https://api.sandbox.midtrans.com';
@@ -159,7 +166,7 @@ async function callback(request: Request, env: Env) {
     check(route?.namespace === 'production', 'not_found', 404);
     const res = await fetch(`${midtransBase(env)}/v2/${encodeURIComponent(order)}/status`, { headers: { Authorization: `Basic ${btoa(env.MIDTRANS_SERVER_KEY + ':')}` }, signal: AbortSignal.timeout(15000) });
     check(res.ok, 'provider_unavailable', 502);
-    const canonical = await res.json() as Record<string, string>;
+    const canonical = await providerJson<Record<string, string>>(res, 'provider_unavailable');
     check(canonical.order_id === order && /^\d+(\.00)?$/.test(canonical.gross_amount) && (!canonical.currency || canonical.currency === 'IDR'), 'invalid_payment');
     const amount = Number(canonical.gross_amount);
     integer(amount);
@@ -171,23 +178,40 @@ async function callback(request: Request, env: Env) {
 async function sendOutbox(store: Store, env: Env, state: SchoolState): Promise<number> {
     if (env.DEMO_MODE === 'true' || !env.NOTIFICATION_URL?.startsWith('https://') || !env.NOTIFICATION_SECRET || !state.modules.notifications)
         return 0;
+    const outcomes = new Map<string, boolean>();
     let sent = 0;
-    for (const n of state.outbox.filter(x => x.status !== 'sent' && x.attempts < 5).slice(0, 10)) {
-        const e = state.enrollments.find(x => x.id === n.enrollmentId)!;
-        const users = state.users.filter(x => x.studentIds.includes(e.studentId));
-        const payload = JSON.stringify({ id: n.id, event: n.event, enrollmentId: e.id, recipients: users.map(x => x.email) });
-        let ok = false;
-        try {
-            const res = await fetch(env.NOTIFICATION_URL!, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': n.id, 'X-School-Signature': await hmac(env.NOTIFICATION_SECRET, payload) }, body: payload, signal: AbortSignal.timeout(10000) });
-            ok = res.ok;
+    try {
+        for (const n of state.outbox.filter(x => x.status !== 'sent' && x.attempts < 5).slice(0, 10)) {
+            const e = state.enrollments.find(x => x.id === n.enrollmentId);
+            if (!e) {
+                outcomes.set(n.id, false);
+                continue;
+            }
+            const users = state.users.filter(x => x.studentIds.includes(e.studentId));
+            const payload = JSON.stringify({ id: n.id, event: n.event, enrollmentId: e.id, recipients: users.map(x => x.email) });
+            let ok = false;
+            try {
+                const res = await fetch(env.NOTIFICATION_URL!, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': n.id, 'X-School-Signature': await hmac(env.NOTIFICATION_SECRET, payload) }, body: payload, signal: AbortSignal.timeout(10000) });
+                ok = res.ok;
+            }
+            catch { /* Keep in outbox for retry. */ }
+            outcomes.set(n.id, ok);
+            if (ok)
+                sent++;
         }
-        catch { /* Keep in outbox for retry. */ }
-        await store.mutate(s => { const item = s.outbox.find(x => x.id === n.id)!; if (item.status !== 'sent') {
-            item.attempts++;
-            item.status = ok ? 'sent' : 'failed';
-        } });
-        if (ok)
-            sent++;
+    }
+    finally {
+        if (outcomes.size > 0) {
+            await store.mutate(s => {
+                for (const [id, ok] of outcomes) {
+                    const item = s.outbox.find(x => x.id === id);
+                    if (item && item.status !== 'sent') {
+                        item.attempts++;
+                        item.status = ok ? 'sent' : 'failed';
+                    }
+                }
+            });
+        }
     }
     return sent;
 }
@@ -206,13 +230,13 @@ export async function handle(request: Request, env: Env, execution?: {
             csrf(request);
         if (path === '/api/health') {
             await env.DB.prepare(`SELECT s.revision, s.data, u.user_id, v.token_hash, l.count, p.order_id
-                FROM school_state s LEFT JOIN school_sessions u ON 0 LEFT JOIN school_visitors v ON 0
-                LEFT JOIN school_limits l ON 0 LEFT JOIN school_payment_routes p ON 0 LIMIT 0`).first();
+                FROM school_state s LEFT JOIN school_sessions u ON 1 = 0 LEFT JOIN school_visitors v ON 1 = 0
+                LEFT JOIN school_limits l ON 1 = 0 LEFT JOIN school_payment_routes p ON 1 = 0 LIMIT 0`).first();
             return response({ ok: true, template: 'school' });
         }
-        const { store, config, preset, cookies, ctx } = await context(request, env);
+        const { store, state, config, preset, cookies, ctx } = await context(request, env);
         if (request.method === 'GET' && path === '/api/bootstrap')
-            return response({ ...snapshot((await store.load()).state, ctx, preset), paymentProvider: config.payment.provider }, 200, cookies);
+            return response({ ...snapshot(state, ctx, preset), paymentProvider: config.payment.provider }, 200, cookies);
         if (path === '/api/auth/logout' && request.method === 'POST') {
             const token = cookie(request, 'school_session');
             if (token)
@@ -225,13 +249,11 @@ export async function handle(request: Request, env: Env, execution?: {
             check(env.AUTH_SECRET && env.AUTH_SECRET.length >= 32, 'credentials_missing', 503);
             const p = await body(request);
             const address = email(p.email), pass = text(p.password, 128);
-            let s = (await store.load()).state;
-            let user = s.users.find(x => x.email === address && !x.disabled);
-            if (!s.users.some(x => x.role === 'admin') && address === env.BOOTSTRAP_ADMIN_EMAIL?.toLowerCase() && env.BOOTSTRAP_ADMIN_PASSWORD && constantEqual(pass, env.BOOTSTRAP_ADMIN_PASSWORD)) {
+            let user = state.users.find(x => x.email === address && !x.disabled);
+            if (!state.users.some(x => x.role === 'admin') && address === env.BOOTSTRAP_ADMIN_EMAIL?.toLowerCase() && env.BOOTSTRAP_ADMIN_PASSWORD && constantEqual(pass, env.BOOTSTRAP_ADMIN_PASSWORD)) {
                 const hash = await passwordHash(pass, env.AUTH_SECRET);
                 const id = `admin-${ctx.id}`;
-                await store.mutate(state => { check(!state.users.some(x => x.role === 'admin'), 'bootstrap_complete', 409); state.users.push({ id, name: 'Administrator', email: address, role: 'admin', studentIds: [], passwordHash: hash }); });
-                user = (await store.load()).state.users.find(x => x.id === id);
+                user = await store.mutate(s => { check(!s.users.some(x => x.role === 'admin'), 'bootstrap_complete', 409); const created: User = { id, name: 'Administrator', email: address, role: 'admin', studentIds: [], passwordHash: hash }; s.users.push(created); return created; });
             }
             check(user?.passwordHash && await passwordMatches(pass, user.passwordHash, env.AUTH_SECRET), 'invalid_credentials', 401);
             return response({ ok: true }, 200, [await session(env, request, user.id)]);
@@ -253,7 +275,7 @@ export async function handle(request: Request, env: Env, execution?: {
         if (path === '/api/auth/password' && request.method === 'POST') {
             check(!ctx.demo && ctx.actor, 'login_required', 401);
             await rateLimit(env.DB, request, 'password', 6);
-            check(env.AUTH_SECRET && ctx.actor.passwordHash, 'credentials_missing', 503);
+            check(env.AUTH_SECRET && env.AUTH_SECRET.length >= 32 && ctx.actor.passwordHash, 'credentials_missing', 503);
             const p = await body(request);
             check(await passwordMatches(text(p.currentPassword, 128), ctx.actor.passwordHash, env.AUTH_SECRET), 'invalid_credentials', 401);
             const hash = await passwordHash(text(p.password, 128), env.AUTH_SECRET);
@@ -266,7 +288,7 @@ export async function handle(request: Request, env: Env, execution?: {
             check(ctx.actor?.role === 'admin', 'forbidden', 403);
             check(!ctx.demo, 'demo_use_roles');
             await rateLimit(env.DB, request, 'invite', 10);
-            check(env.AUTH_SECRET, 'credentials_missing', 503);
+            check(env.AUTH_SECRET && env.AUTH_SECRET.length >= 32, 'credentials_missing', 503);
             const p = await body(request), address = email(p.email), name = text(p.name, 100);
             check(['staff', 'editor', 'tutor', 'guardian', 'student'].includes(String(p.role)), 'invalid_role');
             const hash = await passwordHash(text(p.password, 128), env.AUTH_SECRET);
@@ -280,8 +302,8 @@ export async function handle(request: Request, env: Env, execution?: {
             await rateLimit(env.DB, request, 'command', 120);
             const p = await body(request);
             check(p.action !== 'media.add', 'forbidden', 403);
-            const result = await store.mutate(s => command(s, { ...ctx, actor: ctx.actor ? s.users.find(x => x.id === ctx.actor!.id) ?? null : null }, p as unknown as Command, preset));
-            const updated = (await store.load()).state;
+            let updated!: SchoolState;
+            const result = await store.mutate(s => { const r = command(s, { ...ctx, actor: ctx.actor ? s.users.find(x => x.id === ctx.actor!.id) ?? null : null }, p as unknown as Command, preset); updated = s; return r; });
             if (!ctx.demo && updated.modules.notifications && env.NOTIFICATION_URL && env.NOTIFICATION_SECRET) {
                 const delivery = sendOutbox(store, env, updated).catch(() => 0);
                 if (execution)
@@ -304,11 +326,10 @@ export async function handle(request: Request, env: Env, execution?: {
             check(ctx.actor, 'login_required', 401);
             await rateLimit(env.DB, request, 'payment', 10);
             const p = await body(request);
-            const s = (await store.load()).state;
-            const invoice = s.invoices.find(x => x.id === p.id);
+            const invoice = state.invoices.find(x => x.id === p.id);
             check(invoice && invoice.status === 'unpaid', 'invoice_unavailable', 409);
             check(owns(ctx, invoice.studentId) || isStaff(ctx.actor.role), 'forbidden', 403);
-            let previous = s.payments.find(x => x.invoiceId === invoice.id && x.provider === 'midtrans' && x.status === 'pending');
+            let previous = state.payments.find(x => x.invoiceId === invoice.id && x.provider === 'midtrans' && x.status === 'pending');
             if (previous) {
                 check((previous.startingUntil ?? 0) <= Date.now(), 'payment_start_reconcile', 409);
                 const status = await fetch(`${midtransBase(env)}/v2/${encodeURIComponent(previous.reference)}/status`, { headers: { Authorization: `Basic ${btoa(env.MIDTRANS_SERVER_KEY + ':')}` }, signal: AbortSignal.timeout(15000) });
@@ -318,7 +339,7 @@ export async function handle(request: Request, env: Env, execution?: {
                 }
                 if (status.status !== 404) {
                     check(status.ok, 'payment_start_reconcile', 502);
-                    const canonical = await status.json() as Record<string, string>;
+                    const canonical = await providerJson<Record<string, string>>(status, 'payment_start_reconcile');
                     check(canonical.order_id === previous.reference && /^\d+(\.00)?$/.test(canonical.gross_amount) && Number(canonical.gross_amount) === invoice.totalIdr && (!canonical.currency || canonical.currency === 'IDR'), 'invalid_payment');
                     const normalized = midtransStatus(canonical);
                     const unpaid = await store.mutate(s => { applyPayment(s, { ...ctx, actor: null }, invoice.id, previous!.reference, invoice.totalIdr, 'midtrans', normalized); return s.invoices.find(x => x.id === invoice.id)?.status === 'unpaid'; });
@@ -336,9 +357,7 @@ export async function handle(request: Request, env: Env, execution?: {
             try {
             const res = await fetch(`${host}/snap/v1/transactions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Basic ${btoa(env.MIDTRANS_SERVER_KEY + ':')}` }, body: JSON.stringify({ transaction_details: { order_id: order, gross_amount: invoice.totalIdr }, page_expiry: { duration: 24, unit: 'hours' } }), signal: AbortSignal.timeout(15000) });
             check(res.ok, 'payment_start_reconcile', 502);
-            const data = await res.json() as {
-                redirect_url: string;
-            };
+            const data = await providerJson<{ redirect_url: string }>(res, 'payment_start_reconcile');
             check(typeof data.redirect_url === 'string' && new URL(data.redirect_url).origin === host, 'invalid_provider_url', 502);
             const checkoutExpiresAt = Date.now() + 24 * 60 * 60 * 1000;
             await store.mutate(s => { const pay = s.payments.find(x => x.reference === order); check(pay?.status === 'pending' && s.invoices.find(x => x.id === invoice.id)?.status === 'unpaid', 'payment_start_reconcile', 409); pay.checkoutUrl = data.redirect_url; pay.checkoutExpiresAt = checkoutExpiresAt; });
@@ -365,12 +384,13 @@ export async function handle(request: Request, env: Env, execution?: {
                 check((media as { privateUploads?: boolean }).privateUploads === true, 'storage_not_configured', 503);
             const id = crypto.randomUUID(), key = `${store.namespace}/${id}`;
             const stored = await media.put(key, bytes, { contentType: type });
-            await store.mutate(s => command(s, ctx, { action: 'media.add', key: `media_${id}`, payload: { media: { id, key: stored.key, name: (request.headers.get('X-File-Name') ?? 'resource').replace(/[^\w. -]/g, '').slice(0, 100), type, size: bytes.byteLength, public: publicAsset } } }));
+            const rawName = (request.headers.get('X-File-Name') ?? 'resource').replace(/[^\w. -]/g, '').trim().slice(0, 100);
+            const fileName = rawName && !/^\.+$/.test(rawName) ? rawName : 'resource';
+            await store.mutate(s => command(s, ctx, { action: 'media.add', key: `media_${id}`, payload: { media: { id, key: stored.key, name: fileName, type, size: bytes.byteLength, public: publicAsset } } }));
             return response({ id, url: `/api/media/${id}` }, 201);
         }
         if (path.startsWith('/api/media/') && request.method === 'GET') {
-            const s = (await store.load()).state;
-            const asset = s.media.find(x => x.id === path.split('/').at(-1));
+            const asset = state.media.find(x => x.id === path.split('/').at(-1));
             check(asset && asset.public, 'not_found', 404);
             const media = mediaStorage(env);
             check(media, 'storage_not_configured', 503);
@@ -379,13 +399,12 @@ export async function handle(request: Request, env: Env, execution?: {
             return new Response(Uint8Array.from(file.body).buffer, { headers: { 'Content-Type': asset.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=60' } });
         }
         if (path.startsWith('/api/materials/') && request.method === 'GET') {
-            const s = (await store.load()).state;
-            const m = canDownload(s, ctx, path.split('/').at(-1)!);
+            const m = canDownload(state, ctx, path.split('/').at(-1)!);
             let data: ArrayBuffer | string = m.sampleText ?? '', type = 'text/plain', name = 'learning-notes.txt';
             if (m.assetId) {
                 const media = mediaStorage(env);
                 check(media, 'storage_not_configured', 503);
-                const asset = s.media.find(x => x.id === m.assetId);
+                const asset = state.media.find(x => x.id === m.assetId);
                 check(asset && !asset.public, 'not_found', 404);
                 const file = await media.get(asset.key);
                 check(file, 'not_found', 404);
@@ -393,13 +412,12 @@ export async function handle(request: Request, env: Env, execution?: {
                 type = asset.type;
                 name = asset.name;
             }
-            return new Response(data, { headers: { 'Content-Type': type, 'Content-Disposition': `attachment; filename="${name.replace(/[^\w. -]/g, '')}"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox' } });
+            return new Response(data, { headers: { 'Content-Type': type, 'Content-Disposition': `attachment; filename="${name.replace(/[^\w. -]/g, '') || 'learning-resource'}"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox' } });
         }
         if (path === '/api/notifications/send' && request.method === 'POST') {
             check(isStaff(ctx.actor?.role), 'forbidden', 403);
             need(ctx.level, 'enrollment');
             check(!ctx.demo, 'demo_only', 403);
-            const state = (await store.load()).state;
             check(state.modules.notifications, 'module_disabled', 403);
             check(env.NOTIFICATION_URL?.startsWith('https://') && env.NOTIFICATION_SECRET, 'provider_not_configured', 503);
             return response({ sent: await sendOutbox(store, env, state) });

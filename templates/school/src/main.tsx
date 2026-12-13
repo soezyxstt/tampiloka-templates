@@ -32,23 +32,32 @@ function School() {
     const registrationFields = useRef<Field[]>([]);
     registrationFields.current = s?.registrationFields ?? [];
     const sequence = useRef(0);
+    const refreshing = useRef(false);
+    const lastRefreshAt = useRef(0);
     const keys = useRef(new Map<string, string>());
     const lang = params.get('lang') as Locale;
     const t = (id: string, en: string) => lang === 'id' ? id : en;
     const role = params.get('preview') === 'true' ? 'admin' : params.get('view') === 'staff' ? (params.get('role') ?? 'admin') : params.get('view') ?? 'visitor';
+    const privatePage = isPrivatePage(params);
     const href = (patch: Record<string, string>) => routeHref(params, patch, location.hash);
     const go = (patch: Record<string, string>) => { const url = href(patch); history.pushState(null, '', url); const target = new URL(url, location.origin); setParams(resolveLocation(target.pathname, target.search)); setMessage(''); if (patch.page || patch.view)
         window.scrollTo({ top: 0, behavior: 'instant' }); };
     useEffect(() => { const back = () => { setParams(resolveLocation(location.pathname, location.search)); setMessage(''); }; addEventListener('popstate', back); return () => removeEventListener('popstate', back); }, []);
     useEffect(() => { if (params.get('page') === '__not-found') return; const canonical = href({}); if (canonical !== location.pathname + location.search + location.hash) history.replaceState(null, '', canonical); }, [params]);
     const request = useCallback(async <T,>(path: string, data?: unknown): Promise<T> => { const u = new URL(path, location.origin); u.searchParams.set('preset', params.get('preset')!); u.searchParams.set('level', params.get('level')!); let r: Response; try {
-        r = await fetch(u, { method: data === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-School-Request': '1', 'X-Demo-Role': role }, body: data === undefined ? undefined : JSON.stringify(data) });
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(20000) : undefined;
+        r = await fetch(u, { method: data === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-School-Request': '1', 'X-Demo-Role': role }, body: data === undefined ? undefined : JSON.stringify(data), signal });
     }
     catch {
         throw new Error(errorText('network_error', lang));
-    } const json = await r.json(); if (!r.ok)
+    } let json: { error?: string } & Record<string, unknown>; try {
+        json = await r.json();
+    }
+    catch {
+        throw new Error(errorText(r.ok ? 'internal_error' : 'network_error', lang));
+    } if (!r.ok)
         throw new Error(errorText(json.error ?? 'internal_error', lang, registrationFields.current)); return json as T; }, [params.get('preset'), params.get('level'), role, lang]);
-    const refresh = useCallback(async () => { const id = ++sequence.current; try {
+    const refresh = useCallback(async () => { const id = ++sequence.current; refreshing.current = true; lastRefreshAt.current = Date.now(); try {
         const value = await request<Snapshot>('/api/bootstrap');
         if (sequence.current === id) {
             setS(value);
@@ -60,9 +69,13 @@ function School() {
             setFailed(true);
             setMessage((e as Error).message);
         }
+    } finally {
+        if (sequence.current === id)
+            refreshing.current = false;
     } }, [request]);
-    useEffect(() => { void refresh(); const timer = setInterval(() => { if (document.visibilityState === 'visible')
-        void refresh(); }, 12000); const focus = () => void refresh(); addEventListener('focus', focus); return () => { sequence.current++; clearInterval(timer); removeEventListener('focus', focus); }; }, [refresh]);
+    useEffect(() => { void refresh(); const timer = privatePage ? setInterval(() => { if (document.visibilityState === 'visible' && !refreshing.current)
+        void refresh(); }, 15000) : undefined; const focus = () => { if (!refreshing.current && Date.now() - lastRefreshAt.current >= 5000)
+        void refresh(); }; addEventListener('focus', focus); return () => { sequence.current++; refreshing.current = false; if (timer) clearInterval(timer); removeEventListener('focus', focus); }; }, [refresh, privatePage]);
     useEffect(() => { const root = document.documentElement; root.lang = lang; root.dataset.palette = params.get('theme')!; root.dataset.typography = params.get('typography')!; if (s) {
         const id = params.get('page') === 'program' ? s.programs.find(p => p.id === params.get('program'))?.contentId : params.get('page') === 'story' ? params.get('story') : params.get('page');
         const c = s.content.find(x => x.id === id || x.slug === id);

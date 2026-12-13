@@ -8,5 +8,5 @@ export const layouts: Record<LayoutId, { name: string; description: string }>;
 export const palettes: Record<PaletteId, BrandPalette>;
 export const cardVariants: readonly CardVariant[];
 export const buttonVariants: readonly ButtonVariant[];
-export function resolveAppearance(input?: {layout?: string; palette?: string; card?: string; button?: string}): Appearance;
-export function brandVariables(palette?: PaletteId, overrides?: Partial<BrandPalette>): Record<string,string>;
+export function resolveAppearance(input?: {layout?: string; palette?: string; card?: string; button?: string} | null): Appearance;
+export function brandVariables(palette?: PaletteId, overrides?: Partial<BrandPalette> | null): Record<string,string>;

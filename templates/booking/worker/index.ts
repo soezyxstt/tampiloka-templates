@@ -12,7 +12,9 @@ import {
 import { all, bootstrap, configFor, expire, q, sessionFor } from "./db.ts";
 import {
   body,
+  clientRateLimitId,
   digest,
+  isConflictError,
   rateLimit,
   requireCapability,
   requireStaff,
@@ -132,7 +134,6 @@ async function route(request: Request, env: Env, s: Session, url: URL) {
   const path = url.pathname,
     method = request.method;
   if (path === "/api/bootstrap" && method === "GET") {
-    await expire(env, s);
     return bootstrap(env, s);
   }
   if (path === "/api/staff/login" && method === "POST")
@@ -168,8 +169,7 @@ async function route(request: Request, env: Env, s: Session, url: URL) {
   if (path === "/api/access" && method === "POST") {
     await rateLimit(
       env,
-      "access:" +
-        (await digest(request.headers.get("cf-connecting-ip") || "local")),
+      "access:" + (await digest(clientRateLimitId(request, env, s.principal))),
       10,
       900,
     );
@@ -204,7 +204,7 @@ async function route(request: Request, env: Env, s: Session, url: URL) {
       key = match[2],
       action = match[3];
     if (!action && method === "GET") {
-      await expire(env, s);
+      await expire(env, s, key);
       return bookingDetail(env, s, key, staff);
     }
     if (action === "actions" && method === "POST")
@@ -397,11 +397,7 @@ export async function handleRequest(
       status = error.status;
       code = error.code;
       message = error.message;
-    } else if (
-      /constraint|INVALID_TRANSITION|SQLITE_BUSY|mutation_guards/i.test(
-        String(error),
-      )
-    ) {
+    } else if (isConflictError(error)) {
       status = 409;
       code = "CONFLICT";
       message = "The appointment or schedule changed. Refresh and retry.";

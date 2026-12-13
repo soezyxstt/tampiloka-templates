@@ -26,9 +26,14 @@ function uploadForm(code, annotations, bindings) {
   return body;
 }
 
+const RETRYABLE_HTTP = new Set([429, 502, 503, 504]);
+const GET_RETRY_DELAYS = [150, 350];
+
 export async function request(fetcher, url, init, stage) {
+  const timeout = AbortSignal.timeout(10000);
+  const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   try {
-    return await fetcher(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10000) });
+    return await fetcher(url, { ...init, redirect: 'error', signal });
   } catch {
     throw new Error(`${stage} gagal terhubung atau melebihi waktu tunggu.`);
   }
@@ -45,21 +50,34 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   const workers = account + '/workers';
   const privateSubdomain = { enabled: false, previews_enabled: false };
   const proof = worker && landingWorkerProof(accountId, worker, owner, env);
+  const ownedVersionCache = new Map();
+  let cachedZone = null;
 
   async function call(stage, path, { method = 'GET', json, form, optional = false, missing = null, envelope = false } = {}) {
     const headers = { authorization: `Bearer ${token}` };
     if (json) headers['content-type'] = 'application/json';
-    const response = await request(fetcher, api + path, {
-      method, headers, body: form ?? (json && JSON.stringify(json)),
-    }, stage);
-    const payload = await response.json().catch(() => null);
-    const code = payload?.errors?.[0]?.code;
-    if (optional && code === 10007 && [400, 404].includes(response.status)) return missing;
-    if (!response.ok || payload?.success !== true) {
-      const suffix = Number.isInteger(code) ? `, kode ${code}` : '';
-      throw new Error(`${stage} gagal (HTTP ${response.status}${suffix}).`);
+    const maxAttempts = method === 'GET' ? GET_RETRY_DELAYS.length + 1 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        const base = GET_RETRY_DELAYS[attempt - 1];
+        await delay(base + Math.floor(Math.random() * 50));
+      }
+      const response = await request(fetcher, api + path, {
+        method, headers, body: form ?? (json && JSON.stringify(json)),
+      }, stage);
+      if (method === 'GET' && RETRYABLE_HTTP.has(response.status) && attempt + 1 < maxAttempts) {
+        await response.body?.cancel().catch(() => {});
+        continue;
+      }
+      const payload = await response.json().catch(() => null);
+      const code = payload?.errors?.[0]?.code;
+      if (optional && code === 10007 && [400, 404].includes(response.status)) return missing;
+      if (!response.ok || payload?.success !== true) {
+        const suffix = Number.isInteger(code) ? `, kode ${code}` : '';
+        throw new Error(`${stage} gagal (HTTP ${response.status}${suffix}).`);
+      }
+      return envelope ? payload : payload.result;
     }
-    return envelope ? payload : payload.result;
   }
 
   async function workerRoutes(stage) {
@@ -118,8 +136,10 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   }
 
   async function inspectWorkerDomains() {
-    const route = await inspectDomain();
-    const routes = await call('Periksa cakupan Worker', `${account}/domains?${new URLSearchParams({ service: worker })}`);
+    const [route, routes] = await Promise.all([
+      inspectDomain(),
+      call('Periksa cakupan Worker', `${account}/domains?${new URLSearchParams({ service: worker })}`),
+    ]);
     if (!Array.isArray(routes) || routes.some((item) => !route || item?.id !== route.id || item?.hostname !== domain)) {
       throw new Error('Worker sudah tersambung ke hostname lain atau konfigurasi rute Cloudflare berubah.');
     }
@@ -132,9 +152,13 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   }
 
   async function assertLandingUnrouted() {
-    if (await inspectWorkerDomains()) throw new Error('Worker landing awal sudah memiliki domain kustom.');
-    await assertDnsClear();
-    if ((await workerRoutes('Periksa Workers Routes landing')).some(({ script }) => script === worker)) {
+    const [route, , routes] = await Promise.all([
+      inspectWorkerDomains(),
+      assertDnsClear(),
+      workerRoutes('Periksa Workers Routes landing'),
+    ]);
+    if (route) throw new Error('Worker landing awal sudah memiliki domain kustom.');
+    if (routes.some(({ script }) => script === worker)) {
       throw new Error('Worker landing awal sudah terpasang pada Workers Routes.');
     }
   }
@@ -183,6 +207,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
   }
 
   async function readOwnedVersion(stage, id) {
+    if (ownedVersionCache.has(id)) return ownedVersionCache.get(id);
     const details = await call(stage, `${script}/versions/${id}`);
     const version = ownedVersion(details);
     if (version.id !== id) throw new Error('Cloudflare mengembalikan detail untuk versi Worker yang berbeda.');
@@ -190,6 +215,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       const resource = await readReservedWorker();
       await verifyBootstrap(resource.id, id, details);
     }
+    ownedVersionCache.set(id, version);
     return version;
   }
 
@@ -206,12 +232,26 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     return { ...version, deploymentId: active.id };
   }
 
-  async function findVersions() {
-    const result = await call('Periksa versi Worker', `${script}/versions?per_page=50`);
-    if (!Array.isArray(result?.items) || !result.items.length) {
-      throw new Error('Worker sudah ada tanpa riwayat versi yang dapat diperiksa.');
+  async function findVersions(matcher) {
+    const pageSize = 50;
+    const versions = [];
+    for (let page = 1; ; page++) {
+      const { result, result_info: info } = await call('Periksa versi Worker',
+        `${script}/versions?page=${page}&per_page=${pageSize}`, { envelope: true });
+      const items = result?.items;
+      if (!Array.isArray(items) || (page === 1 && !items.length)) {
+        throw new Error('Worker sudah ada tanpa riwayat versi yang dapat diperiksa.');
+      }
+      for (const item of items) {
+        const owned = ownedVersion(item);
+        if (matcher?.(owned)) return [owned];
+        versions.push(owned);
+      }
+      const totalPages = info?.total_pages ?? result?.result_info?.total_pages;
+      if (totalPages === undefined ? items.length < pageSize : page >= totalPages) break;
+      if (!items.length) break;
     }
-    return result.items.map(ownedVersion);
+    return versions;
   }
 
   async function findWorker() {
@@ -396,14 +436,19 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
     assertCafeBackendRoutesClear,
     assertLandingUnrouted,
     async preflight() {
-      const zone = await call('Periksa zona Cloudflare', `/zones/${zoneId}`);
+      const [zone, route] = await Promise.all([
+        cachedZone ? Promise.resolve(cachedZone) : call('Periksa zona Cloudflare', `/zones/${zoneId}`),
+        inspectWorkerDomains(),
+      ]);
       if (zone?.id !== zoneId || zone.status !== 'active' || zone.account?.id !== accountId ||
           !domain.endsWith('.' + zone.name)) {
         throw new Error(`Domain harus subdomain dari zona Cloudflare aktif milik akun ${label}.`);
       }
-      const route = await inspectWorkerDomains();
-      if (!route) await assertDnsClear();
-      const listed = route ? null : await findWorker();
+      cachedZone = zone;
+      let listed = null;
+      if (!route) {
+        [, listed] = await Promise.all([assertDnsClear(), findWorker()]);
+      }
       const deployed = listed && listed.deployed_on !== null;
       if (listed && !deployed) {
         const reservation = await readReservedWorker();
@@ -453,11 +498,14 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
       if (cafe.workers) await assertCafeBackendRoutesClear(cafe);
     },
     async prepare(build, cafeBinding, cafeEntrypoint, active) {
+      const bootstrappedNow = !active;
       if (!active) active = await bootstrapLanding();
       if (active.bootstrap) {
-        await assertLandingUnrouted();
-        if ((await current())?.deploymentId !== active.deploymentId) {
-          throw new Error('Deployment bootstrap Worker landing berubah sebelum unggah versi.');
+        if (!bootstrappedNow) {
+          await assertLandingUnrouted();
+          if ((await current())?.deploymentId !== active.deploymentId) {
+            throw new Error('Deployment bootstrap Worker landing berubah sebelum unggah versi.');
+          }
         }
         const settings = await call('Periksa akses publik Worker landing', `${script}/subdomain`);
         if (settings?.enabled === false && settings.previews_enabled === true) {
@@ -466,13 +514,14 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
           assertPrivateSubdomain(settings);
         }
       }
-      const versions = await findVersions();
-      const existing = versions.find((version) =>
+      const matchesBuild = (version) =>
         !version.bootstrap && version.digest === build.digest && version.configDigest === (build.configDigest ?? null) &&
         version.backendRelease === (build.backendRelease ?? null) &&
         version.tursoDatabaseName === (build.tursoDatabaseName ?? null) &&
         version.tursoDatabaseGeneration === (build.tursoDatabaseGeneration ?? null) &&
-        !version.missingBackendRelease);
+        !version.missingBackendRelease;
+      const versions = await findVersions(matchesBuild);
+      const existing = versions.find(matchesBuild);
       if (existing) {
         if (!cafeEntrypoint) return { version: existing, active };
         const details = await readOwnedVersion('Periksa binding versi POS', existing.id);
@@ -561,6 +610,7 @@ export function cloudflare({ accountId, zoneId, token, worker, domain, projectId
 export async function smokeLanding(fetcher, origin, projectId, expected, wait = delay) {
   for (const interval of [0, 1000, 2000, 4000, 8000, 16000]) {
     if (interval) await wait(interval);
+    let definitiveError = null;
     try {
       const [health, home, style] = await Promise.all([
         request(fetcher, origin + '/health', {}, 'Health landing'),
@@ -572,9 +622,13 @@ export async function smokeLanding(fetcher, origin, projectId, expected, wait = 
           home.ok && home.headers.get('x-tampiloka-build') === expected &&
           home.headers.get('content-type')?.startsWith('text/html') &&
           style.ok && style.headers.get('content-type')?.startsWith('text/css')) return;
+      if (health.ok && payload?.ok === true && payload.build === expected && payload.projectId !== projectId) {
+        definitiveError = new Error(`Smoke landing gagal di ${origin}: projectId tidak cocok.`);
+      }
     } catch {
       // New routes and certificates can take time to propagate.
     }
+    if (definitiveError) throw definitiveError;
   }
   throw new Error(`Smoke landing gagal di ${origin}.`);
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rmdir } from 'node:fs/promises';
+import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { hostname as osHostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stderr, stdin } from 'node:process';
@@ -22,11 +23,37 @@ function setting(env, name, label = 'staging') {
 
 async function acquireDeployLock(directory) {
   const lock = join(directory, '.tampiloka-deploy.lock');
-  await mkdir(lock).catch((error) => {
-    if (error.code === 'EEXIST') throw new Error('Deploy lokal sedang berjalan atau lock tertinggal dari proses yang berhenti.');
+  try {
+    await mkdir(lock);
+  } catch (error) {
+    if (error.code === 'EEXIST') {
+      let detail = '';
+      try {
+        const meta = JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'));
+        const parts = [
+          meta?.pid != null ? `pid ${meta.pid}` : null,
+          typeof meta?.hostname === 'string' && meta.hostname ? `host ${meta.hostname}` : null,
+          typeof meta?.createdAt === 'string' && meta.createdAt ? `sejak ${meta.createdAt}` : null,
+        ].filter(Boolean);
+        if (parts.length) detail = ` (${parts.join(', ')})`;
+      } catch { /* older or partial lock dir without metadata */ }
+      throw new Error(`Deploy lokal sedang berjalan atau lock tertinggal dari proses yang berhenti${detail}.`);
+    }
     throw error;
-  });
+  }
+  await writeFile(join(lock, 'owner.json'), JSON.stringify({
+    pid: process.pid, hostname: osHostname(), createdAt: new Date().toISOString(),
+  }) + '\n').catch(() => {});
   return lock;
+}
+
+async function releaseDeployLock(lock) {
+  await rm(join(lock, 'owner.json'), { force: true }).catch(() => {});
+  await rmdir(lock).catch((error) => {
+    if (error.code !== 'ENOENT') {
+      stderr.write(`Peringatan: gagal menghapus lock deploy ${lock}: ${error.message}\n`);
+    }
+  });
 }
 
 async function selectDomain(options, resolved, slug) {
@@ -109,23 +136,34 @@ async function coreState(fetcher, plan, { token, key }, { site, outletId } = {})
 async function smokeCafe(fetcher, base, plan, outletId, { configDigest, release } = {}) {
   const response = await request(fetcher, base + '/api/v1/deployment', {}, 'Readiness backend Cafe');
   const status = await response.json().catch(() => null);
-  if (!response.ok || status?.ready !== true || status.projectId !== plan.projectId ||
-      status.issuer !== plan.issuer || status.organizationId !== plan.organizationId ||
-      status.serviceId !== plan.serviceId || status.outletId !== outletId ||
-      status.tenantSlug !== plan.slug || status.outletSlug !== plan.primaryOutletSlug ||
-      status.databaseTenantId !== `tenant_${plan.slug}` ||
-      status.databaseOutletId !== `outlet_${plan.primaryOutletSlug}` ||
-      !/^[a-f0-9]{64}$/.test(status.configDigest) ||
-      (configDigest && status.configDigest !== configDigest) ||
-      (release ? status.buildRelease !== release :
-        Boolean(status.buildRelease || response.headers.get('x-tampiloka-cafe-release')))) {
-    throw new Error('Backend POS belum siap atau konfigurasi dan binding tenant, outlet, layanan, atau Identity tidak cocok.');
+  const ready = response.ok && status?.ready === true;
+  const releaseMatches = release
+    ? status?.buildRelease === release
+    : !status?.buildRelease && !response.headers.get('x-tampiloka-cafe-release');
+  const bindingMatches = ready &&
+    status.projectId === plan.projectId &&
+    status.issuer === plan.issuer &&
+    status.organizationId === plan.organizationId &&
+    status.serviceId === plan.serviceId &&
+    status.outletId === outletId &&
+    status.tenantSlug === plan.slug &&
+    status.outletSlug === plan.primaryOutletSlug &&
+    status.databaseTenantId === `tenant_${plan.slug}` &&
+    status.databaseOutletId === `outlet_${plan.primaryOutletSlug}` &&
+    /^[a-f0-9]{64}$/.test(status.configDigest) &&
+    (!configDigest || status.configDigest === configDigest);
+  if (!ready || !bindingMatches || !releaseMatches) {
+    const error = new Error('Backend POS belum siap atau konfigurasi dan binding tenant, outlet, layanan, atau Identity tidak cocok.');
+    if (ready && releaseMatches && !bindingMatches) error.definitive = true;
+    throw error;
   }
   const snapshot = base + '/api/v1/snapshot?' + new URLSearchParams({ outlet: plan.primaryOutletSlug });
   const staff = await request(fetcher, snapshot + '&surface=staff', {}, 'Proteksi snapshot staf Cafe');
   const gate = await staff.json().catch(() => null);
   if (staff.status !== 401 || gate?.error?.code !== 'AUTH_TOKEN_REQUIRED') {
-    throw new Error('Backend POS harus menolak snapshot staf tanpa token Identity.');
+    const error = new Error('Backend POS harus menolak snapshot staf tanpa token Identity.');
+    if (staff.status < 500) error.definitive = true;
+    throw error;
   }
   return status;
 }
@@ -135,7 +173,8 @@ async function waitForCafeRelease(fetcher, base, plan, outletId, expected, wait 
     if (interval) await wait(interval);
     try {
       return await smokeCafe(fetcher, base, plan, outletId, expected);
-    } catch {
+    } catch (error) {
+      if (error?.definitive) throw error;
       // Cloudflare may still be provisioning or starting the selected backend.
     }
   }
@@ -353,7 +392,7 @@ export async function deployLanding(options, {
       const database = await adoptTurso(target, plan, identity.outletId, evidence, providerEnv, { fetcher, run: infisical });
       return { ...plan, outletId: identity.outletId, ...database };
     } finally {
-      await rmdir(lock);
+      await releaseDeployLock(lock);
     }
   }
   if (options.preflight) {
@@ -580,7 +619,7 @@ export async function deployLanding(options, {
       throw new Error(error.message + recovery + status + cleanup + routing, { cause: error });
     }
   } finally {
-    await rmdir(lock);
+    await releaseDeployLock(lock);
   }
 }
 

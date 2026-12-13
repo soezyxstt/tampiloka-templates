@@ -40,6 +40,8 @@ export interface Env {
   MIDTRANS_ENVIRONMENT?: "sandbox" | "production";
   NOTIFICATION_API_KEY?: string;
   NOTIFICATION_FROM?: string;
+  TRUST_CF_HEADERS?: string;
+  TRUST_PROXY_HEADERS?: string;
   BOOKING_CONFIG?: Partial<BusinessSettings>;
   NOW?: () => number;
 }

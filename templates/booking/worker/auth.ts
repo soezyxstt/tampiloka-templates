@@ -1,6 +1,12 @@
 import { choice, fail, object, text } from "../src/domain/validation.ts";
 import { cookie, q } from "./db.ts";
-import { digest, equal, random, rateLimit } from "./security.ts";
+import {
+  clientRateLimitId,
+  digest,
+  equal,
+  random,
+  rateLimit,
+} from "./security.ts";
 import { now, type Env, type Session } from "./types.ts";
 
 /** Replace this adapter with your identity provider when individual staff accounts are required. */
@@ -38,8 +44,7 @@ export async function login(
     role = choice(v.role, ["owner", "operations", "viewer"] as const, "Role");
   await rateLimit(
     env,
-    "login:" +
-      (await digest(request.headers.get("cf-connecting-ip") || "local")),
+    "login:" + (await digest(clientRateLimitId(request, env, s.principal))),
     10,
     900,
   );

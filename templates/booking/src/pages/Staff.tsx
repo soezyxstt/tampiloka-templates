@@ -327,30 +327,38 @@ function BookingOperations({
       () => localTime(Date.now(), snapshot.config.timezone).date,
     ),
     [search, setSearch] = useState(""),
+    [debouncedSearch, setDebouncedSearch] = useState(""),
     [status, setStatus] = useState("all"),
     [fromDate, setFromDate] = useState(""),
     [toDate, setToDate] = useState(""),
     [offset, setOffset] = useState(0),
     [list, setList] = useState<BookingPage | null>(null),
     [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    if (!search) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
   const dayOfWeek = new Date(`${date}T12:00:00Z`).getUTCDay(),
     monday = dayShift(date, -((dayOfWeek + 6) % 7)),
-    days = Array.from({ length: 7 }, (_, i) => dayShift(monday, i));
+    days = useMemo(
+      () => Array.from({ length: 7 }, (_, i) => dayShift(monday, i)),
+      [monday],
+    );
   const query = new URLSearchParams({
     limit: page === "calendar" ? "100" : "25",
     offset: String(page === "calendar" ? 0 : offset),
-    q: search,
+    q: debouncedSearch,
     status,
   });
   if (page === "calendar") {
-    query.set(
-      "from",
-      String(utcCandidates(monday, snapshot.config.timezone)[0]),
-    );
-    query.set(
-      "to",
-      String(utcCandidates(dayShift(monday, 7), snapshot.config.timezone)[0]),
-    );
+    const startBound = Date.parse(`${monday}T00:00:00Z`);
+    const endBound = Date.parse(`${dayShift(monday, 7)}T00:00:00Z`);
+    query.set("from", String(Math.max(0, startBound - 14 * 3600000)));
+    query.set("to", String(endBound + 14 * 3600000));
   }
   if (page !== "calendar") {
     if (fromDate)
@@ -384,8 +392,36 @@ function BookingOperations({
   useEffect(() => {
     setOffset(0);
     setSearch("");
+    setDebouncedSearch("");
     setStatus("all");
   }, [page, snapshot.config.preset]);
+  const dayFormatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat(route.lang === "id" ? "id-ID" : "en-GB", {
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+        timeZone: "UTC",
+      }),
+    [route.lang],
+  );
+  const calendarGroups = useMemo(() => {
+    const groups = new Map<string, { booking: Booking; label: string }[]>();
+    if (!list || page !== "calendar") return groups;
+    for (const b of list.bookings) {
+      const local = localTime(b.startsAt, b.timezone);
+      let bucket = groups.get(local.date);
+      if (!bucket) {
+        bucket = [];
+        groups.set(local.date, bucket);
+      }
+      bucket.push({ booking: b, label: local.label });
+    }
+    for (const bucket of groups.values()) {
+      bucket.sort((a, b) => a.booking.startsAt - b.booking.startsAt);
+    }
+    return groups;
+  }, [list, page]);
   const metrics = snapshot.metrics,
     payments = page === "payments",
     calendar = page === "calendar";
@@ -564,34 +600,22 @@ function BookingOperations({
         <>
           <div className="b-week-calendar">
             {days.map((day) => {
-              const entries = list.bookings
-                .filter((b) => localTime(b.startsAt, b.timezone).date === day)
-                .sort((a, b) => a.startsAt - b.startsAt);
+              const entries = calendarGroups.get(day) ?? [];
               return (
                 <section
                   key={day}
                   className={day === date ? "is-selected" : ""}
                 >
-                  <h2>
-                    {new Intl.DateTimeFormat(
-                      route.lang === "id" ? "id-ID" : "en-GB",
-                      {
-                        weekday: "short",
-                        day: "numeric",
-                        month: "short",
-                        timeZone: "UTC",
-                      },
-                    ).format(new Date(day + "T12:00:00Z"))}
-                  </h2>
+                  <h2>{dayFormatter.format(new Date(day + "T12:00:00Z"))}</h2>
                   <div>
-                    {entries.map((b) => (
+                    {entries.map(({ booking: b, label }) => (
                       <button
                         type="button"
                         key={b.id}
                         className={`b-calendar-event b-event-${b.status}`}
                         onClick={() => navigate({ booking: b.id })}
                       >
-                        <time>{localTime(b.startsAt, b.timezone).label}</time>
+                        <time>{label}</time>
                         <strong>{b.customer.name}</strong>
                         <span>{b.item.name[route.lang]}</span>
                         <Status value={b.status} />

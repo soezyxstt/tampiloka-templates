@@ -7,13 +7,17 @@
       "types": "./index.d.ts",
       "default": "./index.mjs"
     },
-    "./turso": "./turso.mjs"
+    "./turso": {
+      "types": "./turso.d.ts",
+      "default": "./turso.mjs"
+    }
   },
   "files": [
     "index.mjs",
     "index.d.ts",
     "README.md",
-    "turso.mjs"
+    "turso.mjs",
+    "turso.d.ts"
   ],
   "dependencies": {
     "@aws-sdk/client-s3": "^3.900.0",

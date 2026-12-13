@@ -21,7 +21,13 @@ import {
   expire,
   q,
 } from "../db.ts";
-import { digest, requireCapability, requireStaff, uid } from "../security.ts";
+import {
+  digest,
+  isConflictError,
+  requireCapability,
+  requireStaff,
+  uid,
+} from "../security.ts";
 import type {
   BookingRow,
   Env,
@@ -76,7 +82,7 @@ export async function startPayment(
   bookingId: string,
 ): Promise<Booking> {
   await gate(env, s);
-  await expire(env, s);
+  await expire(env, s, bookingId);
   const row = await rawBooking(env, s, bookingId);
   if (
     row.status !== "awaiting_payment" ||
@@ -118,7 +124,7 @@ export async function startPayment(
         ),
       ]);
     } catch (error) {
-      if (!/constraint/i.test(String(error))) throw error;
+      if (!isConflictError(error)) throw error;
     }
     payment = await q(
       env,
@@ -175,7 +181,6 @@ export async function applyStatus(
   value: ProviderStatus,
   demo = false,
 ) {
-  await expire(env);
   const eventKey = await digest(canonical({ paymentId, ...value }));
   for (let attempt = 0; attempt < 4; attempt++) {
     if (
@@ -202,13 +207,16 @@ export async function applyStatus(
       role: "owner",
       demo,
     };
+    await expire(env, s, p.booking_id);
     const row = await rawBooking(env, s, p.booking_id, true);
     let statements: Statement[] = [];
     const paid = ["paid", "refund_pending", "refunded"].includes(p.status);
     if (value.state === "paid" && !paid) {
-      const received = row.paid_amount + p.amount,
+      const rawReceived = row.paid_amount + p.amount,
         late = terminal(row.status),
-        eligible = row.refund_eligible + (late ? p.amount : 0);
+        overpayment = late ? 0 : Math.max(0, rawReceived - row.total),
+        received = late ? rawReceived : Math.min(row.total, rawReceived),
+        eligible = row.refund_eligible + (late ? p.amount : overpayment);
       const status =
         row.status === "awaiting_payment" ? "confirmed" : row.status;
       statements = [
@@ -229,7 +237,11 @@ export async function applyStatus(
             status,
             expires_at: status === "confirmed" ? null : row.expires_at,
           },
-          late ? "late_payment_refund_due" : "payment_verified",
+          late
+            ? "late_payment_refund_due"
+            : overpayment > 0
+              ? "overpayment_refund_due"
+              : "payment_verified",
           demo ? "Demo simulation. No real money moved." : "",
         ),
         ...issueTicket(
@@ -246,31 +258,41 @@ export async function applyStatus(
     ) {
       if (value.refundedAmount > p.amount)
         fail(409, "REFUND_MISMATCH", "Provider refund exceeds this payment.");
-      const refund = await q(
+      const priorConfirmed = await q(
         env,
-        "SELECT * FROM refunds WHERE payment_id=?",
+        "SELECT COALESCE(SUM(amount),0) AS total FROM refunds WHERE payment_id=? AND status='confirmed'",
         p.id,
-      ).first<{ id: string; amount: number; status: string }>();
-      if (!refund || refund.status !== "confirmed") {
-        if (refund && refund.amount !== value.refundedAmount)
-          fail(
-            409,
-            "REFUND_MISMATCH",
-            "Provider refund differs from the requested refund.",
-          );
+      ).first<{ total: number }>();
+      const alreadyRefunded = Number(priorConfirmed?.total || 0);
+      const delta = value.refundedAmount - alreadyRefunded;
+      if (delta > 0) {
         if (!paid)
           fail(
             409,
             "REFUND_BEFORE_PAYMENT",
             "Reconcile the original payment before its refund.",
           );
-        const returned = row.refunded_amount + value.refundedAmount,
-          eligible = Math.max(0, row.refund_eligible - value.refundedAmount);
+        const refund = await q(
+          env,
+          "SELECT * FROM refunds WHERE payment_id=? AND status IN('requested','pending')",
+          p.id,
+        ).first<{ id: string; amount: number; status: string }>();
+        if (refund && delta > refund.amount)
+          fail(
+            409,
+            "REFUND_MISMATCH",
+            "Provider refund differs from the requested refund.",
+          );
+        const returned = Math.min(
+            row.paid_amount,
+            row.refunded_amount + delta,
+          ),
+          eligible = Math.max(0, row.refund_eligible - delta);
         statements = [
           ...paymentMutation(
             env,
             p,
-            value.refundedAmount === p.amount ? "refunded" : "paid",
+            value.refundedAmount >= p.amount ? "refunded" : "paid",
           ),
           ...mutation(
             env,
@@ -292,7 +314,8 @@ export async function applyStatus(
           refund
             ? q(
                 env,
-                "UPDATE refunds SET status='confirmed' WHERE id=?",
+                "UPDATE refunds SET amount=?,status='confirmed' WHERE id=?",
+                delta,
                 refund.id,
               )
             : q(
@@ -302,8 +325,8 @@ export async function applyStatus(
                 s.scope,
                 p.id,
                 row.id,
-                value.refundedAmount,
-                `provider-${p.id}`,
+                delta,
+                `provider-${p.id}-${value.refundedAmount}`,
                 now(env),
               ),
         ];
@@ -355,7 +378,7 @@ export async function applyStatus(
       ]);
       return { ok: true, duplicate: false };
     } catch (error) {
-      if (!/constraint|SQLITE_BUSY/i.test(String(error))) throw error;
+      if (!isConflictError(error)) throw error;
       if (attempt === 3)
         fail(
           409,
@@ -526,9 +549,17 @@ export async function refundPayment(
     s.scope,
     bookingId,
   )) {
+    const priorConfirmed = await q(
+      env,
+      "SELECT COALESCE(SUM(amount),0) AS total FROM refunds WHERE payment_id=? AND status='confirmed'",
+      p.id,
+    ).first<{ total: number }>();
+    const alreadyRefunded = Number(priorConfirmed?.total || 0);
+    const refundableOnPayment = p.amount - alreadyRefunded;
+    if (refundableOnPayment <= 0) continue;
     let refund = await q(
       env,
-      "SELECT * FROM refunds WHERE payment_id=?",
+      "SELECT * FROM refunds WHERE payment_id=? AND status IN('requested','pending')",
       p.id,
     ).first<{
       id: string;
@@ -536,10 +567,9 @@ export async function refundPayment(
       reference: string;
       status: string;
     }>();
-    if (refund?.status === "confirmed") continue;
     if (!refund) {
       if (remaining <= 0) break;
-      const amount = Math.min(remaining, p.amount),
+      const amount = Math.min(remaining, refundableOnPayment),
         key = uid("rf_");
       if (p.provider === "location" && !s.demo && !manualReference)
         fail(
@@ -573,7 +603,7 @@ export async function refundPayment(
           amount: p.amount,
           transactionId: p.id,
           state: "refunded",
-          refundedAmount: refund.amount,
+          refundedAmount: alreadyRefunded + refund.amount,
           refundConfirmed: true,
         },
         s.demo,

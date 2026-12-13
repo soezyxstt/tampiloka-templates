@@ -20,11 +20,16 @@ import {
   text,
   timestamp,
 } from "../../src/domain/validation.ts";
-import { scheduleContains, TICK } from "../../src/domain/time.ts";
+import {
+  buildZoneTimeline,
+  scheduleContains,
+  TICK,
+} from "../../src/domain/time.ts";
 import {
   all,
   bootstrap,
   bumpRevision,
+  clearSessionCache,
   configFor,
   q,
   scopeRow,
@@ -53,19 +58,28 @@ export async function snapshot(env: Env, s: Session): Promise<StaffSnapshot> {
   const metrics = data.capabilities.booking
     ? await q(
         env,
-        "SELECT COUNT(*) AS appointments,COALESCE(SUM(status='confirmed'),0) AS confirmed,COALESCE(SUM(status IN('pending_confirmation','awaiting_payment','requested')),0) AS pending,COALESCE(SUM(paid_amount),0) AS received,COALESCE(SUM(refunded_amount),0) AS refunded,COALESCE(SUM(refund_eligible),0) AS refundDue FROM bookings WHERE scope=? AND preset=?",
+        'SELECT COUNT(*) AS appointments,COALESCE(SUM(CASE WHEN status=\'confirmed\' THEN 1 ELSE 0 END),0) AS confirmed,COALESCE(SUM(CASE WHEN status IN(\'pending_confirmation\',\'awaiting_payment\',\'requested\') THEN 1 ELSE 0 END),0) AS pending,COALESCE(SUM(paid_amount),0) AS received,COALESCE(SUM(refunded_amount),0) AS refunded,COALESCE(SUM(refund_eligible),0) AS "refundDue" FROM bookings WHERE scope=? AND preset=?',
         s.scope,
         data.config.preset,
       ).first<StaffSnapshot["metrics"]>()
     : null;
-  const totals = metrics || {
-    appointments: 0,
-    confirmed: 0,
-    pending: 0,
-    received: 0,
-    refunded: 0,
-    refundDue: 0,
-  };
+  const totals = metrics
+    ? {
+        appointments: Number(metrics.appointments || 0),
+        confirmed: Number(metrics.confirmed || 0),
+        pending: Number(metrics.pending || 0),
+        received: Number(metrics.received || 0),
+        refunded: Number(metrics.refunded || 0),
+        refundDue: Number(metrics.refundDue || 0),
+      }
+    : {
+        appointments: 0,
+        confirmed: 0,
+        pending: 0,
+        received: 0,
+        refunded: 0,
+        refundDue: 0,
+      };
   if (!data.capabilities.reports) {
     totals.received = 0;
     totals.refunded = 0;
@@ -176,7 +190,22 @@ export async function saveEntity(
         "This template supports up to 300 catalog records per business.",
       );
   }
-  if (kind === "location" || kind === "resource") {
+  if (kind === "service") {
+    const conflict = await q(
+      env,
+      "SELECT booking_id FROM allocations WHERE scope=? AND resource=? AND tick>=? AND unit>=? LIMIT 1",
+      s.scope,
+      unitName,
+      Math.floor(now(env) / TICK),
+      capacity,
+    ).first();
+    if (conflict)
+      fail(
+        409,
+        "RESERVATIONS_EXIST",
+        "The new schedule or capacity conflicts with an existing appointment. Move or cancel it first.",
+      );
+  } else if (kind === "location" || kind === "resource") {
     const target = record as Location | Resource,
       zone =
         kind === "location"
@@ -191,19 +220,31 @@ export async function saveEntity(
       unitName,
       Math.floor(now(env) / TICK),
     );
-    if (
-      allocated.some(
+    let conflict = allocated.some((a) => a.unit >= capacity || !target.active);
+    if (!conflict && allocated.length) {
+      let minTick = allocated[0].tick,
+        maxTick = allocated[0].tick;
+      for (const a of allocated) {
+        if (a.tick < minTick) minTick = a.tick;
+        if (a.tick > maxTick) maxTick = a.tick;
+      }
+      const timeline = buildZoneTimeline(
+        minTick * TICK,
+        (maxTick + 1) * TICK,
+        zone,
+      );
+      conflict = allocated.some(
         (a) =>
-          a.unit >= capacity ||
-          !target.active ||
           !scheduleContains(
             target.schedule,
             a.tick * TICK,
             (a.tick + 1) * TICK,
             zone,
+            timeline,
           ),
-      )
-    )
+      );
+    }
+    if (conflict)
       fail(
         409,
         "RESERVATIONS_EXIST",
@@ -224,7 +265,8 @@ export async function saveEntity(
     ),
     ...statements,
   ]);
-  return { record, revision: (await scopeRow(env, s)).revision };
+  clearSessionCache(s);
+  return { record, revision: (await scopeRow(env, s, true)).revision };
 }
 export async function saveSettings(env: Env, s: Session, value: unknown) {
   requireStaff(s, true, true);
@@ -263,6 +305,7 @@ export async function saveSettings(env: Env, s: Session, value: unknown) {
         ]
       : []),
   ]);
+  clearSessionCache(s);
   return { config: next };
 }
 export async function saveBlackout(env: Env, s: Session, value: unknown) {
@@ -272,8 +315,8 @@ export async function saveBlackout(env: Env, s: Session, value: unknown) {
     revision = integer(raw.revision, "Revision");
   const resourceId = raw.resourceId ? id(raw.resourceId) : "",
     locationId = raw.locationId ? id(raw.locationId) : "";
-  if (!resourceId && !locationId)
-    fail(422, "BLACKOUT_TARGET", "Choose a resource or location.");
+  if ((!resourceId && !locationId) || (resourceId && locationId))
+    fail(422, "BLACKOUT_TARGET", "Choose either a resource or a location.");
   if (
     (resourceId && !data.resources.some((r) => r.id === resourceId)) ||
     (locationId && !data.locations.some((l) => l.id === locationId))
@@ -319,6 +362,7 @@ export async function saveBlackout(env: Env, s: Session, value: unknown) {
       reason,
     ),
   ]);
+  clearSessionCache(s);
   return { id: key };
 }
 export async function deleteBlackout(
@@ -340,6 +384,7 @@ export async function deleteBlackout(
       key,
     ),
   ]);
+  clearSessionCache(s);
   return { ok: true };
 }
 export async function reportCsv(env: Env, s: Session) {

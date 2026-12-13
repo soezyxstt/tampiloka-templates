@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Bootstrap, CartLine, Product } from '../shared/contracts';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { Bootstrap, CartLine, Product, Review } from '../shared/contracts';
 import { api } from './api';
 import { resolveAppearance } from '@tampiloka/theme-engine';
 import { readAppearance, type Appearance } from './appearance';
@@ -8,6 +8,7 @@ export type View = 'shop' | 'checkout' | 'orders' | 'wishlist' | 'staff';
 interface Notice { message: string; kind: 'success' | 'error' }
 interface CommerceState {
   data: Bootstrap | null; loading: boolean; error: string; refresh: () => Promise<void>;
+  setWishlist: (wishlist: string[]) => void; addReview: (review: Review) => void; setBootstrap: (next: Bootstrap) => void;
   cart: CartLine[]; addItem: (variantId: string, quantity: number) => void; setQuantity: (variantId: string, quantity: number) => void; clearCart: () => void;
   cartOpen: boolean; setCartOpen: (open: boolean) => void; product: Product | null; setProduct: (product: Product | null) => void;
   view: View; navigate: (view: View) => void; appearance: Appearance; setAppearance: (value: Appearance) => void;
@@ -92,22 +93,34 @@ export function CommerceProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
   useEffect(() => { try { localStorage.setItem('tampiloka-commerce-cart', JSON.stringify(cart)); } catch { /* The cart remains usable when storage is unavailable. */ } }, [cart]);
 
-  const setProduct = (next: Product | null) => {
+  const setWishlist = useCallback((wishlist: string[]) => {
+    setData(prev => prev ? { ...prev, wishlist } : prev);
+  }, []);
+  const addReview = useCallback((review: Review) => {
+    setData(prev => prev ? { ...prev, reviews: [review, ...prev.reviews.filter(r => r.id !== review.id)] } : prev);
+  }, []);
+  const setBootstrap = useCallback((next: Bootstrap) => {
+    productsRef.current = next.products;
+    setData(next);
+    setError('');
+  }, []);
+  const clearCart = useCallback(() => setCart([]), []);
+  const setProduct = useCallback((next: Product | null) => {
     setProductState(next);
     const url = new URL(location.href);
     if (next) { url.searchParams.set('product', next.slug); history.pushState(null, '', url); }
     else { url.searchParams.delete('product'); history.replaceState(null, '', url); }
-  };
-  const navigate = (next: View) => {
+  }, []);
+  const navigate = useCallback((next: View) => {
     setView(next); setProduct(null); setCartOpen(false);
     location.hash = `/${next}`;
     window.scrollTo({ top: 0, behavior: 'instant' });
-  };
-  const setAppearance = (value: Appearance) => {
+  }, [setProduct]);
+  const setAppearance = useCallback((value: Appearance) => {
     setAppearanceState(value);
     try { localStorage.setItem('tampiloka-commerce-appearance', JSON.stringify(value)); } catch { /* Appearance still applies to this visit. */ }
-  };
-  const addItem = (variantId: string, quantity: number) => {
+  }, []);
+  const addItem = useCallback((variantId: string, quantity: number) => {
     if (!data?.capabilities.cart) return;
     const variant = data.products.flatMap(p => p.variants).find(v => v.id === variantId);
     if (!variant) return;
@@ -117,13 +130,13 @@ export function CommerceProvider({ children }: { children: ReactNode }) {
       queueMicrotask(() => notify('Produk ditambahkan ke keranjang.'));
       return current ? items.map(line => line.variantId === variantId ? { ...line, quantity: line.quantity + quantity } : line) : [...items, { variantId, quantity }];
     });
-  };
-  const setQuantity = (variantId: string, quantity: number) => {
+  }, [data, notify]);
+  const setQuantity = useCallback((variantId: string, quantity: number) => {
     const variant = data?.products.flatMap(p => p.variants).find(v => v.id === variantId);
     if (variant && quantity > variant.stock) { notify('Jumlah melebihi stok yang tersedia.', 'error'); return; }
     setCart(items => quantity <= 0 ? items.filter(line => line.variantId !== variantId) : items.map(line => line.variantId === variantId ? { ...line, quantity } : line));
-  };
-  const configure = async (level: string, preset: string) => {
+  }, [data, notify]);
+  const configure = useCallback(async (level: string, preset: string) => {
     setBusy(true);
     try {
       const next = await api.configure({ level, preset });
@@ -132,8 +145,11 @@ export function CommerceProvider({ children }: { children: ReactNode }) {
       setProduct(null); setCartOpen(false); navigate(view === 'staff' ? 'staff' : 'shop');
     } catch (cause) { notify(cause instanceof Error ? cause.message : 'Pengaturan belum tersimpan.', 'error'); }
     finally { setBusy(false); }
-  };
-  return <Store.Provider value={{ data, loading, error, refresh, cart, addItem, setQuantity, clearCart: () => setCart([]), cartOpen, setCartOpen, product, setProduct, view, navigate, appearance, setAppearance, notice, notify, configure, busy }}>{children}</Store.Provider>;
+  }, [navigate, notify, setProduct, view]);
+  const value = useMemo<CommerceState>(() => ({
+    data, loading, error, refresh, setWishlist, addReview, setBootstrap, cart, addItem, setQuantity, clearCart, cartOpen, setCartOpen, product, setProduct, view, navigate, appearance, setAppearance, notice, notify, configure, busy,
+  }), [data, loading, error, refresh, setWishlist, addReview, setBootstrap, cart, addItem, setQuantity, clearCart, cartOpen, product, setProduct, view, navigate, appearance, setAppearance, notice, notify, configure, busy]);
+  return <Store.Provider value={value}>{children}</Store.Provider>;
 }
 export function useCommerce() { const store = useContext(Store); if (!store) throw new Error('CommerceProvider diperlukan'); return store; }
 

@@ -533,8 +533,12 @@ export function CustomerApp({
     if (!navigator.geolocation) { setCheckoutError(t("Lokasi tidak tersedia di perangkat ini. Minta kode meja kepada staf.", "Location is unavailable on this device. Ask staff for a table code.")); return; }
     navigator.geolocation.getCurrentPosition(async (position) => {
       try {
+        const principalId = activeMemberId || customerPrincipalId;
+        const challengeRes = await onCommand('CREATE_PRESENCE_CHALLENGE', { principalId });
+        const challenge = challengeRes?.result || challengeRes;
         const res = await onCommand('VERIFY_PRESENCE', {
-          principalId: activeMemberId || customerPrincipalId,
+          principalId,
+          nonce: typeof challenge?.nonce === 'string' ? challenge.nonce : undefined,
           lat: position.coords.latitude, lng: position.coords.longitude, accuracyMeters: position.coords.accuracy,
         });
         const check = res?.result || res;

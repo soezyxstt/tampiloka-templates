@@ -11,20 +11,73 @@ const commitHash = /^[0-9a-f]{40}$/;
 const runtimeRevision = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}$/;
 const imageExtension = /\.(?:avif|gif|ico|jpg|jpeg|png|svg|webp)$/i;
 const runtimes = ['Dockerfile', 'start.mjs', 'initialize.mjs', 'postgres.mjs', 'worker.mjs'];
+const STAGE_WRITE_CONCURRENCY = 24;
+const GIT_TIMEOUT_MS = 30_000;
+const BUILD_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_MAX_COLLECT_BYTES = 256 * 1024;
 
-async function run(command, args, { cwd, env = buildEnvironment(), input, collect = false, preserveWhitespace = false, stage }) {
+async function run(command, args, {
+  cwd,
+  env = buildEnvironment(),
+  input,
+  collect = false,
+  preserveWhitespace = false,
+  stage,
+  timeoutMs = BUILD_TIMEOUT_MS,
+  maxOutputBytes = DEFAULT_MAX_COLLECT_BYTES,
+}) {
   return await new Promise((resolve, reject) => {
+    const useGroup = process.platform !== 'win32';
     const child = spawn(command, args, {
-      cwd, env, stdio: [input ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', 'ignore'],
+      cwd,
+      env,
+      detached: useGroup,
+      stdio: [input ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', 'ignore'],
     });
-    let stdout = '';
+    const chunks = [];
+    let stdoutBytes = 0;
+    let truncated = false;
+    let timedOut = false;
+    const killChild = () => {
+      try {
+        if (useGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* process already exited */ }
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, timeoutMs) : null;
     if (collect) child.stdout.on('data', (chunk) => {
-      if (stdout.length < 4096) stdout += chunk.toString();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxOutputBytes) {
+        truncated = true;
+        killChild();
+        return;
+      }
+      chunks.push(buf);
     });
-    child.on('error', () => reject(new Error(`${stage} gagal dijalankan.`)));
+    child.on('error', () => {
+      if (timer) clearTimeout(timer);
+      reject(new Error(`${stage} gagal dijalankan.`));
+    });
     child.on('close', (code) => {
-      if (code === 0) resolve(preserveWhitespace ? stdout : stdout.trim());
-      else reject(new Error(`${stage} gagal (exit ${code ?? 'signal'}).`));
+      if (timer) clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`${stage} melebihi batas waktu (${Math.round(timeoutMs / 1000)} detik).`));
+        return;
+      }
+      if (truncated) {
+        reject(new Error(`${stage} menghasilkan output melebihi batas ${maxOutputBytes} byte.`));
+        return;
+      }
+      if (code === 0) {
+        const stdout = Buffer.concat(chunks).toString('utf8');
+        resolve(preserveWhitespace ? stdout : stdout.trim());
+      } else {
+        reject(new Error(`${stage} gagal (exit ${code ?? 'signal'}).`));
+      }
     });
     if (input) {
       child.stdin.on('error', () => {});
@@ -84,28 +137,37 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
   const selection = options['cafe-ref'] ?? 'HEAD';
   if (selection !== 'HEAD' && !commitHash.test(selection)) throw new Error('--cafe-ref harus SHA commit Git lengkap.');
   const sourceCommit = await run('git', ['-C', source, 'rev-parse', '--verify', selection + '^{commit}'], {
-    stage: 'Periksa revisi sumber Cafe', collect: true,
+    stage: 'Periksa revisi sumber Cafe', collect: true, timeoutMs: GIT_TIMEOUT_MS,
   });
   if (!commitHash.test(sourceCommit)) throw new Error('Git tidak mengembalikan commit sumber Cafe yang valid.');
-  const packageManifest = await run('git', ['-C', source, 'show', sourceCommit + ':package.json'], {
-    stage: 'Baca manifest sumber Cafe', collect: true,
-  });
-  if (JSON.parse(packageManifest).name !== 'tampiloka-cafe') throw new Error('--cafe-source harus menunjuk checkout tampiloka-cafe.');
-  await run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/app/api/v1/deployment/route.ts'], {
-    stage: 'Periksa kontrak kesiapan Cafe pada revisi tersebut',
-  });
-  await run('git', ['-C', source, 'grep', '-q', 'TAMPILOKA_CAFE_BUILD_RELEASE', sourceCommit, '--', 'packages/cafe-core/routes/api/deployment.ts'], {
-    stage: 'Periksa dukungan identitas rilis Cafe pada revisi tersebut',
-  });
+  const gitChecks = [
+    run('git', ['-C', source, 'show', sourceCommit + ':package.json'], {
+      stage: 'Baca manifest sumber Cafe', collect: true, timeoutMs: GIT_TIMEOUT_MS,
+    }),
+    run('git', ['-C', source, 'cat-file', '-e', sourceCommit + ':apps/starter/app/api/v1/deployment/route.ts'], {
+      stage: 'Periksa kontrak kesiapan Cafe pada revisi tersebut', timeoutMs: GIT_TIMEOUT_MS,
+    }),
+    run('git', ['-C', source, 'grep', '-q', 'TAMPILOKA_CAFE_BUILD_RELEASE', sourceCommit, '--', 'packages/cafe-core/routes/api/deployment.ts'], {
+      stage: 'Periksa dukungan identitas rilis Cafe pada revisi tersebut', timeoutMs: GIT_TIMEOUT_MS,
+    }),
+  ];
   if (workers) {
-    const config = await run('git', ['-C', source, 'show', sourceCommit + ':apps/starter/wrangler.pos.jsonc'], {
-      stage: 'Periksa dukungan Cafe Workers pada revisi tersebut',
-      collect: true,
-    });
-    if (JSON.parse(config).main !== 'worker/entry.mjs') throw new Error('Konfigurasi Cafe Workers harus memakai entrypoint privat.');
-    assertCafeWorkerEntry(await run('git', ['-C', source, 'show', sourceCommit + ':' + cafeWorkerEntryPath], {
-      stage: 'Periksa entrypoint privat Cafe Workers pada revisi tersebut', collect: true, preserveWhitespace: true,
-    }));
+    gitChecks.push(
+      run('git', ['-C', source, 'show', sourceCommit + ':apps/starter/wrangler.pos.jsonc'], {
+        stage: 'Periksa dukungan Cafe Workers pada revisi tersebut',
+        collect: true, timeoutMs: GIT_TIMEOUT_MS,
+      }),
+      run('git', ['-C', source, 'show', sourceCommit + ':' + cafeWorkerEntryPath], {
+        stage: 'Periksa entrypoint privat Cafe Workers pada revisi tersebut',
+        collect: true, preserveWhitespace: true, timeoutMs: GIT_TIMEOUT_MS,
+      }),
+    );
+  }
+  const [packageManifest, , , workerConfig, workerEntry] = await Promise.all(gitChecks);
+  if (JSON.parse(packageManifest).name !== 'tampiloka-cafe') throw new Error('--cafe-source harus menunjuk checkout tampiloka-cafe.');
+  if (workers) {
+    if (JSON.parse(workerConfig).main !== 'worker/entry.mjs') throw new Error('Konfigurasi Cafe Workers harus memakai entrypoint privat.');
+    assertCafeWorkerEntry(workerEntry);
   }
   const packageRevision = options['cafe-runtime-revision'] ?? '1';
   if (!runtimeRevision.test(packageRevision)) throw new Error('--cafe-runtime-revision harus berisi maksimal 40 karakter huruf, angka, titik, garis bawah atau hubung.');
@@ -204,16 +266,29 @@ export async function stageCafeBuild(cafe, target) {
     'tampiloka-cafe-archive', cafe.source, cafe.sourceCommit, target,
   ], { stage: 'Siapkan konteks build Cafe' });
   const starter = join(target, 'apps/starter');
+  const stagedWrites = [];
+  const stagedDirs = new Set();
   for (const [path, bytes] of cafe.files) {
     const destination = !cafe.workers ? join(starter, path) : path.startsWith('public/')
       ? join(starter, 'worker-assets', path.slice('public/'.length))
       : join(target, 'packages/cafe-core', path);
-    await mkdir(dirname(destination), { recursive: true });
-    await writeFile(destination, bytes);
+    stagedDirs.add(dirname(destination));
+    stagedWrites.push([destination, bytes]);
   }
   for (const name of ['start', 'initialize', 'postgres']) {
-    await writeFile(join(target, 'tampiloka-' + name + '.mjs'), cafe.runtime.get(name + '.mjs'));
+    stagedWrites.push([join(target, 'tampiloka-' + name + '.mjs'), cafe.runtime.get(name + '.mjs')]);
   }
+  const uniqueDirs = [...stagedDirs];
+  for (let i = 0; i < uniqueDirs.length; i += STAGE_WRITE_CONCURRENCY) {
+    await Promise.all(uniqueDirs.slice(i, i + STAGE_WRITE_CONCURRENCY).map((dir) => mkdir(dir, { recursive: true })));
+  }
+  let writeCursor = 0;
+  await Promise.all(Array.from({ length: Math.min(STAGE_WRITE_CONCURRENCY, stagedWrites.length) }, async () => {
+    while (writeCursor < stagedWrites.length) {
+      const [destination, bytes] = stagedWrites[writeCursor++];
+      await writeFile(destination, bytes);
+    }
+  }));
   if (cafe.workers) return;
   const configFile = join(starter, 'next.config.ts');
   const nextConfig = await readFile(configFile, 'utf8');
@@ -260,7 +335,7 @@ export async function deployCafeContainer(cafe, settings, env, { dryRun = false 
   if (manifest?.name !== 'wrangler' || manifest.version !== '4.154.0') {
     throw new Error(`Gunakan Wrangler 4.154.0 dari lockfile Cafe untuk container ${cafe.environment ?? 'staging'}.`);
   }
-  await run('docker', ['info', '--format', '{{.ServerVersion}}'], { stage: 'Periksa daemon Docker' });
+  await run('docker', ['info', '--format', '{{.ServerVersion}}'], { stage: 'Periksa daemon Docker', timeoutMs: GIT_TIMEOUT_MS });
 
   const directory = await mkdtemp(join(tmpdir(), 'tampiloka-cafe-build-'));
   try {

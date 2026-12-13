@@ -2,7 +2,15 @@ import { LAYOUTS, LEVELS, PALETTES, PRESETS } from "../src/domain/model.ts";
 import { defaultOptions } from "../src/domain/adapters.ts";
 import { choice, fail, object } from "../src/domain/validation.ts";
 import { localTime } from "../src/domain/time.ts";
-import { bootstrap, bumpRevision, q, scopeRow, seedPreset, sessionFor } from "./db.ts";
+import {
+  bootstrap,
+  bumpRevision,
+  clearSessionCache,
+  q,
+  scopeRow,
+  seedPreset,
+  sessionFor,
+} from "./db.ts";
 import { uid } from "./security.ts";
 import { now, type Env, type Session } from "./types.ts";
 import { availability } from "./services/availability.ts";
@@ -24,6 +32,7 @@ export async function demoAction(
   const raw = object(value);
   if (action === "reset") {
     await q(env, "DELETE FROM scopes WHERE id=? AND demo=1", s.scope).run();
+    clearSessionCache(s);
     Object.assign(s, await sessionFor(request, env, true));
     return bootstrap(env, s);
   }
@@ -69,6 +78,7 @@ export async function demoAction(
         s.scope,
       ),
     ]);
+    clearSessionCache(s);
     return bootstrap(env, s);
   }
   if (action === "scenario") {

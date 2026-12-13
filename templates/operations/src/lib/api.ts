@@ -15,16 +15,24 @@ export function definiteRejection(error: unknown): boolean {
     && ![401, 403, 408, 429].includes(error.status)
     && !['IDEMPOTENCY_MISMATCH','RECOVERY_SCOPE_INVALID'].includes(error.code.toUpperCase());
 }
-export async function request<T>(path: string, options: {method?: string; body?: unknown; csrf?: string; recoveryScope?:string; responseType?: 'text'} = {}): Promise<T> {
+export async function request<T>(path: string, options: {method?: string; body?: unknown; csrf?: string; recoveryScope?:string; responseType?: 'text'; signal?: AbortSignal} = {}): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
+  const onAbort = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener('abort', onAbort, { once: true });
+  }
   try {
     const response = await fetch(path, { method: options.method || 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal, headers: { Accept: options.responseType === 'text' ? 'text/csv' : 'application/json', ...((options.method === 'POST' || options.body !== undefined) ? {'Content-Type':'application/json'} : {}), ...(options.csrf ? {'X-CSRF-Token': options.csrf}: {}), ...(options.recoveryScope?{'X-Operations-Scope':options.recoveryScope}:{}) }, ...(options.body === undefined ? (options.method === 'POST' ? {body:'{}'} : {}) : {body: JSON.stringify(options.body)}) });
     const data = response.ok && options.responseType === 'text' ? await response.text() : await response.json().catch(() => null);
     if (!response.ok) throw new ApiError(response.status, data?.error?.code || data?.code || (typeof data?.error === 'string' ? data.error : 'request_rejected'), data);
     if (data === null) throw new Error('invalid_response');
     return data as T;
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener('abort', onAbort);
+  }
 }
 export interface Attempt { recoveryScope?:string; id: string; type: string; payload: Record<string, unknown>; userId: string; createdAt: string }
 const key = 'tl-operations-unresolved';
