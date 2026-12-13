@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { t, sampleText, choose } from '../lib/language';
+import { t, sampleText, choose, useLanguage } from '../lib/language';
 import { Button as ShadcnButton } from './ui/button';
 import { Heart } from 'lucide-react';
 import type { Product } from '../shared/contracts';
@@ -9,6 +9,7 @@ import { api } from '../lib/api';
 import { IconButton, ProductImage } from './ui';
 
 export const ProductCard = memo(function ProductCard({ product, index = 0, row = false }: { product: Product; index?: number; row?: boolean }) {
+  useLanguage();
   const { data, setProduct, notify, setWishlist, appearance } = useCommerce(); const stock = product.variants.reduce((sum, variant) => sum + variant.stock, 0); const wished = data?.wishlist.includes(product.id);
   const toggleWishlist = async () => { try { const { wishlist } = await api.wishlist(product.id); setWishlist(wishlist); notify(wished ? 'Produk dihapus dari simpanan.' : 'Produk disimpan.'); } catch (error) { notify(error instanceof Error ? error.message : 'Produk belum tersimpan.', 'error'); } };
   const name = sampleText(product.name);
