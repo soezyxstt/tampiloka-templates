@@ -35,6 +35,7 @@ export function StaffOrders({ snapshot, reload }: { snapshot: StaffSnapshot; rel
   const [error, setError] = useState('');
   const sequence = useRef(0);
   const requestController = useRef<AbortController | null>(null);
+  const lastQuery = useRef(query);
   const requestKey = JSON.stringify([query.trim(), status, page]);
   const writable = snapshot.role !== 'viewer';
   const owner = snapshot.role === 'owner';
@@ -43,24 +44,33 @@ export function StaffOrders({ snapshot, reload }: { snapshot: StaffSnapshot; rel
     const ticket = ++sequence.current;
     const controller = new AbortController();
     requestController.current = controller;
+    const queryChanged = query !== lastQuery.current;
+    lastQuery.current = query;
     setLoading(true);
     setListError('');
-    api.staffOrders({ limit: PAGE_SIZE, offset: page * PAGE_SIZE, q: query.trim(), status }, controller.signal)
-      .then(response => {
-        if (ticket !== sequence.current) return;
-        if (page > 0 && response.offset >= response.total) {
-          setPage(Math.max(0, Math.ceil(response.total / PAGE_SIZE) - 1));
-          return;
-        }
-        setResult({ ...response, key: requestKey });
-        setSelected(current => current ? response.orders.find(order => order.id === current.id) || current : null);
-      })
-      .catch(cause => {
-        if (ticket !== sequence.current || controller.signal.aborted) return;
-        setListError(cause instanceof Error ? cause.message : 'Daftar pesanan belum dapat dimuat.');
-      })
-      .finally(() => { if (ticket === sequence.current) setLoading(false); });
-    return () => { controller.abort(); if (ticket === sequence.current) sequence.current++; };
+    const run = () => {
+      api.staffOrders({ limit: PAGE_SIZE, offset: page * PAGE_SIZE, q: query.trim(), status }, controller.signal)
+        .then(response => {
+          if (ticket !== sequence.current) return;
+          if (page > 0 && response.offset >= response.total) {
+            setPage(Math.max(0, Math.ceil(response.total / PAGE_SIZE) - 1));
+            return;
+          }
+          setResult({ ...response, key: requestKey });
+          setSelected(current => current ? response.orders.find(order => order.id === current.id) || current : null);
+        })
+        .catch(cause => {
+          if (ticket !== sequence.current || controller.signal.aborted) return;
+          setListError(cause instanceof Error ? cause.message : 'Daftar pesanan belum dapat dimuat.');
+        })
+        .finally(() => { if (ticket === sequence.current) setLoading(false); });
+    };
+    if (!queryChanged) {
+      run();
+      return () => { controller.abort(); if (ticket === sequence.current) sequence.current++; };
+    }
+    const timer = setTimeout(run, 250);
+    return () => { clearTimeout(timer); controller.abort(); if (ticket === sequence.current) sequence.current++; };
   }, [page, query, status, requestKey, revision, snapshot]);
 
   const current = result?.key === requestKey && !loading && !listError ? result : null;

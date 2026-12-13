@@ -441,25 +441,52 @@ export function command(s: SchoolState, ctx: Context, cmd: Command, preset?: Pre
         }
     }
     s.idempotency[key] = { fingerprint, result };
+    const idempotencyKeys = Object.keys(s.idempotency);
+    if (idempotencyKeys.length > 200) {
+        for (const oldKey of idempotencyKeys.slice(0, idempotencyKeys.length - 200))
+            delete s.idempotency[oldKey];
+    }
     return result;
 }
 export function snapshot(s: SchoolState, ctx: Context, preset: Preset): Snapshot {
     const role = ctx.actor?.role, staffAccess = isStaff(role), editor = canEdit(role), full = has(ctx.level, 'portal'), records = has(ctx.level, 'enrollment');
-    const authorized = (studentId: string, cohortId: string) => staffAccess || owns(ctx, studentId) || (full && mayTeach(s, ctx, cohortId));
+    const ownedStudentIds = new Set(ctx.actor?.studentIds ?? []);
+    const taughtCohortIds = new Set<string>();
+    const taughtSessionIds = new Set<string>();
+    if (role === 'tutor' && ctx.actor?.tutorId) {
+        for (const session of s.sessions) {
+            if (session.tutorId === ctx.actor.tutorId) {
+                taughtCohortIds.add(session.cohortId);
+                taughtSessionIds.add(session.id);
+            }
+        }
+    }
+    const reservedCounts = new Map<string, number>();
+    const activeOwnedCohortIds = new Set<string>();
+    for (const e of s.enrollments) {
+        if (reservedStatuses.has(e.status))
+            reservedCounts.set(e.cohortId, (reservedCounts.get(e.cohortId) ?? 0) + 1);
+        if (ownedStudentIds.has(e.studentId) && (e.status === 'active' || e.status === 'completed'))
+            activeOwnedCohortIds.add(e.cohortId);
+    }
+    const authorized = (studentId: string, cohortId: string) => staffAccess || ownedStudentIds.has(studentId) || (full && taughtCohortIds.has(cohortId));
     const enrollments = records ? s.enrollments.filter(e => authorized(e.studentId, e.cohortId)).map(e => role === 'tutor' ? { ...e, answers: {} } : e) : [];
     const ids = new Set(enrollments.map(e => e.id));
-    const studentIds = new Set([...ctx.actor?.studentIds ?? [], ...enrollments.map(e => e.studentId)]);
-    const accessibleCohort = (c: string) => staffAccess || mayTeach(s, ctx, c) || s.enrollments.some(e => owns(ctx, e.studentId) && e.cohortId === c && ['active', 'completed'].includes(e.status));
+    const studentIds = new Set([...ownedStudentIds, ...enrollments.map(e => e.studentId)]);
+    const accessibleCohort = (c: string) => staffAccess || taughtCohortIds.has(c) || activeOwnedCohortIds.has(c);
     const content = s.content.filter(c => editor || c.published).map(record => {
         const c = ctx.demo ? refreshDemoPhotos(record, preset) : record;
         return editor ? c : { ...c, draft: c.published!, revisions: [] };
     });
     const programIds = new Set(content.filter(c => c.collection === 'programs').map(c => c.id));
     const visiblePrograms = s.programs.filter(p => editor || programIds.has(p.contentId));
-    const cohortIds = new Set(s.cohorts.filter(c => visiblePrograms.some(p => p.id === c.programId)).map(c => c.id));
+    const visibleProgramIds = new Set(visiblePrograms.map(p => p.id));
+    const cohortIds = new Set(s.cohorts.filter(c => visibleProgramIds.has(c.programId)).map(c => c.id));
     const { passwordHash: _, ...actor } = ctx.actor ?? {} as NonNullable<Context['actor']>;
     const registrationFields = [...s.registrationFields, ...cms.registrationFields];
     validateFieldDefinitions(registrationFields);
-    return { paymentProvider: 'manual', demo: ctx.demo, level: ctx.level, preset, actor: ctx.actor ? actor : null, institution: s.institution, capabilities: capabilities(ctx.level), branches: s.branches, programs: visiblePrograms, courses: s.courses.filter(c => visiblePrograms.some(p => p.id === c.programId)), cohorts: s.cohorts.filter(c => editor || cohortIds.has(c.id)), availability: Object.fromEntries(s.cohorts.filter(c => cohortIds.has(c.id)).map(c => [c.id, freeSeats(s, c.id)])), sessions: s.sessions.filter(c => cohortIds.has(c.cohortId) && (role !== 'tutor' || c.tutorId === ctx.actor?.tutorId)), tutors: s.tutors, students: records ? s.students.filter(x => staffAccess || studentIds.has(x.id)).map(x => role === 'tutor' ? { ...x, email: '' } : x) : [], users: (role === 'admin' || staffAccess && records) ? s.users.map(({ passwordHash, ...u }) => u) : [], enrollments, events: s.events.filter(e => ids.has(e.enrollmentId)), invoices: full && role !== 'tutor' ? s.invoices.filter(x => staffAccess || owns(ctx, x.studentId)) : [], payments: full && role !== 'tutor' ? s.payments.filter(x => s.invoices.some(i => i.id === x.invoiceId && (staffAccess || owns(ctx, i.studentId)))) : [], attendance: full ? s.attendance.filter(x => staffAccess || owns(ctx, x.studentId) || s.sessions.some(c => c.id === x.sessionId && c.tutorId === ctx.actor?.tutorId)) : [], progress: full ? s.progress.filter(x => authorized(x.studentId, x.cohortId)) : [], materials: full ? s.materials.filter(x => accessibleCohort(x.cohortId)).map(({ sampleText, ...m }) => m) : [], media: editor ? s.media : [], content, modules: s.modules, registrationFields, extensionRegistrationFields: cms.registrationFields.map(f => f.name), outbox: staffAccess ? s.outbox.map(x => ({ ...x })) : [] };
+    const invoices = full && role !== 'tutor' ? s.invoices.filter(x => staffAccess || ownedStudentIds.has(x.studentId)) : [];
+    const visibleInvoiceIds = new Set(invoices.map(i => i.id));
+    return { paymentProvider: 'manual', demo: ctx.demo, level: ctx.level, preset, actor: ctx.actor ? actor : null, institution: s.institution, capabilities: capabilities(ctx.level), branches: s.branches, programs: visiblePrograms, courses: s.courses.filter(c => visibleProgramIds.has(c.programId)), cohorts: s.cohorts.filter(c => editor || cohortIds.has(c.id)), availability: Object.fromEntries(s.cohorts.filter(c => cohortIds.has(c.id)).map(c => [c.id, Math.max(0, c.capacity - (reservedCounts.get(c.id) ?? 0))])), sessions: s.sessions.filter(c => cohortIds.has(c.cohortId) && (role !== 'tutor' || c.tutorId === ctx.actor?.tutorId)), tutors: s.tutors, students: records ? s.students.filter(x => staffAccess || studentIds.has(x.id)).map(x => role === 'tutor' ? { ...x, email: '' } : x) : [], users: (role === 'admin' || staffAccess && records) ? s.users.map(({ passwordHash, ...u }) => u) : [], enrollments, events: s.events.filter(e => ids.has(e.enrollmentId)), invoices, payments: full && role !== 'tutor' ? s.payments.filter(x => visibleInvoiceIds.has(x.invoiceId)) : [], attendance: full ? s.attendance.filter(x => staffAccess || ownedStudentIds.has(x.studentId) || taughtSessionIds.has(x.sessionId)) : [], progress: full ? s.progress.filter(x => authorized(x.studentId, x.cohortId)) : [], materials: full ? s.materials.filter(x => accessibleCohort(x.cohortId)).map(({ sampleText, ...m }) => m) : [], media: editor ? s.media : [], content, modules: s.modules, registrationFields, extensionRegistrationFields: cms.registrationFields.map(f => f.name), outbox: staffAccess ? s.outbox.map(x => ({ ...x })) : [] };
 }
 export function canDownload(s: SchoolState, ctx: Context, materialId: string) { need(ctx.level, 'materials'); const m = s.materials.find(x => x.id === materialId); check(m, 'not_found', 404); check(isStaff(ctx.actor?.role) || mayTeach(s, ctx, m.cohortId) || s.enrollments.some(e => owns(ctx, e.studentId) && e.cohortId === m.cohortId && ['active', 'completed'].includes(e.status)), 'forbidden', 403); return m; }

@@ -1,8 +1,12 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname as runnerHostname } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { configuredOrigin } from './config.mjs';
 import { environmentProfile } from './environment.mjs';
+
+const RETRYABLE_HTTP = new Set([429, 502, 503, 504]);
+const GET_RETRY_DELAYS = [150, 300];
 
 const leaseKey = 'TAMPILOKA_TURSO_PROVISION_LOCK';
 const receiptKey = 'TAMPILOKA_TURSO_DATABASE_RECEIPT';
@@ -208,23 +212,34 @@ function storedCredentials(raw) {
 }
 
 async function api(fetcher, url, token, { method = 'GET', body, stage, missing = false, mutation = false }) {
-  let response;
-  try {
-    response = await fetcher(url, {
-      method, redirect: 'error', signal: AbortSignal.timeout(20_000),
-      headers: { authorization: `Bearer ${token}`, ...(body && { 'content-type': 'application/json' }) },
-      ...(body && { body: JSON.stringify(body) }),
-    });
-  } catch {
-    throw Object.assign(new Error(`${stage} gagal terhubung atau hasilnya belum pasti.`), { uncertainWrite: mutation });
+  const maxAttempts = method === 'GET' ? GET_RETRY_DELAYS.length + 1 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) {
+      const base = GET_RETRY_DELAYS[attempt - 1];
+      await delay(base + Math.floor(Math.random() * 50));
+    }
+    let response;
+    try {
+      response = await fetcher(url, {
+        method, redirect: 'error', signal: AbortSignal.timeout(20_000),
+        headers: { authorization: `Bearer ${token}`, ...(body && { 'content-type': 'application/json' }) },
+        ...(body && { body: JSON.stringify(body) }),
+      });
+    } catch {
+      throw Object.assign(new Error(`${stage} gagal terhubung atau hasilnya belum pasti.`), { uncertainWrite: mutation });
+    }
+    if (method === 'GET' && RETRYABLE_HTTP.has(response.status) && attempt + 1 < maxAttempts) {
+      await response.body?.cancel().catch(() => {});
+      continue;
+    }
+    if (missing && response.status === 404) return null;
+    if (!response.ok) throw new Error(`${stage} gagal (HTTP ${response.status}).`);
+    const result = await response.json().catch(() => null);
+    if (!result || typeof result !== 'object') {
+      throw Object.assign(new Error(`${stage} mengembalikan respons tidak valid.`), { uncertainWrite: mutation });
+    }
+    return result;
   }
-  if (missing && response.status === 404) return null;
-  if (!response.ok) throw new Error(`${stage} gagal (HTTP ${response.status}).`);
-  const result = await response.json().catch(() => null);
-  if (!result || typeof result !== 'object') {
-    throw Object.assign(new Error(`${stage} mengembalikan respons tidak valid.`), { uncertainWrite: mutation });
-  }
-  return result;
 }
 
 function verifyDatabase(database, { name, group }, { created = false } = {}) {
@@ -369,8 +384,14 @@ async function withProvisioningLease(target, store, operation) {
     if (!release) throw new Error(`${error.message} ${leaseKey} dipertahankan sampai hasil operasi diperiksa.`);
     throw error;
   } finally {
-    if (release && (await store.read())[leaseKey] === lease) {
-      try { await store.release(); } catch { throw new Error(`Lepaskan ${leaseKey} gagal. Periksa lock sebelum mencoba lagi.`); }
+    if (release) {
+      try {
+        if ((await store.read())[leaseKey] === lease) {
+          await store.release();
+        }
+      } catch {
+        process.stderr.write(`Peringatan: gagal melepaskan ${leaseKey}. Periksa lock di Infisical sebelum mencoba lagi.\n`);
+      }
     }
   }
 }

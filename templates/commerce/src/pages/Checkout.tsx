@@ -30,25 +30,51 @@ export function Checkout() {
   const [couponError, setCouponError] = useState('');
   const [uncertain, setUncertain] = useState(Boolean(saved));
   const sequence = useRef(0);
+  const quoteController = useRef<AbortController | null>(null);
+  const firstQuote = useRef(true);
+  const skipNextQuote = useRef(false);
   const idempotencyKey = useRef(saved?.key || crypto.randomUUID());
   const attempted = useRef<string | null>(saved?.fingerprint || null);
   const shipping = data?.shippingMethods.find(method => method.id === shippingId);
   useEffect(() => {
     if (!cart.length || !data?.capabilities.checkout) return;
-    const seq = ++sequence.current; setQuoting(true); setError('');
-    api.quote({ items: cart, shippingMethodId: shippingId, couponCode: appliedCoupon || undefined, redeemPoints })
-      .then(value => { if (seq === sequence.current) setQuote(value); })
-      .catch(cause => { if (seq === sequence.current) { setQuote(null); setError(cause instanceof Error ? cause.message : 'Total belum dapat dihitung.'); } })
-      .finally(() => { if (seq === sequence.current) setQuoting(false); });
+    if (skipNextQuote.current) { skipNextQuote.current = false; return; }
+    const seq = ++sequence.current;
+    const delay = firstQuote.current ? 0 : 250;
+    firstQuote.current = false;
+    setQuoting(true); setError('');
+    const controller = new AbortController();
+    quoteController.current?.abort();
+    quoteController.current = controller;
+    const run = () => {
+      api.quote({ items: cart, shippingMethodId: shippingId, couponCode: appliedCoupon || undefined, redeemPoints }, controller.signal)
+        .then(value => { if (seq === sequence.current) setQuote(value); })
+        .catch(cause => { if (seq === sequence.current && !controller.signal.aborted) { setQuote(null); setError(cause instanceof Error ? cause.message : 'Total belum dapat dihitung.'); } })
+        .finally(() => { if (seq === sequence.current) setQuoting(false); });
+    };
+    if (delay === 0) { run(); return () => { controller.abort(); }; }
+    const timer = setTimeout(run, delay);
+    return () => { clearTimeout(timer); controller.abort(); };
   }, [cart, shippingId, appliedCoupon, redeemPoints, data?.loyalty?.id, data?.loyalty?.points, data?.capabilities.checkout]);
   if (!data) return null;
   if (!data.capabilities.checkout) return <EmptyState title={t("Checkout belum tersedia")} description={t("Pada tingkat ini, pesanan dilanjutkan melalui percakapan dengan toko.")} action={<Button onClick={() => navigate('shop')}>{t("Kembali ke koleksi")}</Button>} />;
   if (!cart.length) return <EmptyState icon={<ShoppingBag size={34} />} title={t("Pilih produk untuk melanjutkan")} description={t("Keranjangmu masih kosong.")} action={<Button onClick={() => navigate('shop')}>{t("Lihat koleksi")}</Button>} />;
   const changeCustomer = (field: keyof Customer, value: string) => setCustomer(previous => ({ ...previous, [field]: value }));
   const applyCoupon = async () => {
+    const nextCode = coupon.trim();
     const seq = ++sequence.current; setCouponError(''); setQuoting(true);
-    try { const value = await api.quote({ items: cart, shippingMethodId: shippingId, couponCode: coupon.trim() || undefined, redeemPoints }); if (seq === sequence.current) { setQuote(value); setAppliedCoupon(coupon.trim()); notify(coupon.trim() ? 'Kode promo diterapkan.' : 'Kode promo dihapus.'); } }
-    catch (cause) { if (seq === sequence.current) setCouponError(cause instanceof Error ? cause.message : 'Kode promo tidak dapat digunakan.'); }
+    const controller = new AbortController();
+    quoteController.current?.abort();
+    quoteController.current = controller;
+    try {
+      const value = await api.quote({ items: cart, shippingMethodId: shippingId, couponCode: nextCode || undefined, redeemPoints }, controller.signal);
+      if (seq === sequence.current) {
+        setQuote(value);
+        if (nextCode !== appliedCoupon) { skipNextQuote.current = true; setAppliedCoupon(nextCode); }
+        notify(nextCode ? 'Kode promo diterapkan.' : 'Kode promo dihapus.');
+      }
+    }
+    catch (cause) { if (seq === sequence.current && !controller.signal.aborted) setCouponError(cause instanceof Error ? cause.message : 'Kode promo tidak dapat digunakan.'); }
     finally { if (seq === sequence.current) setQuoting(false); }
   };
   const complete = (order: Order) => {

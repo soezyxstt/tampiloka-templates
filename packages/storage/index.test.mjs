@@ -90,10 +90,17 @@ test('provider adapters invoke their SDKs and PostgreSQL parsers fail closed', a
   const modules = {
     'pg': `
       export const types = { getTypeParser: (oid, format) => value => 'fallback:' + oid + ':' + format + ':' + value };
-      export class Client {
-        constructor(options) { this.options = options; globalThis.__storageMocks.pgClients.push(this); }
-        async connect() { this.connected = true; }
-        async query(q) { if (typeof q === 'string') return {}; return { rows: [{ value: q.values[0] }], rowCount: 1 }; }
+      export class Pool {
+        constructor(options) { this.options = options; globalThis.__storageMocks.pgPools.push(this); }
+        async connect() {
+          const client = {
+            released: false,
+            async query(q) { if (typeof q === 'string') return {}; return { rows: [{ value: q.values[0] }], rowCount: 1 }; },
+            release() { this.released = true; }
+          };
+          globalThis.__storageMocks.pgClients.push(client);
+          return client;
+        }
         async end() { this.ended = true; }
       }
     `,
@@ -112,6 +119,7 @@ test('provider adapters invoke their SDKs and PostgreSQL parsers fail closed', a
   const originalFetch = globalThis.fetch;
   const calls = [];
   globalThis.__storageMocks = {
+    pgPools: [],
     pgClients: [],
     async send(command) { calls.push(command); if (this.s3Error) throw this.s3Error; return command.kind === 'get' ? { Body: { transformToByteArray: async () => new Uint8Array([7]) }, ContentType: 'image/png' } : {}; },
     ut: {
@@ -158,9 +166,9 @@ test('provider adapters invoke their SDKs and PostgreSQL parsers fail closed', a
     const runtimeDb = resolveDatabase({DATABASE_PROVIDER:'postgresql', DATABASE_URL:'postgresql://example/db'});
     assert.equal(await runtimeDb.prepare('SELECT ?').bind(1).first('value'), 1);
     assert.equal(await runtimeDb.prepare('SELECT ?').bind(2).first('value'), 2);
+    assert.equal(globalThis.__storageMocks.pgPools.length, 1);
     assert.equal(globalThis.__storageMocks.pgClients.length, 2);
-    assert.ok(globalThis.__storageMocks.pgClients.every(client => client.connected && client.ended));
-    assert.notEqual(globalThis.__storageMocks.pgClients[0], globalThis.__storageMocks.pgClients[1]);
+    assert.ok(globalThis.__storageMocks.pgClients.every(client => client.released));
     const queries = []; let mode = 'success';
     const sqlError = Object.assign(new Error('constraint'), { code: '23505' });
     const db = createPostgresDatabase({ async connect() { return { async query(q) {
@@ -176,9 +184,12 @@ test('provider adapters invoke their SDKs and PostgreSQL parsers fail closed', a
       return { rows: [{ bigint: parse20('9007199254740991'), decimal: parseNumeric('12.25'), aggregate: parseNumeric('42.000') }], rowCount: 1 };
     }, release() { queries.push('release'); } }; } });
     assert.deepEqual(await db.prepare('SELECT ?').bind(1).first(), { bigint: 9007199254740991, decimal: 12.25, aggregate: 42 });
-    mode = 'unsafe'; await assert.rejects(db.prepare('SELECT 1').run(), /safe range/);
+    // Single-statement read should skip BEGIN/COMMIT
+    assert.equal(queries.includes('BEGIN'), false);
+    assert.equal(queries.includes('COMMIT'), false);
+    mode = 'unsafe'; await assert.rejects(db.prepare('INSERT INTO x VALUES (1)').run(), /safe range/);
     assert.deepEqual(queries.slice(-2), ['ROLLBACK', 'release']);
-    mode = 'sqlerror'; await assert.rejects(db.prepare('SELECT 1').run(), e => e === sqlError && e.code === '23505');
+    mode = 'sqlerror'; await assert.rejects(db.prepare('INSERT INTO x VALUES (1)').run(), e => e === sqlError && e.code === '23505');
     assert.deepEqual(queries.slice(-2), ['ROLLBACK', 'release']);
   } finally { hooks.deregister(); globalThis.fetch = originalFetch; delete globalThis.__storageMocks; }
 });

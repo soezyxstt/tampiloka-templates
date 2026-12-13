@@ -12,7 +12,7 @@ import { posix } from 'node:path';
 
 const UI = /^(templates\/[^/]+\/(app|components|src|demos)\/|packages\/ui-core\/src\/).*\.(css|tsx|ts)$/;
 const SKIP = /(\.test\.|\/tests?\/|\/scripts\/|\/worker\/|\/db\/|\/domain\/|demo-runtime\/|\.d\.ts$|\.generated\.)/;
-const IGNORE_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'coverage', 'test-results', '.wrangler', '.turbo']);
+const IGNORE_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'coverage', 'test-results', '.wrangler', '.turbo', 'payload']);
 /** Files that *define* palettes. Keep this list short. */
 const TOKEN_SOURCES = new Set([
   'templates/operations/src/styles/tokens.css',
@@ -37,7 +37,11 @@ const color = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\(|\b(?:bg|text|border|ring|
 const findings = [];
 for (const file of files) {
   let text;
-  try { text = readFileSync(file, 'utf8'); } catch { continue; }
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new Error(`Failed to read matched UI file ${file}: ${error.message}`, { cause: error });
+  }
   // Split minified CSS into declarations so line numbers stay meaningful.
   const lines = text.split(/\r?\n/);
   lines.forEach((line, index) => {

@@ -2,7 +2,7 @@ import { resolveDatabase, resolveObjectStorage } from '@tampiloka/storage';
 import type { CommerceLevel, StaffRole } from '../src/shared/contracts.ts';
 import type { Bindings, Env, Row, Session } from './types.ts';
 import { levels } from '../content/store.ts';
-import { all, auditStatement, bootstrap, configFor, orderFor, orderFrom, ordersFrom, q, reviewsFor, sessionFor, wishlistFor } from './db.ts';
+import { all, auditStatement, bootstrap, configFor, orderFor, orderFrom, ordersFrom, q, reviewsFor, sessionFor, versionGuard, wishlistFor } from './db.ts';
 import { createOrder, customerAction, expireManualOrders, quoteFor, rawOrder, staffAction } from './orders.ts';
 import { gatewayRefund, paymentWebhook, reconcilePayment, simulatePayment, startPayment } from './payments.ts';
 import { adjustInventory, exportOrders, saveCoupon, saveProduct, saveSettings, snapshot, staffOrders, submitReview, toggleWishlist } from './staff.ts';
@@ -23,7 +23,8 @@ async function login(request:Request,env:Env,session:Session,input:Row) {
   const raw=id()+id();const hash=await digest(raw);const stamp=now();const old=session.tokenHash;
   await env.DB.batch([
     q(env,'UPDATE sessions SET token_hash=?,role=?,created_at=?,expires_at=? WHERE token_hash=?',hash,role,stamp,new Date(Date.now()+8*3600000).toISOString(),old),
-    q(env,'UPDATE orders SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),q(env,'UPDATE wishlist SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),q(env,'UPDATE reviews SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),
+    ...versionGuard(env,id()),
+    q(env,'UPDATE orders SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),q(env,'UPDATE wishlist SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),q(env,'UPDATE reviews SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),q(env,'UPDATE member_challenges SET session_id=? WHERE scope=? AND session_id=?',hash,session.scope,old),
     auditStatement(env,{...session,role},'staff.login',role,'Staf masuk'),
   ]);
   const secure=new URL(request.url).protocol==='https:'?'; Secure':'';session.tokenHash=hash;session.role=role;session.cookie=`tampiloka_session=${raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800${secure}`;return bootstrap(env,session);
@@ -60,13 +61,13 @@ async function route(request:Request,env:Env,session:Session,path:string) {
   }
   const upload=path.match(/^\/api\/staff\/uploads\/([a-f0-9]{32})$/);
   if(upload&&(method==='GET'||method==='DELETE')) {
-    staff(session,method==='DELETE');
+    if(method==='DELETE') staff(session,true);
     const record=await q(env,'SELECT object_key,content_type FROM uploads WHERE scope=? AND id=?',session.scope,upload[1]).first<Row>();
     if(!record)fail(404,'NOT_FOUND','Berkas tidak ditemukan.');
     const storage=resolveObjectStorage(env as unknown as Parameters<typeof resolveObjectStorage>[0]);
     if(method==='DELETE'){await storage.delete(record.object_key);await q(env,'DELETE FROM uploads WHERE scope=? AND id=?',session.scope,upload[1]).run();return {ok:true};}
     const object=await storage.get(record.object_key);if(!object)fail(404,'NOT_FOUND','Berkas tidak ditemukan.');
-    return new Response(object.body.slice().buffer as ArrayBuffer,{headers:{...apiHeaders,'Content-Type':record.content_type,'Content-Disposition':'inline'}});
+    return new Response(object.body.slice().buffer as ArrayBuffer,{headers:{'X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin','Cache-Control':'public, max-age=31536000, immutable','Content-Type':record.content_type,'Content-Disposition':'inline'}});
   }
   if(path==='/api/bootstrap'&&method==='GET'){await expireManualOrders(env,session);return bootstrap(env,session);}
   if(path==='/api/session/demo'&&method==='POST') {
@@ -91,7 +92,7 @@ async function route(request:Request,env:Env,session:Session,path:string) {
   if(path==='/api/member/verify'&&method==='POST')return verifyMemberLogin(env,session,await body(request));
   if(path==='/api/member/logout'&&method==='POST')return signOutMember(env,session);
   if(path==='/api/products'&&method==='GET'){const b=await bootstrap(env,session);return {products:b.products,categories:b.categories};}
-  if(path==='/api/quote'&&method==='POST')return quoteFor(env,session,await body(request));
+  if(path==='/api/quote'&&method==='POST'){await rateLimit(env,`quote:${session.tokenHash}`,120,60);return quoteFor(env,session,await body(request));}
   if(path==='/api/orders'&&method==='POST'){
     await rateLimit(env,`orders:${session.tokenHash}`,50,3600);const order=await createOrder(env,session,await body(request));
     if(order.paymentMethod==='midtrans'&&!session.demo&&!order.paymentUrl&&order.status==='awaiting_payment')return {...await startPayment(env,session,order.id),...(order.trackingCode?{trackingCode:order.trackingCode}:{})};return order;

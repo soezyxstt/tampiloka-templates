@@ -1,12 +1,26 @@
 import { sampleFinishes } from '../content/finishes.ts';
 import configured from '../config/commerce.json' with { type: 'json' };
 import { categories, defaultConfig, levels, seedCoupons, seedProducts, shippingMethods } from '../content/store.ts';
-import type { Bootstrap, CommerceLevel, Coupon, Order, Product, Review, StoreConfig } from '../src/shared/contracts.ts';
+import type { Bootstrap, CommerceLevel, Coupon, Order, PaymentOption, Product, Review, StoreConfig } from '../src/shared/contracts.ts';
 import type { SqlStatement, Env, Row, Session } from './types.ts';
 import { capabilities, digest, fail, id, isDemo, now, rateLimit, validateModules } from './security.ts';
 
 export const q = (env: Env, sql: string, ...args: unknown[]) => env.DB.prepare(sql).bind(...args);
 export const all = async <T = Row>(env: Env, sql: string, ...args: unknown[]) => (await q(env, sql, ...args).all<T>()).results;
+export function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
+}
+export function paymentMethodsFor(config: StoreConfig, env: Env, demo: boolean): PaymentOption[] {
+  const cap = capabilities(config);
+  if (!cap.checkout) return [];
+  const manualReady = demo || (/^\d{5,30}$/.test(config.bank.accountNumber) && !/^0+$/.test(config.bank.accountNumber) && Boolean(config.bank.accountHolder.trim()));
+  return [
+    { id: 'manual', name: 'Transfer bank', description: demo ? 'Simulasi transfer. Tidak ada uang yang dikirim.' : `${config.bank.name} · ${config.bank.accountHolder}`, available: manualReady, demo },
+    { id: 'cod', name: 'Bayar saat diterima', description: 'Toko mencatat pembayaran setelah uang diterima.', available: true, demo },
+    ...(cap.gateway ? [{ id: 'midtrans' as const, name: demo ? 'Gateway demo' : 'Pembayaran online', description: demo ? 'Coba alur pembayaran berhasil atau gagal.' : 'Bayar di halaman Midtrans yang aman.', available: demo || Boolean(env.MIDTRANS_SERVER_KEY), demo }] : []),
+  ];
+}
 export function getDefaultConfig(env: Env): StoreConfig {
   const cfg = configured as Partial<StoreConfig>;
   const level = env.COMMERCE_LEVEL || cfg.level || defaultConfig.level;
@@ -91,7 +105,7 @@ export async function sessionFor(request: Request, env: Env, forceNew = false): 
 export async function configFor(env: Env, session: Session): Promise<StoreConfig> {
   const row = await q(env, 'SELECT level,preset,config_json FROM scopes WHERE id=?',session.scope).first<Row>();
   if (!row) fail(401, 'SESSION_EXPIRED', 'Sesi sudah berakhir. Muat ulang halaman.');
-  const config = JSON.parse(row.config_json) as StoreConfig;
+  const config = safeJsonParse<Partial<StoreConfig>>(row.config_json, {});
   // Production capability level comes from deployment configuration, not a browser choice.
   const deployed=getDefaultConfig(env);
   const result:StoreConfig={...deployed,...config,brand:{...deployed.brand,...config.brand,...(session.demo?{whatsapp:''}:{})},
@@ -104,7 +118,13 @@ export async function configFor(env: Env, session: Session): Promise<StoreConfig
 export async function productsFor(env: Env, scope: string, includeInactive = false): Promise<Product[]> {
   const rows = await all(env, `SELECT * FROM products WHERE scope=? ${includeInactive ? '' : 'AND active=1'} ORDER BY created_at,id`,scope);
   const variants = await all(env, 'SELECT * FROM variants WHERE scope=? ORDER BY rowid',scope);
-  return rows.map(p => ({ id:p.id,slug:p.slug,name:p.name,description:p.description,category:p.category,price:p.price,...(p.compare_at_price === null ? {} : {compareAtPrice:p.compare_at_price}),images:JSON.parse(p.images_json),material:p.material,featured:Boolean(p.featured),active:Boolean(p.active),createdAt:p.created_at,variants:variants.filter(v=>v.product_id===p.id).map(v=>({id:v.id,productId:v.product_id,name:v.name,sku:v.sku,price:v.price,stock:v.stock,options:JSON.parse(v.options_json)})) }));
+  const variantsByProduct = new Map<string, Product['variants']>();
+  for (const v of variants) {
+    let list = variantsByProduct.get(v.product_id);
+    if (!list) { list = []; variantsByProduct.set(v.product_id, list); }
+    list.push({ id:v.id,productId:v.product_id,name:v.name,sku:v.sku,price:v.price,stock:v.stock,options:safeJsonParse<Record<string,string>>(v.options_json,{}) });
+  }
+  return rows.map(p => ({ id:p.id,slug:p.slug,name:p.name,description:p.description,category:p.category,price:p.price,...(p.compare_at_price === null ? {} : {compareAtPrice:p.compare_at_price}),images:safeJsonParse<string[]>(p.images_json,[]),material:p.material,featured:Boolean(p.featured),active:Boolean(p.active),createdAt:p.created_at,variants:variantsByProduct.get(p.id) || [] }));
 }
 export function couponFrom(row: Row): Coupon { return {code:row.code,kind:row.kind,value:row.value,minSpend:row.min_spend,maxDiscount:row.max_discount,active:Boolean(row.active),useLimit:row.use_limit,usedCount:row.used_count,expiresAt:row.expires_at}; }
 export function auditStatement(env: Env, session: Session, action: string, entityId: string, detail: string) { return q(env,'INSERT INTO audit_events(scope,id,action,entity_id,detail,actor,created_at) VALUES(?,?,?,?,?,?,?)',session.scope,id(),action,entityId,detail,session.role,now()); }
@@ -123,25 +143,24 @@ export async function ordersFrom(env:Env,rows:Row[]):Promise<Order[]> {
   const scope=rows[0].scope;if(rows.some(r=>r.scope!==scope))throw new Error('Order list must have one scope');
   const ids=JSON.stringify(rows.map(r=>r.id));
   const [items,events]=await Promise.all([all(env,'SELECT * FROM order_items WHERE scope=? AND order_id IN (SELECT value FROM json_each(?))',scope,ids),all(env,'SELECT * FROM order_events WHERE scope=? AND order_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,rowid',scope,ids)]);
-  return rows.map(row=>mapOrder(row,items.filter(i=>i.order_id===row.id),events.filter(e=>e.order_id===row.id)));
+  const itemsByOrder=new Map<string,Row[]>();
+  for(const i of items){let list=itemsByOrder.get(i.order_id);if(!list){list=[];itemsByOrder.set(i.order_id,list);}list.push(i);}
+  const eventsByOrder=new Map<string,Row[]>();
+  for(const e of events){let list=eventsByOrder.get(e.order_id);if(!list){list=[];eventsByOrder.set(e.order_id,list);}list.push(e);}
+  return rows.map(row=>mapOrder(row,itemsByOrder.get(row.id)||[],eventsByOrder.get(row.id)||[]));
 }
 function mapOrder(row:Row,items:Row[],events:Row[]):Order {
-  return { id:row.id,number:row.number,status:row.status,paymentStatus:row.payment_status,paymentMethod:row.payment_method,returnStatus:row.return_status,customer:JSON.parse(row.customer_json),note:row.note,paymentReference:row.payment_reference,carrier:row.carrier,trackingNumber:row.tracking_number,returnReason:row.return_reason,createdAt:row.created_at,updatedAt:row.updated_at,expiresAt:row.expires_at,paymentUrl:row.payment_url,subtotal:row.subtotal,discount:row.discount-(row.points_discount||0),shippingFee:row.shipping_base_fee??row.shipping_fee,taxAmount:row.tax_amount||0,taxIncluded:Boolean(row.tax_included),serviceFee:row.service_fee||0,pointsRedeemed:row.points_redeemed||0,pointsDiscount:row.points_discount||0,total:row.total,couponCode:row.coupon_code,shippingMethod:JSON.parse(row.shipping_json),items:items.map(i=>({variantId:i.variant_id,productId:i.product_id,name:i.name,variantName:i.variant_name,image:i.image,unitPrice:i.unit_price,quantity:i.quantity,subtotal:i.subtotal})),timeline:events.map(e=>({id:e.id,action:e.action,label:e.label,note:e.note,actor:e.actor,createdAt:e.created_at})) };
+  return { id:row.id,number:row.number,status:row.status,paymentStatus:row.payment_status,paymentMethod:row.payment_method,returnStatus:row.return_status,customer:safeJsonParse(row.customer_json,{name:'',phone:''}),note:row.note,paymentReference:row.payment_reference,carrier:row.carrier,trackingNumber:row.tracking_number,returnReason:row.return_reason,createdAt:row.created_at,updatedAt:row.updated_at,expiresAt:row.expires_at,paymentUrl:row.payment_url,subtotal:row.subtotal,discount:row.discount-(row.points_discount||0),shippingFee:row.shipping_base_fee??row.shipping_fee,taxAmount:row.tax_amount||0,taxIncluded:Boolean(row.tax_included),serviceFee:row.service_fee||0,pointsRedeemed:row.points_redeemed||0,pointsDiscount:row.points_discount||0,total:row.total,couponCode:row.coupon_code,shippingMethod:safeJsonParse(row.shipping_json,{id:'',name:'',description:'',fee:0,estimatedDays:'',requiresAddress:false}),items:items.map(i=>({variantId:i.variant_id,productId:i.product_id,name:i.name,variantName:i.variant_name,image:i.image,unitPrice:i.unit_price,quantity:i.quantity,subtotal:i.subtotal})),timeline:events.map(e=>({id:e.id,action:e.action,label:e.label,note:e.note,actor:e.actor,createdAt:e.created_at})) };
 }
 export async function wishlistFor(env: Env, session: Session) { return (await all<{product_id:string}>(env,'SELECT product_id FROM wishlist WHERE scope=? AND session_id=?',session.scope,session.tokenHash)).map(r=>r.product_id); }
 export async function reviewsFor(env: Env, scope: string): Promise<Review[]> { return (await all(env,'SELECT * FROM reviews WHERE scope=? ORDER BY created_at DESC LIMIT 200',scope)).map(r=>({id:r.id,productId:r.product_id,orderId:r.order_id,author:r.author,rating:r.rating,comment:r.comment,createdAt:r.created_at})); }
 export async function bootstrap(env: Env, session: Session): Promise<Bootstrap> {
   const [config,products,wishlist,reviews] = await Promise.all([configFor(env,session),productsFor(env,session.scope),wishlistFor(env,session),reviewsFor(env,session.scope)]);
   const cap = capabilities(config);
-  const manualReady = session.demo || (/^\d{5,30}$/.test(config.bank.accountNumber) && !/^0+$/.test(config.bank.accountNumber) && Boolean(config.bank.accountHolder.trim()));
   const actualCategories=[...categories];for(const product of products)if(!actualCategories.some(c=>c.id===product.category))actualCategories.push({id:product.category,name:product.category,description:''});
   const member = cap.customerAccounts && session.memberId ? await q(env,'SELECT id,email,name,points_balance,completed_spend FROM members WHERE scope=? AND id=?',session.scope,session.memberId).first<Row>() : null;
   const silver=config.loyalty?.silverSpendIdr??1_000_000;const gold=config.loyalty?.goldSpendIdr??5_000_000;
   const tier = cap.membershipTiers && member ? (member.completed_spend>=gold?'Gold':member.completed_spend>=silver?'Silver':'Member') : 'Member';
   const loyalty=member?{id:member.id,email:member.email,name:member.name,points:member.points_balance,tier: tier as 'Gold'|'Silver'|'Member',completedSpend:member.completed_spend,verificationRequired:false}:null;
-  return { config,capabilities:cap,loyalty,products,categories:actualCategories,shippingMethods:config.shippingMethods||shippingMethods,paymentMethods:cap.checkout ? [
-    {id:'manual',name:'Transfer bank',description:session.demo ? 'Simulasi transfer. Tidak ada uang yang dikirim.' : `${config.bank.name} · ${config.bank.accountHolder}`,available:manualReady,demo:session.demo},
-    {id:'cod',name:'Bayar saat diterima',description:'Toko mencatat pembayaran setelah uang diterima.',available:true,demo:session.demo},
-    ...(cap.gateway ? [{id:'midtrans' as const,name:session.demo ? 'Gateway demo' : 'Pembayaran online',description:session.demo ? 'Coba alur pembayaran berhasil atau gagal.' : 'Bayar di halaman Midtrans yang aman.',available:session.demo || Boolean(env.MIDTRANS_SERVER_KEY),demo:session.demo}] : []),
-  ] : [],demo:session.demo,session:{role:session.role,authenticated:session.role!=='customer'},wishlist:cap.wishlist ? wishlist : [],reviews:cap.reviews ? reviews : [] };
+  return { config,capabilities:cap,loyalty,products,categories:actualCategories,shippingMethods:config.shippingMethods||shippingMethods,paymentMethods:paymentMethodsFor(config,env,session.demo),demo:session.demo,session:{role:session.role,authenticated:session.role!=='customer'},wishlist:cap.wishlist ? wishlist : [],reviews:cap.reviews ? reviews : [] };
 }

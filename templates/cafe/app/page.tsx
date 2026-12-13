@@ -9,8 +9,9 @@ export default async function HomePage() {
   if (isStaticCatalogMode()) return <KafeWorkspace initialSnapshot={getStaticCatalogSnapshot()} />;
   if (process.env.CAFE_DEMO_DB !== '1') return <SetupRequired />;
   const { getFullApplicationSnapshot, getSurfaceSnapshot } = await import('@/src/db/service');
-  const full = await getFullApplicationSnapshot();
   const customer = isModuleEnabled('catalog');
-  const snapshot = getSurfaceSnapshot(full, customer ? 'customer' : 'staff', full.tables?.[0]?.id);
+  const surface = customer ? 'customer' : 'staff';
+  const full = await getFullApplicationSnapshot(undefined, { surface });
+  const snapshot = getSurfaceSnapshot(full, surface, full.tables?.[0]?.id);
   return <KafeWorkspace initialSnapshot={snapshot} initialView={customer ? 'pelanggan' : 'staf'} />;
 }

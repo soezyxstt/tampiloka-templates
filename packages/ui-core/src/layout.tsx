@@ -1,5 +1,3 @@
-"use client";
-
 import {
   forwardRef,
   type HTMLAttributes,
@@ -8,7 +6,8 @@ import {
   type TdHTMLAttributes,
   type ThHTMLAttributes,
 } from 'react';
-import { cx } from './primitives';
+
+const cx = (...values: Array<string | false | null | undefined>) => values.filter(Boolean).join(' ');
 
 /* ─── Card ───────────────────────────────────────────────────────────────────── */
 export type CardVariant = 'outlined' | 'muted' | 'ghost' | 'interactive';
@@ -126,39 +125,25 @@ export function QuantityStepper({
   disabled = false,
   className,
 }: QuantityStepperProps) {
-  if (quantity <= 0) {
-    return (
-      <div className={cx('tl-stepper', className)}>
-        <button
-          type="button"
-          className="tl-stepper-btn tl-stepper-btn-add"
-          aria-label={addLabel}
-          disabled={disabled}
-          onClick={onIncrement}
-        >
-          +
-        </button>
-      </div>
-    );
-  }
+  const active = quantity > 0;
   return (
-    <div className={cx('tl-stepper', 'tl-stepper-active', className)} role="group" aria-label={addLabel}>
+    <div className={cx('tl-stepper', active && 'tl-stepper-active', className)} role="group" aria-label={addLabel}>
       <button
         type="button"
         className="tl-stepper-btn"
         aria-label={decreaseLabel}
-        disabled={disabled}
+        disabled={disabled || !active}
         onClick={onDecrement}
       >
         −
       </button>
       <span className="tl-stepper-count" aria-live="polite">
-        {quantity}
+        {Math.max(0, quantity)}
       </span>
       <button
         type="button"
         className="tl-stepper-btn tl-stepper-btn-add"
-        aria-label={increaseLabel}
+        aria-label={active ? increaseLabel : addLabel}
         disabled={disabled}
         onClick={onIncrement}
       >

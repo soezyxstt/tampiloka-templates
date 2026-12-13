@@ -95,9 +95,19 @@ export async function executeBrowserCommand(input: BrowserCommand) {
     case 'CREATE_PRESENCE_CHALLENGE':
       result = await service.createPresenceChallenge(typeof payload.principalId === 'string' ? payload.principalId : 'guest_default');
       break;
-    case 'VERIFY_PRESENCE': result = await invoke(service.verifyCustomerPresence, payload); break;
+    case 'VERIFY_PRESENCE':
+      result = await invoke(
+        service.verifyCustomerPresence,
+        surface === 'customer' ? { ...payload, staffOverrideBy: undefined, surface } : { ...payload, surface },
+      );
+      break;
     case 'CREATE_QUOTE': result = await invoke(service.createQuoteForCart, { ...payload, source: surface }); break;
-    case 'SUBMIT_ORDER_REQUEST': result = await invoke(service.submitCustomerOrderRequest, payload); break;
+    case 'SUBMIT_ORDER_REQUEST':
+      result = await invoke(
+        service.submitCustomerOrderRequest,
+        surface === 'customer' ? { ...payload, presenceVerified: false, verifyPresenceOnServer: true } : payload,
+      );
+      break;
     case 'ACCEPT_ORDER_REQUEST': result = await invoke(service.acceptOrderRequestByStaff, payload); break;
     case 'REJECT_ORDER_REQUEST': result = await invoke(service.rejectOrderRequestByStaff, payload); break;
     case 'TRANSITION_UNITS': result = await invoke(service.transitionOrderUnits, payload); break;

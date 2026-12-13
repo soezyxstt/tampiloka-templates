@@ -33,12 +33,26 @@ async function compareTable(db, client, name) {
   const actual = [];
   // The target stays offline throughout verification. Order pages explicitly.
   const info = db.prepare('SELECT wr FROM pragma_table_list WHERE name=?').get(name);
-  const order = info.wr ? db.prepare('SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk').all(name).map(c=>quote(c.name)).join(',') : 'rowid';
-  const size = 20;
-  for (let offset = 0; ; offset += size) {
-    const { rows } = await client.execute({ sql: `${select} ORDER BY ${order} LIMIT ? OFFSET ?`, args: [size,offset] });
-    actual.push(...rows.map(rowHash));
-    if (rows.length < size) break;
+  const size = 500;
+  if (!info.wr) {
+    let lastRowid = null;
+    for (;;) {
+      const sql = lastRowid === null
+        ? `SELECT rowid AS _cutover_rowid, ${fields} FROM ${table} ORDER BY rowid LIMIT ?`
+        : `SELECT rowid AS _cutover_rowid, ${fields} FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`;
+      const args = lastRowid === null ? [size] : [lastRowid, size];
+      const { rows } = await client.execute({ sql, args });
+      actual.push(...rows.map(rowHash));
+      if (rows.length < size) break;
+      lastRowid = rows[rows.length - 1]._cutover_rowid;
+    }
+  } else {
+    const order = db.prepare('SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk').all(name).map(c=>quote(c.name)).join(',');
+    for (let offset = 0; ; offset += size) {
+      const { rows } = await client.execute({ sql: `${select} ORDER BY ${order} LIMIT ? OFFSET ?`, args: [size,offset] });
+      actual.push(...rows.map(rowHash));
+      if (rows.length < size) break;
+    }
   }
   const fingerprint = hashes => digest(hashes.sort().join(''));
   if (expected.length !== actual.length || fingerprint(expected) !== fingerprint(actual)) {

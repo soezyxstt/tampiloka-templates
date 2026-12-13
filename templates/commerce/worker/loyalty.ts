@@ -34,7 +34,7 @@ export async function beginMemberLogin(request: Request, env: Env, session: Sess
   if (!session.demo) {
     let success=false;
     try {
-      const response=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+env.RESEND_API_KEY,'Content-Type':'application/json','User-Agent':'TampilokaCommerce/1.0'},body:JSON.stringify({from:env.MEMBER_EMAIL_FROM,to:[email],subject:'Kode masuk member '+config.brand.name,text:'Kode verifikasi Anda: '+code+'. Berlaku selama 10 menit. Jangan berikan kode ini kepada siapa pun.'})});
+      const response=await fetch('https://api.resend.com/emails',{method:'POST',signal:AbortSignal.timeout(10_000),headers:{Authorization:'Bearer '+env.RESEND_API_KEY,'Content-Type':'application/json','User-Agent':'TampilokaCommerce/1.0'},body:JSON.stringify({from:env.MEMBER_EMAIL_FROM,to:[email],subject:'Kode masuk member '+config.brand.name,text:'Kode verifikasi Anda: '+code+'. Berlaku selama 10 menit. Jangan berikan kode ini kepada siapa pun.'})});
       success=response.ok;
     } catch { /* Fail closed; do not leak provider details. */ }
     if(!success) {

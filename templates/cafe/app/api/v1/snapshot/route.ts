@@ -4,6 +4,13 @@ import { getStaticCatalogSnapshot, isStaticCatalogMode } from '@/src/catalog/sta
 import { cafeConfig, hasStaffModules, isModuleEnabled } from '@/src/config/cafe';
 import { assertCommandAllowed, CapabilityError } from '@/src/domain/capabilities';
 import { assertDemoRuntime } from '@/src/db/runtime';
+import {
+  mapApiError,
+  parseJsonBodyWithLimit,
+  snapshotCommandEnvelopeSchema,
+  validateCommandPayload,
+  validateWithSchema,
+} from '@/src/contracts/api';
 
 export const dynamic = 'force-dynamic';
 const makeId = (prefix: string) => `${prefix}_${randomUUID()}`;
@@ -23,8 +30,10 @@ export async function GET(req: NextRequest) {
       snapshot = getStaticCatalogSnapshot();
     } else {
       assertDemoRuntime();
+      // Demo-only runtime note: surface=staff is gated by CAFE_DEMO_DB=1 without a real auth adapter.
+      // Production deployments must derive surface and actor roles from a verified server session.
       const { getFullApplicationSnapshot, getSurfaceSnapshot } = await import('@/src/db/service');
-      const full = await getFullApplicationSnapshot(outletSlug);
+      const full = await getFullApplicationSnapshot(outletSlug, { surface });
       snapshot = getSurfaceSnapshot(full, surface, searchParams.get('table') || undefined, searchParams.get('principal') || undefined);
     }
 
@@ -42,18 +51,19 @@ export async function GET(req: NextRequest) {
         },
       }
     );
-  } catch (error: any) {
-    console.error('Snapshot GET error:', error);
+  } catch (error: unknown) {
+    const mapped = mapApiError(error, 'SNAPSHOT_ERROR', 'Gagal memuat data kafe.');
+    if (mapped.internal) console.error(`Snapshot GET error [${requestId}]:`, error);
     return NextResponse.json(
       {
         error: {
-          code: error.code || 'SNAPSHOT_ERROR',
-          message: error.message || 'Gagal memuat data kafe.',
-          retryable: true,
+          code: mapped.code,
+          message: mapped.message,
+          retryable: mapped.retryable,
         },
         meta: { requestId },
       },
-      { status: error.status || 500 }
+      { status: mapped.status }
     );
   }
 }
@@ -62,12 +72,13 @@ export async function POST(req: NextRequest) {
   const requestId = makeId('req');
   try {
     assertDemoRuntime();
-    const body = await req.json();
-    if (!body || typeof body !== 'object' || typeof body.command !== 'string' || !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) {
-      throw new CapabilityError('INVALID_REQUEST', 'Perintah dan data permintaan wajib diisi.', 400);
-    }
-    const { command, payload } = body;
+    const rawBody = await parseJsonBodyWithLimit(req);
+    const body = validateWithSchema(snapshotCommandEnvelopeSchema, rawBody);
+    const { command } = body;
+    // Demo-only runtime note: surface/actorRole are client-asserted only while CAFE_DEMO_DB=1.
+    // Wire a real server-side staff session adapter before removing assertDemoRuntime().
     const surface = body.surface === 'staff' ? 'staff' : 'customer';
+    const payload: any = validateCommandPayload(command, body.payload);
     assertCommandAllowed(command, payload, { modules: cafeConfig.modules, surface, demo: true });
 
     // Staff assurance check (Spec 4.2, A04: customer OTP login alone does not grant staff API access)
@@ -114,16 +125,24 @@ export async function POST(req: NextRequest) {
 
     switch (command) {
       case 'CREATE_PRESENCE_CHALLENGE':
-        result = await createPresenceChallenge(payload.principalId || 'guest_default');
+        result = await createPresenceChallenge(typeof payload.principalId === 'string' && payload.principalId.trim() ? payload.principalId.trim() : 'guest_default');
         break;
-      case 'VERIFY_PRESENCE':
-        result = await verifyCustomerPresence(payload);
+      case 'VERIFY_PRESENCE': {
+        const sanitizedPresence = surface === 'customer'
+          ? { ...payload, staffOverrideBy: undefined, surface }
+          : { ...payload, surface };
+        result = await verifyCustomerPresence(sanitizedPresence as any);
         break;
+      }
       case 'CREATE_QUOTE':
-        result = await createQuoteForCart({ ...payload, source: surface });
+        result = await createQuoteForCart({ ...(payload as any), source: surface });
         break;
       case 'SUBMIT_ORDER_REQUEST':
-        result = await submitCustomerOrderRequest(payload);
+        result = await submitCustomerOrderRequest(
+          surface === 'customer'
+            ? { ...(payload as any), presenceVerified: false, verifyPresenceOnServer: true }
+            : (payload as any)
+        );
         break;
       case 'ACCEPT_ORDER_REQUEST':
         result = await acceptOrderRequestByStaff(payload);
@@ -196,7 +215,12 @@ export async function POST(req: NextRequest) {
         );
     }
 
-    const updatedSnapshot = getSurfaceSnapshot(await getFullApplicationSnapshot(), surface, body.tableId || payload.tableId, body.principalId || payload.principalId);
+    const updatedSnapshot = getSurfaceSnapshot(
+      await getFullApplicationSnapshot(undefined, { surface }),
+      surface,
+      body.tableId || (typeof payload.tableId === 'string' ? payload.tableId : undefined),
+      body.principalId || (typeof payload.principalId === 'string' ? payload.principalId : undefined)
+    );
 
     return NextResponse.json({
       data: {
@@ -208,20 +232,19 @@ export async function POST(req: NextRequest) {
         serverTime: new Date().toISOString(),
       },
     });
-  } catch (error: any) {
-    console.error('API v1 POST command error:', error);
-    const status =
-      error.status || (error.code === 'IDEMPOTENCY_CONFLICT' || error.code === 'QUOTE_CHANGED' ? 409 : 422);
+  } catch (error: unknown) {
+    const mapped = mapApiError(error, 'DOMAIN_RULE_VIOLATION', 'Tindakan tidak dapat diproses.');
+    if (mapped.internal) console.error(`API v1 POST command error [${requestId}]:`, error);
     return NextResponse.json(
       {
         error: {
-          code: error.code || 'DOMAIN_RULE_VIOLATION',
-          message: error.message || 'Tindakan tidak dapat diproses.',
-          retryable: false,
+          code: mapped.code,
+          message: mapped.message,
+          retryable: mapped.retryable,
         },
         meta: { requestId },
       },
-      { status }
+      { status: mapped.status }
     );
   }
 }

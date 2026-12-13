@@ -32,12 +32,17 @@ function PublishedList({ records }: { records: ContentRecord[] }) {
   })}</div>;
 }
 
+const storyDateFormatters = {
+  id: new Intl.DateTimeFormat('id-ID', { dateStyle: 'long', timeZone: 'UTC' }),
+  en: new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }),
+};
+
 function StoryDate({ data }: { data: ContentData }) {
   const { lang } = useApp();
   const date = typeof data.attributes.date === 'string' ? data.attributes.date : '';
   const parsed = new Date(`${date}T00:00:00Z`);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.getTime())) return null;
-  return <time className="institution-story-date" dateTime={date}>{new Intl.DateTimeFormat(lang === 'id' ? 'id-ID' : 'en-GB', { dateStyle: 'long', timeZone: 'UTC' }).format(parsed)}</time>;
+  return <time className="institution-story-date" dateTime={date}>{storyDateFormatters[lang].format(parsed)}</time>;
 }
 
 function TeacherCard({ person }: { person: Tutor }) {

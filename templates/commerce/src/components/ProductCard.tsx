@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { t, sampleText, choose } from '../lib/language';
 import { Button as ShadcnButton } from './ui/button';
 import { Heart } from 'lucide-react';
@@ -7,9 +8,9 @@ import { money } from '../lib/format';
 import { api } from '../lib/api';
 import { IconButton, ProductImage } from './ui';
 
-export function ProductCard({ product, index = 0, row = false }: { product: Product; index?: number; row?: boolean }) {
-  const { data, setProduct, notify, refresh, appearance } = useCommerce(); const stock = product.variants.reduce((sum, variant) => sum + variant.stock, 0); const wished = data?.wishlist.includes(product.id);
-  const toggleWishlist = async () => { try { await api.wishlist(product.id); await refresh(); notify(wished ? 'Produk dihapus dari simpanan.' : 'Produk disimpan.'); } catch (error) { notify(error instanceof Error ? error.message : 'Produk belum tersimpan.', 'error'); } };
+export const ProductCard = memo(function ProductCard({ product, index = 0, row = false }: { product: Product; index?: number; row?: boolean }) {
+  const { data, setProduct, notify, setWishlist, appearance } = useCommerce(); const stock = product.variants.reduce((sum, variant) => sum + variant.stock, 0); const wished = data?.wishlist.includes(product.id);
+  const toggleWishlist = async () => { try { const { wishlist } = await api.wishlist(product.id); setWishlist(wishlist); notify(wished ? 'Produk dihapus dari simpanan.' : 'Produk disimpan.'); } catch (error) { notify(error instanceof Error ? error.message : 'Produk belum tersimpan.', 'error'); } };
   const name = sampleText(product.name);
   const openLabel = choose(`Lihat ${name}${stock ? '' : ' · Stok habis'}`, `View ${name}${stock ? '' : ' (Out of stock)'}`);
   return <article className={`product-card product-card-${appearance.card} ${row ? 'product-row' : ''}`}>
@@ -27,4 +28,4 @@ export function ProductCard({ product, index = 0, row = false }: { product: Prod
     {row && <span className="row-stock">{stock ? choose(`${stock} tersedia`, `${stock} in stock`) : t("Stok habis")}</span>}
     {data?.capabilities.wishlist && <IconButton label={wished ? choose(`Hapus ${name} dari simpanan`, `Remove ${name} from saved items`) : choose(`Simpan ${name}`, `Save ${name}`)} className={`product-save ${wished ? 'is-saved' : ''}`} onClick={() => void toggleWishlist()}><Heart size={17} fill={wished ? 'currentColor' : 'none'} /></IconButton>}
   </article>;
-}
+});

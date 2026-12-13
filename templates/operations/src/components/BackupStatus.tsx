@@ -8,9 +8,9 @@ type Status = Omit<BackupStatus,'cleanupCursor'> & {enabled:boolean;retentionDay
 export function BackupStatusPanel(){
  const {state,session,t}=useOperations(),errorText=useErrorText();
  const [status,setStatus]=useState<Status|null>(null),[error,setError]=useState<unknown>(null),[loading,setLoading]=useState(false),[reload,setReload]=useState(0);
- useEffect(()=>{let active=true;setLoading(true);setStatus(null);setError(null);
-  request<Status>('/api/backup/status').then(value=>{if(active)setStatus(value);}).catch(e=>{if(active)setError(e);}).finally(()=>{if(active)setLoading(false);});
-  return()=>{active=false;};
+ useEffect(()=>{let active=true;const controller=new AbortController();setLoading(true);setStatus(null);setError(null);
+  request<Status>('/api/backup/status',{signal:controller.signal}).then(value=>{if(active)setStatus(value);}).catch(e=>{if(active)setError(e);}).finally(()=>{if(active)setLoading(false);});
+  return()=>{active=false;controller.abort();};
  },[state?.businessId,session?.user?.id,reload]);
  return <Panel title={t('Cadangan terjadwal','Scheduled backups')} action={<Button variant="outline" disabled={loading} onClick={()=>setReload(v=>v+1)}>{t('Periksa status','Check status')}</Button>}>
   <div className="op-stack">

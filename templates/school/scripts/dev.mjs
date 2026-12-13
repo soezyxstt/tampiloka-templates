@@ -37,7 +37,10 @@ const server = http.createServer(async (req, res) => {
             chunks.push(chunk);
         }
         const response = await handle(new Request(`http://${req.headers.host}${req.url}`, { method: req.method, headers: req.headers, body: ['GET', 'HEAD'].includes(req.method) ? undefined : Buffer.concat(chunks) }), env);
-        res.writeHead(response.status, Object.fromEntries(response.headers));
+        const headers = Object.fromEntries(response.headers);
+        const setCookies = response.headers.getSetCookie?.();
+        if (setCookies && setCookies.length > 0) headers['set-cookie'] = setCookies;
+        res.writeHead(response.status, headers);
         res.end(Buffer.from(await response.arrayBuffer()));
     }
     catch {

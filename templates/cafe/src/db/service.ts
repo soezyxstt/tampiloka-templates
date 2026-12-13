@@ -80,7 +80,7 @@ import {
   hasFormulaInjectionPrefix,
   type Point2D,
 } from '../domain/rules.ts';
-import { eq, and, desc, asc, inArray, isNull } from 'drizzle-orm';
+import { eq, and, or, desc, asc, inArray, isNull, gte, gt } from 'drizzle-orm';
 import { cafeConfig, isModuleEnabled } from '../config/cafe.ts';
 import { filterSnapshotByModules, type Surface } from '../domain/capabilities.ts';
 import { assertDemoRuntime, assertValidOutlet } from './runtime.ts';
@@ -132,8 +132,27 @@ async function createSeatedVisit(tx: CafeTransaction, table: typeof cafeTables.$
 
 type StockRequirement = { poolId: string; quantity: number };
 
+const SNAPSHOT_HISTORY_LIMIT = 200;
+const SNAPSHOT_UNITS_LIMIT = 500;
+const SNAPSHOT_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+function groupBy<T, K>(rows: readonly T[], keyFn: (row: T) => K | null | undefined): Map<K, T[]> {
+  const map = new Map<K, T[]>();
+  for (const row of rows) {
+    const key = keyFn(row);
+    if (key === null || key === undefined) continue;
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = [];
+      map.set(key, bucket);
+    }
+    bucket.push(row);
+  }
+  return map;
+}
+
 async function unitStockRequirements(tx: CafeTransaction, unit: typeof orderItemUnits.$inferSelect): Promise<StockRequirement[]> {
-  const [line] = await tx.select().from(orderLines).where(eq(orderLines.id, unit.orderLineId));
+  const [line] = await tx.select().from(orderLines).where(and(eq(orderLines.id, unit.orderLineId), eq(orderLines.outletId, DEFAULT_OUTLET_ID)));
   const snapshot = line?.modifiersSnapshotJson as { stockConsumptions?: StockRequirement[] } | undefined;
   if (snapshot && !Array.isArray(snapshot) && Array.isArray(snapshot.stockConsumptions)) return snapshot.stockConsumptions;
   // Legacy sample orders only tracked their base variant.
@@ -141,26 +160,26 @@ async function unitStockRequirements(tx: CafeTransaction, unit: typeof orderItem
 }
 
 async function releaseSettledPrepayUnits(tx: CafeTransaction, bill: typeof bills.$inferSelect, actorName: string) {
-  const billAllocations = await tx.select().from(billUnitAllocations).where(and(eq(billUnitAllocations.billId, bill.id), eq(billUnitAllocations.active, true)));
+  const billAllocations = await tx.select().from(billUnitAllocations).where(and(eq(billUnitAllocations.billId, bill.id), eq(billUnitAllocations.outletId, DEFAULT_OUTLET_ID), eq(billUnitAllocations.active, true)));
   if (!billAllocations.length) return;
-  const allocatedUnits = await tx.select().from(orderItemUnits).where(inArray(orderItemUnits.id, billAllocations.map(allocation => allocation.orderUnitId)));
+  const allocatedUnits = await tx.select().from(orderItemUnits).where(and(inArray(orderItemUnits.id, billAllocations.map(allocation => allocation.orderUnitId)), eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID)));
   // A merged bill can contain multiple original promotion/funding groups. Each
   // group must inspect every active allocation, including siblings split off earlier.
   for (const fundingGroupId of new Set(allocatedUnits.map(unit => unit.fundingGroupId))) {
-    const groupUnits = await tx.select().from(orderItemUnits).where(eq(orderItemUnits.fundingGroupId, fundingGroupId));
-    const allocations = await tx.select().from(billUnitAllocations).where(and(inArray(billUnitAllocations.orderUnitId, groupUnits.map(unit => unit.id)), eq(billUnitAllocations.active, true)));
+    const groupUnits = await tx.select().from(orderItemUnits).where(and(eq(orderItemUnits.fundingGroupId, fundingGroupId), eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID)));
+    const allocations = await tx.select().from(billUnitAllocations).where(and(inArray(billUnitAllocations.orderUnitId, groupUnits.map(unit => unit.id)), eq(billUnitAllocations.outletId, DEFAULT_OUTLET_ID), eq(billUnitAllocations.active, true)));
     const billIds = [...new Set(allocations.map(allocation => allocation.billId))];
     if (!billIds.length) continue;
-    const groupBills = await tx.select().from(bills).where(inArray(bills.id, billIds));
+    const groupBills = await tx.select().from(bills).where(and(inArray(bills.id, billIds), eq(bills.outletId, DEFAULT_OUTLET_ID)));
     if (!canReleasePromoGroupToKitchen({ paymentPolicy: 'PREPAY', groupBills: groupBills.map(entry => ({ billId: entry.id, paymentState: entry.paymentState, lifecycle: entry.lifecycle })) })) continue;
     for (const unit of groupUnits.filter(unit => unit.fulfillmentStatus === 'HELD_FOR_PAYMENT')) {
-      await tx.update(orderItemUnits).set({ fulfillmentStatus: 'QUEUED', queuedAt: new Date(), version: unit.version + 1 }).where(eq(orderItemUnits.id, unit.id));
+      await tx.update(orderItemUnits).set({ fulfillmentStatus: 'QUEUED', queuedAt: new Date(), version: unit.version + 1 }).where(and(eq(orderItemUnits.id, unit.id), eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID)));
       for (const requirement of await unitStockRequirements(tx, unit)) {
-        const [pool] = await tx.select().from(stockPools).where(eq(stockPools.id, requirement.poolId));
+        const [pool] = await tx.select().from(stockPools).where(and(eq(stockPools.id, requirement.poolId), eq(stockPools.outletId, DEFAULT_OUTLET_ID)));
         if (!pool || pool.mode !== 'FINITE') continue;
         if (pool.reserved < requirement.quantity || pool.onHand < requirement.quantity) throw operationError('STOCK_RESERVATION_INVALID', 'Reservasi stok pesanan tidak sesuai. Periksa stok sebelum melepas ke dapur.');
         const onHand = pool.onHand - requirement.quantity;
-        await tx.update(stockPools).set({ onHand, reserved: pool.reserved - requirement.quantity, version: pool.version + 1 }).where(eq(stockPools.id, pool.id));
+        await tx.update(stockPools).set({ onHand, reserved: pool.reserved - requirement.quantity, version: pool.version + 1 }).where(and(eq(stockPools.id, pool.id), eq(stockPools.outletId, DEFAULT_OUTLET_ID)));
         await tx.insert(stockMovements).values({ id: makeId('smov'), tenantId: DEFAULT_TENANT_ID, outletId: DEFAULT_OUTLET_ID, poolId: pool.id, orderUnitId: unit.id, type: 'CONSUME', quantity: requirement.quantity, beforeOnHand: pool.onHand, afterOnHand: onHand, actor: actorName, reason: 'Pelepasan pesanan setelah seluruh kewajiban PREPAY selesai', effectKey: `eff_settle_consume_${unit.id}_${pool.id}` });
       }
     }
@@ -193,11 +212,14 @@ export async function getOrCreateFirebaseUser(uid: string, email: string, name?:
   }
 }
 
-export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLUG) {
+export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLUG, options?: { surface?: Surface }) {
   assertDemoRuntime();
   assertValidOutlet(outletSlug, DEFAULT_OUTLET_SLUG);
   try {
     await ensureSeeded();
+
+    const includeStaffOnly = options?.surface !== 'customer';
+    const historyWindowStart = new Date(Date.now() - SNAPSHOT_HISTORY_WINDOW_MS);
 
     const [
       outletRows,
@@ -248,38 +270,38 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       db.select().from(modifierGroups).where(eq(modifierGroups.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(modifierGroups.sortOrder)),
       db.select().from(modifierOptions).where(eq(modifierOptions.outletId, DEFAULT_OUTLET_ID)),
       db.select().from(stockPools).where(eq(stockPools.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(stations).where(eq(stations.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(rooms).where(eq(rooms.outletId, DEFAULT_OUTLET_ID)),
+      includeStaffOnly ? db.select().from(stations).where(eq(stations.outletId, DEFAULT_OUTLET_ID)) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(rooms).where(eq(rooms.outletId, DEFAULT_OUTLET_ID)) : Promise.resolve([]),
       db.select().from(cafeTables).where(eq(cafeTables.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(cafeTables.label)),
-      db.select().from(layoutVersions).where(eq(layoutVersions.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(layoutVersions.revision)),
-      db.select().from(visits).where(eq(visits.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(visits.openedAt)),
-      db.select().from(visitParticipants).where(eq(visitParticipants.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(joinCodes).where(eq(joinCodes.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(joinCodes.createdAt)),
-      db.select().from(quotes).where(eq(quotes.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(quotes.createdAt)),
-      db.select().from(orderRequests).where(eq(orderRequests.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(orderRequests.createdAt)),
-      db.select().from(orders).where(eq(orders.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(orders.acceptedAt)),
-      db.select().from(orderItemUnits).where(eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(orderItemUnits.createdAt)),
-      db.select().from(bills).where(eq(bills.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(bills.createdAt)),
-      db.select().from(billUnitAllocations).where(eq(billUnitAllocations.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(paymentAttempts).where(eq(paymentAttempts.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(paymentAttempts.createdAt)),
-      db.select().from(paymentReceipts).where(eq(paymentReceipts.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(paymentReceipts.receivedAt)),
-      db.select().from(financialAdjustments).where(eq(financialAdjustments.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(financialAdjustments.createdAt)),
-      db.select().from(refunds).where(eq(refunds.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(refunds.createdAt)),
-      db.select().from(reconciliationCases).where(eq(reconciliationCases.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(reconciliationCases.createdAt)),
+      includeStaffOnly ? db.select().from(layoutVersions).where(eq(layoutVersions.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(layoutVersions.revision)).limit(20) : Promise.resolve([]),
+      db.select().from(visits).where(and(eq(visits.outletId, DEFAULT_OUTLET_ID), or(eq(visits.status, 'OPEN'), gte(visits.openedAt, historyWindowStart)))).orderBy(desc(visits.openedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(visitParticipants).where(eq(visitParticipants.outletId, DEFAULT_OUTLET_ID)).limit(SNAPSHOT_UNITS_LIMIT),
+      includeStaffOnly ? db.select().from(joinCodes).where(eq(joinCodes.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(joinCodes.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
+      db.select().from(quotes).where(eq(quotes.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(quotes.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(orderRequests).where(and(eq(orderRequests.outletId, DEFAULT_OUTLET_ID), or(eq(orderRequests.state, 'REQUESTED'), gte(orderRequests.createdAt, historyWindowStart)))).orderBy(desc(orderRequests.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(orders).where(eq(orders.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(orders.acceptedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(orderItemUnits).where(and(eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID), or(inArray(orderItemUnits.fulfillmentStatus, ['HELD_FOR_PAYMENT', 'QUEUED', 'PREPARING', 'READY']), gte(orderItemUnits.createdAt, historyWindowStart)))).orderBy(asc(orderItemUnits.createdAt)).limit(SNAPSHOT_UNITS_LIMIT),
+      db.select().from(bills).where(and(eq(bills.outletId, DEFAULT_OUTLET_ID), or(eq(bills.lifecycle, 'OPEN'), gte(bills.createdAt, historyWindowStart)))).orderBy(desc(bills.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(billUnitAllocations).where(eq(billUnitAllocations.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(billUnitAllocations.createdAt)).limit(SNAPSHOT_UNITS_LIMIT),
+      db.select().from(paymentAttempts).where(and(eq(paymentAttempts.outletId, DEFAULT_OUTLET_ID), or(inArray(paymentAttempts.status, ['CREATING', 'PENDING', 'UNKNOWN']), gte(paymentAttempts.createdAt, historyWindowStart)))).orderBy(desc(paymentAttempts.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(paymentReceipts).where(eq(paymentReceipts.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(paymentReceipts.receivedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(financialAdjustments).where(eq(financialAdjustments.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(financialAdjustments.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(refunds).where(eq(refunds.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(refunds.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      includeStaffOnly ? db.select().from(reconciliationCases).where(and(eq(reconciliationCases.outletId, DEFAULT_OUTLET_ID), or(eq(reconciliationCases.state, 'OPEN'), gte(reconciliationCases.createdAt, historyWindowStart)))).orderBy(desc(reconciliationCases.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
       db.select().from(promotionRules).where(eq(promotionRules.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(rewardEntitlements).where(eq(rewardEntitlements.tenantId, DEFAULT_TENANT_ID)),
-      db.select().from(customerMemberships).where(eq(customerMemberships.tenantId, DEFAULT_TENANT_ID)),
+      includeStaffOnly ? db.select().from(rewardEntitlements).where(eq(rewardEntitlements.tenantId, DEFAULT_TENANT_ID)) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(customerMemberships).where(eq(customerMemberships.tenantId, DEFAULT_TENANT_ID)) : Promise.resolve([]),
       db.select().from(wifiNetworks).where(eq(wifiNetworks.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(wifiNetworks.sortOrder)),
-      db.select().from(serviceRequests).where(eq(serviceRequests.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(serviceRequests.createdAt)),
-      db.select().from(waitlistEntries).where(eq(waitlistEntries.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(waitlistEntries.createdAt)),
-      db.select().from(feedbackEntries).where(eq(feedbackEntries.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(feedbackEntries.createdAt)),
-      db.select().from(cashShifts).where(eq(cashShifts.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(cashShifts.openedAt)),
-      db.select().from(cashMovements).where(eq(cashMovements.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(cashMovements.createdAt)),
-      db.select().from(importBatches).where(eq(importBatches.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(importBatches.createdAt)),
-      db.select().from(staffOutletRoles).where(eq(staffOutletRoles.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(staffSessionAssurances).where(eq(staffSessionAssurances.outletId, DEFAULT_OUTLET_ID)),
-      db.select().from(stockMovements).where(eq(stockMovements.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(stockMovements.createdAt)),
-      db.select().from(auditEvents).where(eq(auditEvents.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(auditEvents.createdAt)),
+      db.select().from(serviceRequests).where(and(eq(serviceRequests.outletId, DEFAULT_OUTLET_ID), or(inArray(serviceRequests.state, ['OPEN', 'ACKNOWLEDGED']), gte(serviceRequests.createdAt, historyWindowStart)))).orderBy(desc(serviceRequests.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(waitlistEntries).where(and(eq(waitlistEntries.outletId, DEFAULT_OUTLET_ID), or(inArray(waitlistEntries.status, ['WAITING', 'CALLED']), gte(waitlistEntries.createdAt, historyWindowStart)))).orderBy(asc(waitlistEntries.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      includeStaffOnly ? db.select().from(feedbackEntries).where(eq(feedbackEntries.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(feedbackEntries.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(cashShifts).where(and(eq(cashShifts.outletId, DEFAULT_OUTLET_ID), or(eq(cashShifts.state, 'OPEN'), gte(cashShifts.openedAt, historyWindowStart)))).orderBy(desc(cashShifts.openedAt)).limit(50) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(cashMovements).where(eq(cashMovements.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(cashMovements.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(importBatches).where(eq(importBatches.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(importBatches.createdAt)).limit(50) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(staffOutletRoles).where(eq(staffOutletRoles.outletId, DEFAULT_OUTLET_ID)) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(staffSessionAssurances).where(eq(staffSessionAssurances.outletId, DEFAULT_OUTLET_ID)) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(stockMovements).where(eq(stockMovements.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(stockMovements.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
+      includeStaffOnly ? db.select().from(auditEvents).where(eq(auditEvents.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(auditEvents.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
       db.select().from(paymentAccounts).where(eq(paymentAccounts.outletId, DEFAULT_OUTLET_ID)),
     ]);
 
@@ -288,29 +310,28 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       slug: cafeConfig.venue.outletSlug,
     };
     const poolMap = new Map(poolRows.map((p) => [p.id, p]));
+    const variantsByMenuItem = groupBy(variantRows, (v) => v.menuItemId);
+    const activeModGroupsByMenuItem = groupBy(modGroupRows.filter((g) => g.active), (g) => g.menuItemId);
+    const activeModOptionsByGroup = groupBy(modOptionRows.filter((o) => o.active), (o) => o.groupId);
 
     const catalog = itemRows.map((item) => {
-      const variants = variantRows
-        .filter((v) => v.menuItemId === item.id)
-        .map((v) => {
-          const pool = v.stockPoolId ? poolMap.get(v.stockPoolId) : undefined;
-          const availableUnits = pool
-            ? Math.floor(computeAvailableStock(pool) / Math.max(1, v.consumptionUnits))
-            : 999;
-          return {
-            ...v,
-            availableToSell: item.manualSoldOut || !item.active || !v.active ? 0 : availableUnits,
-            poolName: pool?.name ?? 'Tak terbatas',
-            poolMode: pool?.mode ?? 'UNLIMITED',
-          };
-        });
+      const variants = (variantsByMenuItem.get(item.id) || []).map((v) => {
+        const pool = v.stockPoolId ? poolMap.get(v.stockPoolId) : undefined;
+        const availableUnits = pool
+          ? Math.floor(computeAvailableStock(pool) / Math.max(1, v.consumptionUnits))
+          : 999;
+        return {
+          ...v,
+          availableToSell: item.manualSoldOut || !item.active || !v.active ? 0 : availableUnits,
+          poolName: pool?.name ?? 'Tak terbatas',
+          poolMode: pool?.mode ?? 'UNLIMITED',
+        };
+      });
 
-      const modGroups = modGroupRows
-        .filter((g) => g.menuItemId === item.id && g.active)
-        .map((g) => ({
-          ...g,
-          options: modOptionRows.filter((o) => o.groupId === g.id && o.active),
-        }));
+      const modGroups = (activeModGroupsByMenuItem.get(item.id) || []).map((g) => ({
+        ...g,
+        options: activeModOptionsByGroup.get(g.id) || [],
+      }));
 
       const totalAvailable = variants.reduce((sum, v) => sum + v.availableToSell, 0);
       const sched = (item.scheduleJson as any) || {};
@@ -330,6 +351,19 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       };
     });
 
+    const unitById = new Map(unitRows.map((u) => [u.id, u]));
+    const activeAllocationsByBill = groupBy(allocationRows.filter((a) => a.active), (a) => a.billId);
+    const attemptsByBill = groupBy(attemptRows, (att) => att.billId);
+    const receiptsByBill = groupBy(receiptRows, (r) => r.billId);
+    const adjustmentsByBill = groupBy(adjustmentRows, (adj) => adj.billId);
+    const refundsByBill = groupBy(refundRows, (rf) => rf.billId);
+
+    const billsByVisit = groupBy(billRows, (b) => b.visitId);
+    const unitsByVisit = groupBy(unitRows, (u) => u.visitId);
+    const requestsByVisit = groupBy(requestRows, (r) => r.visitId);
+    const serviceReqsByVisit = groupBy(serviceReqRows, (sr) => sr.visitId);
+
+    const nowMs = Date.now();
     const snapshot = {
       outlet,
       runtime: { demo: true as const },
@@ -345,24 +379,48 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       rooms: roomRows,
       tables: tableRows,
       layoutVersions: layoutRows,
-      visits: visitRows.map(visit => ({ ...visit, lifecycleSummary: summarizeVisitLifecycle({ visitId: visit.id, bills: billRows, orderUnits: unitRows, orderRequests: requestRows, paymentAttempts: attemptRows, refunds: refundRows, serviceRequests: serviceReqRows }) })),
+      visits: visitRows.map((visit) => {
+        const visitBills = billsByVisit.get(visit.id) || [];
+        const visitAttempts = visitBills.flatMap((b) => attemptsByBill.get(b.id) || []);
+        const visitRefunds = visitBills.flatMap((b) => refundsByBill.get(b.id) || []);
+        return {
+          ...visit,
+          lifecycleSummary: summarizeVisitLifecycle({
+            visitId: visit.id,
+            bills: visitBills,
+            orderUnits: unitsByVisit.get(visit.id) || [],
+            orderRequests: requestsByVisit.get(visit.id) || [],
+            paymentAttempts: visitAttempts,
+            refunds: visitRefunds,
+            serviceRequests: serviceReqsByVisit.get(visit.id) || [],
+            now: nowMs,
+          }),
+        };
+      }),
       participants: participantRows,
       joinCodes: joinCodeRows,
-      quotes: quoteRows.map((quote) => ({ ...quote, expired: new Date(quote.expiresAt).getTime() <= Date.now() })),
-      orderRequests: requestRows.map((request) => request.state === 'REQUESTED' && new Date(request.expiresAt).getTime() <= Date.now()
+      quotes: quoteRows.map((quote) => ({ ...quote, expired: new Date(quote.expiresAt).getTime() <= nowMs })),
+      orderRequests: requestRows.map((request) => request.state === 'REQUESTED' && new Date(request.expiresAt).getTime() <= nowMs
         ? { ...request, state: 'EXPIRED', reason: 'Permintaan sudah kedaluwarsa. Kirim ulang dari keranjang.' }
         : request),
       orders: orderRows,
       orderUnits: unitRows,
       bills: billRows.map((b) => {
-        const activeUnitIds = allocationRows
-          .filter((a) => a.billId === b.id && a.active)
-          .map((a) => a.orderUnitId);
-        const allocatedUnits = unitRows.filter((u) => activeUnitIds.includes(u.id));
-        const attempts = attemptRows.filter((att) => att.billId === b.id);
-        const receipts = receiptRows.filter((r) => r.billId === b.id);
-        const adjustments = adjustmentRows.filter((adj) => adj.billId === b.id);
-        const billRefunds = refundRows.filter((rf) => rf.billId === b.id);
+        const billAllocs = activeAllocationsByBill.get(b.id) || [];
+        const allocatedUnits: typeof unitRows = [];
+        const seenUnits = new Set<string>();
+        for (const alloc of billAllocs) {
+          if (seenUnits.has(alloc.orderUnitId)) continue;
+          const unit = unitById.get(alloc.orderUnitId);
+          if (unit) {
+            seenUnits.add(alloc.orderUnitId);
+            allocatedUnits.push(unit);
+          }
+        }
+        const attempts = attemptsByBill.get(b.id) || [];
+        const receipts = receiptsByBill.get(b.id) || [];
+        const adjustments = adjustmentsByBill.get(b.id) || [];
+        const billRefunds = refundsByBill.get(b.id) || [];
         const hasActiveExternalAttempt = attempts.some(
           (att) => att.isExternal && ['CREATING', 'PENDING', 'UNKNOWN'].includes(att.status)
         );
@@ -471,6 +529,7 @@ export async function createPresenceChallenge(principalId: string) {
 
 export async function verifyCustomerPresence(input: {
   principalId: string;
+  surface?: Surface;
   nonce?: string;
   lat?: number;
   lng?: number;
@@ -483,7 +542,8 @@ export async function verifyCustomerPresence(input: {
     const outletRows = await db.select().from(outlets).where(eq(outlets.id, DEFAULT_OUTLET_ID));
     const outlet = outletRows[0];
 
-    if (input.staffOverrideBy) {
+    // Never allow customer-surface callers to self-assert a staff override.
+    if (input.staffOverrideBy && input.surface !== 'customer') {
       const id = makeId('pchk');
       await db.insert(presenceChecks).values({
         id,
@@ -520,7 +580,7 @@ export async function verifyCustomerPresence(input: {
           message: 'Kode gabung meja tidak ditemukan.',
         };
       }
-      const [codeVisit] = await db.select().from(visits).where(eq(visits.id, found.visitId));
+      const [codeVisit] = await db.select().from(visits).where(and(eq(visits.id, found.visitId), eq(visits.outletId, DEFAULT_OUTLET_ID)));
       if (!codeVisit || codeVisit.status !== 'OPEN' || found.usedAt || new Date(found.expiresAt).getTime() <= Date.now()) {
         return {
           eligible: false,
@@ -529,10 +589,23 @@ export async function verifyCustomerPresence(input: {
           message: 'Kode gabung meja sudah terpakai atau kedaluwarsa.',
         };
       }
+      const now = new Date();
       await db
         .update(joinCodes)
-        .set({ usedBy: input.principalId, usedAt: new Date() })
-        .where(eq(joinCodes.id, found.id));
+        .set({ usedBy: input.principalId, usedAt: now })
+        .where(and(eq(joinCodes.id, found.id), eq(joinCodes.outletId, DEFAULT_OUTLET_ID)));
+      await db.insert(presenceChecks).values({
+        id: makeId('pchk'),
+        tenantId: DEFAULT_TENANT_ID,
+        outletId: DEFAULT_OUTLET_ID,
+        principalId: input.principalId,
+        nonce: `join_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        distanceMeters: 0,
+        accuracyMeters: 0,
+        result: 'STAFF_JOIN_CODE',
+        expiresAt: new Date(now.getTime() + 8 * 60 * 60 * 1000),
+        usedAt: now,
+      });
 
       return {
         eligible: true,
@@ -543,13 +616,36 @@ export async function verifyCustomerPresence(input: {
       };
     }
 
-    if (typeof input.lat !== 'number' || typeof input.lng !== 'number') {
+    if (typeof input.lat !== 'number' || typeof input.lng !== 'number' || !Number.isFinite(input.lat) || !Number.isFinite(input.lng)) {
       return {
         eligible: false,
         result: 'DENIED',
         distanceMeters: null,
         message: 'Lokasi belum terbaca. Coba lagi atau minta bantuan staf.',
       };
+    }
+
+    let existingChallenge: typeof presenceChecks.$inferSelect | undefined;
+    let nonceValid = true;
+    if (input.nonce) {
+      const [challenge] = await db
+        .select()
+        .from(presenceChecks)
+        .where(
+          and(
+            eq(presenceChecks.outletId, DEFAULT_OUTLET_ID),
+            eq(presenceChecks.principalId, input.principalId),
+            eq(presenceChecks.nonce, input.nonce)
+          )
+        )
+        .limit(1);
+      existingChallenge = challenge;
+      nonceValid = Boolean(
+        challenge &&
+        challenge.result === 'PENDING' &&
+        !challenge.usedAt &&
+        new Date(challenge.expiresAt).getTime() > Date.now()
+      );
     }
 
     const evaluation = evaluatePresenceCheck({
@@ -560,21 +656,36 @@ export async function verifyCustomerPresence(input: {
       clientLat: input.lat,
       clientLng: input.lng,
       clientAccuracyMeters: input.accuracyMeters ?? 20,
-      nonceValid: true,
+      nonceValid,
     });
 
-    await db.insert(presenceChecks).values({
-      id: makeId('pchk'),
-      tenantId: DEFAULT_TENANT_ID,
-      outletId: DEFAULT_OUTLET_ID,
-      principalId: input.principalId,
-      nonce: input.nonce || `nonce_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      distanceMeters: evaluation.distanceMeters,
-      accuracyMeters: Math.round(input.accuracyMeters ?? 20),
-      result: evaluation.result,
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-      usedAt: new Date(),
-    });
+    const now = new Date();
+    const verifiedExpiresAt = new Date(now.getTime() + 15 * 60 * 1000);
+    if (existingChallenge && nonceValid) {
+      await db
+        .update(presenceChecks)
+        .set({
+          distanceMeters: evaluation.distanceMeters,
+          accuracyMeters: Math.round(input.accuracyMeters ?? 20),
+          result: evaluation.result,
+          expiresAt: evaluation.eligible ? verifiedExpiresAt : existingChallenge.expiresAt,
+          usedAt: now,
+        })
+        .where(and(eq(presenceChecks.id, existingChallenge.id), eq(presenceChecks.outletId, DEFAULT_OUTLET_ID)));
+    } else if (!input.nonce) {
+      await db.insert(presenceChecks).values({
+        id: makeId('pchk'),
+        tenantId: DEFAULT_TENANT_ID,
+        outletId: DEFAULT_OUTLET_ID,
+        principalId: input.principalId,
+        nonce: `nonce_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        distanceMeters: evaluation.distanceMeters,
+        accuracyMeters: Math.round(input.accuracyMeters ?? 20),
+        result: evaluation.result,
+        expiresAt: verifiedExpiresAt,
+        usedAt: now,
+      });
+    }
 
     return evaluation;
   } catch (error) {
@@ -879,7 +990,8 @@ export async function submitCustomerOrderRequest(input: {
   customerName: string;
   mode: 'DINE_IN' | 'TAKEAWAY';
   tableId?: string;
-  presenceVerified: boolean;
+  presenceVerified?: boolean;
+  verifyPresenceOnServer?: boolean;
   tableQrToken?: string;
   idempotencyKey: string;
 }) {
@@ -931,12 +1043,50 @@ export async function submitCustomerOrderRequest(input: {
       }
       tableQrValidated = true;
     }
-    if (input.mode === 'DINE_IN' && !input.presenceVerified && !tableQrValidated) {
+
+    let serverPresenceVerified = false;
+    if (input.mode === 'DINE_IN' && !tableQrValidated) {
+      if (input.verifyPresenceOnServer) {
+        const now = new Date();
+        const validChecks = await tx
+          .select({ id: presenceChecks.id })
+          .from(presenceChecks)
+          .where(
+            and(
+              eq(presenceChecks.outletId, DEFAULT_OUTLET_ID),
+              eq(presenceChecks.principalId, input.principalId),
+              inArray(presenceChecks.result, ['GEO_ELIGIBLE', 'STAFF_ASSISTED', 'STAFF_JOIN_CODE']),
+              gt(presenceChecks.expiresAt, now)
+            )
+          )
+          .limit(1);
+        serverPresenceVerified = validChecks.length > 0;
+        if (!serverPresenceVerified) {
+          const activeParticipant = await tx
+            .select({ id: visitParticipants.id })
+            .from(visitParticipants)
+            .where(
+              and(
+                eq(visitParticipants.outletId, DEFAULT_OUTLET_ID),
+                eq(visitParticipants.principalId, input.principalId),
+                eq(visitParticipants.status, 'ACTIVE'),
+                gt(visitParticipants.expiresAt, now)
+              )
+            )
+            .limit(1);
+          serverPresenceVerified = activeParticipant.length > 0;
+        }
+      } else {
+        serverPresenceVerified = Boolean(input.presenceVerified);
+      }
+    }
+    const effectivePresenceVerified = tableQrValidated || serverPresenceVerified;
+    if (input.mode === 'DINE_IN' && !effectivePresenceVerified) {
       throw new Error('Kehadiran lokasi belum terverifikasi. Pindai QR meja, gunakan cek GPS, atau kode staf.');
     }
 
 
-    const quoteRows = await tx.select().from(quotes).where(eq(quotes.id, input.quoteId));
+    const quoteRows = await tx.select().from(quotes).where(and(eq(quotes.id, input.quoteId), eq(quotes.outletId, DEFAULT_OUTLET_ID)));
     const quote = quoteRows[0];
     if (!quote) {
       throw new Error('Quote harga tidak ditemukan. Silakan hitung ulang keranjang.');
@@ -965,7 +1115,7 @@ export async function submitCustomerOrderRequest(input: {
       if (!input.tableId) {
         throw new Error('Meja wajib dipilih untuk pesanan makan di tempat.');
       }
-      const tblRows = await tx.select().from(cafeTables).where(eq(cafeTables.id, input.tableId));
+      const tblRows = await tx.select().from(cafeTables).where(and(eq(cafeTables.id, input.tableId), eq(cafeTables.outletId, DEFAULT_OUTLET_ID)));
       const tbl = tblRows[0];
       if (!tbl || !tbl.active || !['AVAILABLE', 'OCCUPIED'].includes(tbl.physicalState)) {
         throw new Error('Meja sedang tidak dapat digunakan.');
@@ -1004,7 +1154,7 @@ export async function submitCustomerOrderRequest(input: {
       tableLabel,
       tableVersion,
       visitId: existingOpenVisitId,
-      presenceVerified: Boolean(input.presenceVerified),
+      presenceVerified: effectivePresenceVerified,
       state: 'REQUESTED',
       idempotencyKey: input.idempotencyKey,
       expiresAt,
@@ -1453,24 +1603,28 @@ export async function transitionOrderUnits(input: {
 }) {
   try {
     await ensureSeeded();
-    if (!input.unitIds || input.unitIds.length === 0) {
-      throw new Error('Pilih minimal satu porsi unit untuk diperbarui.');
+    if (!Array.isArray(input.unitIds) || input.unitIds.length === 0 || input.unitIds.length > 200) {
+      throw operationError('INVALID_UNIT_IDS', 'Pilih minimal satu porsi unit untuk diperbarui (maksimal 200 unit).');
     }
 
     return await withOutletTransaction(async (tx) => {
       const units = await tx
         .select()
         .from(orderItemUnits)
-        .where(inArray(orderItemUnits.id, input.unitIds));
+        .where(and(inArray(orderItemUnits.id, input.unitIds), eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID)));
 
       if (units.length !== new Set(input.unitIds).size) throw operationError('UNIT_NOT_FOUND', 'Salah satu unit pesanan tidak ditemukan.');
-      const relatedOrders = await tx.select().from(orders).where(inArray(orders.id, [...new Set(units.map(unit => unit.orderId))]));
+      const relatedOrders = await tx
+        .select()
+        .from(orders)
+        .where(and(inArray(orders.id, [...new Set(units.map(unit => unit.orderId))]), eq(orders.outletId, DEFAULT_OUTLET_ID)));
+      const orderById = new Map(relatedOrders.map((o) => [o.id, o]));
 
       const now = new Date();
       let updatedCount = 0;
 
       for (const u of units) {
-        const order = relatedOrders.find(order => order.id === u.orderId);
+        const order = orderById.get(u.orderId);
         if ((input.targetStatus === 'DELIVERED' && order?.mode !== 'DINE_IN') || (input.targetStatus === 'PICKED_UP' && order?.mode !== 'TAKEAWAY')) throw operationError('FULFILLMENT_MODE_MISMATCH', 'Gunakan status diantar untuk makan di tempat dan diserahkan untuk bungkus.');
         if (u.fulfillmentStatus === 'CANCELLED') continue;
         if (u.fulfillmentStatus === input.targetStatus) continue;

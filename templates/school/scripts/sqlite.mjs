@@ -1,11 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 export async function database(path = ':memory:') {
     const db = new DatabaseSync(path);
     db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
-    db.exec(await readFile(new URL('../migrations/0001_school.sql', import.meta.url), 'utf8'));
+    const migrationsDir = new URL('../migrations/', import.meta.url);
+    const files = (await readdir(migrationsDir)).filter(f => f.endsWith('.sql')).sort();
+    for (const file of files) {
+        db.exec(await readFile(new URL(file, migrationsDir), 'utf8'));
+    }
     return {
         raw: db,
         prepare(sql) {

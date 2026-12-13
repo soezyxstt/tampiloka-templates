@@ -19,6 +19,140 @@ function formatter(zone: string) {
     );
   return formatters.get(zone)!;
 }
+export interface OffsetSegment {
+  start: number;
+  end: number;
+  offsetMin: number;
+  offsetLabel: string;
+}
+export interface ZoneTimeline {
+  zone: string;
+  start: number;
+  end: number;
+  segments: OffsetSegment[];
+}
+function offsetInfo(ms: number, zone: string) {
+  let year = 0,
+    month = 0,
+    day = 0,
+    hour = 0,
+    minute = 0,
+    offsetLabel = "";
+  for (const part of formatter(zone).formatToParts(ms)) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+    else if (part.type === "hour") hour = Number(part.value);
+    else if (part.type === "minute") minute = Number(part.value);
+    else if (part.type === "timeZoneName") offsetLabel = part.value;
+  }
+  const localMs = Date.UTC(year, month - 1, day, hour, minute);
+  const baseMs = Math.floor(ms / 60000) * 60000;
+  return {
+    offsetMin: Math.round((localMs - baseMs) / 60000),
+    offsetLabel,
+  };
+}
+export function buildZoneTimeline(
+  start: number,
+  end: number,
+  zone: string,
+): ZoneTimeline {
+  const rangeStart = Math.floor(start / TICK) * TICK;
+  const rangeEnd = Math.max(rangeStart + TICK, Math.ceil(end / TICK) * TICK);
+  const segments: OffsetSegment[] = [];
+  const pushSegment = (
+    segStart: number,
+    segEnd: number,
+    info: { offsetMin: number; offsetLabel: string },
+  ) => {
+    if (segEnd <= segStart) return;
+    const prev = segments[segments.length - 1];
+    if (
+      prev &&
+      prev.end === segStart &&
+      prev.offsetMin === info.offsetMin &&
+      prev.offsetLabel === info.offsetLabel
+    ) {
+      prev.end = segEnd;
+    } else {
+      segments.push({
+        start: segStart,
+        end: segEnd,
+        offsetMin: info.offsetMin,
+        offsetLabel: info.offsetLabel,
+      });
+    }
+  };
+  const STEP = 12 * 3600000;
+  let curStart = rangeStart;
+  let infoA = offsetInfo(curStart, zone);
+  while (curStart < rangeEnd) {
+    const curEnd = Math.min(curStart + STEP, rangeEnd);
+    const infoB = offsetInfo(curEnd, zone);
+    if (
+      infoA.offsetMin === infoB.offsetMin &&
+      infoA.offsetLabel === infoB.offsetLabel
+    ) {
+      pushSegment(curStart, curEnd, infoA);
+    } else {
+      let lo = Math.floor(curStart / TICK);
+      let hi = Math.ceil(curEnd / TICK);
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        const infoM = offsetInfo(mid * TICK, zone);
+        if (
+          infoM.offsetMin === infoA.offsetMin &&
+          infoM.offsetLabel === infoA.offsetLabel
+        )
+          lo = mid;
+        else hi = mid;
+      }
+      const split = hi * TICK;
+      const infoSplit = offsetInfo(split, zone);
+      pushSegment(curStart, split, infoA);
+      pushSegment(split, curEnd, infoSplit);
+    }
+    curStart = curEnd;
+    infoA = infoB;
+  }
+  return { zone, start: rangeStart, end: rangeEnd, segments };
+}
+function segmentAt(
+  timeline: ZoneTimeline,
+  ms: number,
+): OffsetSegment | undefined {
+  for (const seg of timeline.segments) {
+    if (ms >= seg.start && ms < seg.end) return seg;
+  }
+  return undefined;
+}
+export function localPartsAt(timeline: ZoneTimeline, ms: number) {
+  const seg = segmentAt(timeline, ms);
+  if (!seg) {
+    const p = localTime(ms, timeline.zone);
+    return {
+      dayNum: Math.floor(Date.parse(`${p.date}T00:00:00Z`) / 86400000),
+      minute: p.minute,
+      weekday: p.weekday,
+      label: p.label,
+      offset: p.offset,
+    };
+  }
+  const totalMin = Math.floor((ms + seg.offsetMin * 60000) / 60000);
+  const dayNum = Math.floor(totalMin / 1440);
+  const minute = totalMin - dayNum * 1440;
+  const weekday = (((dayNum + 4) % 7) + 7) % 7;
+  const hour = Math.floor(minute / 60);
+  const min = minute % 60;
+  return {
+    dayNum,
+    minute,
+    weekday,
+    label: `${hour < 10 ? "0" : ""}${hour}:${min < 10 ? "0" : ""}${min}`,
+    offset: seg.offsetLabel,
+  };
+}
 export function localTime(ms: number, zone: string) {
   const p = Object.fromEntries(
     formatter(zone)
@@ -38,18 +172,33 @@ export function utcCandidates(
   date: string,
   zone: string,
   interval = 15,
+  timeline?: ZoneTimeline,
 ): number[] {
   dateOnly(date);
   const midnight = Date.parse(`${date}T00:00:00Z`),
+    rangeStart = midnight - 14 * 3600000,
+    rangeEnd = midnight + 38 * 3600000,
+    targetDayNum = Math.floor(midnight / 86400000),
     out: number[] = [];
+  const tl =
+    timeline &&
+    timeline.zone === zone &&
+    timeline.start <= rangeStart &&
+    timeline.end >= rangeEnd
+      ? timeline
+      : buildZoneTimeline(rangeStart, rangeEnd, zone);
   // Enumerating UTC instants preserves both repeated DST hours and skips nonexistent times.
-  for (
-    let ms = midnight - 14 * 3600000;
-    ms < midnight + 38 * 3600000;
-    ms += TICK
-  ) {
-    const local = localTime(ms, zone);
-    if (local.date === date && local.minute % interval === 0) out.push(ms);
+  let segIdx = 0;
+  const segs = tl.segments;
+  for (let ms = rangeStart; ms < rangeEnd; ms += TICK) {
+    while (segIdx + 1 < segs.length && ms >= segs[segIdx].end) segIdx++;
+    const seg = segs[segIdx];
+    const totalMin = Math.floor((ms + seg.offsetMin * 60000) / 60000);
+    const dayNum = Math.floor(totalMin / 1440);
+    if (dayNum === targetDayNum) {
+      const minute = totalMin - dayNum * 1440;
+      if (minute % interval === 0) out.push(ms);
+    }
   }
   return out;
 }
@@ -58,15 +207,32 @@ export function scheduleContains(
   start: number,
   end: number,
   zone: string,
+  timeline?: ZoneTimeline,
 ) {
+  if (end <= start) return true;
+  if (!schedule.length) return false;
+  const tl =
+    timeline &&
+    timeline.zone === zone &&
+    timeline.start <= start &&
+    timeline.end >= end
+      ? timeline
+      : buildZoneTimeline(start, end, zone);
+  let segIdx = 0;
+  const segs = tl.segments;
   for (let t = start; t < end; t += TICK) {
-    const p = localTime(t, zone);
+    while (segIdx + 1 < segs.length && t >= segs[segIdx].end) segIdx++;
+    const seg = segs[segIdx];
+    const totalMin = Math.floor((t + seg.offsetMin * 60000) / 60000);
+    const dayNum = Math.floor(totalMin / 1440);
+    const minute = totalMin - dayNum * 1440;
+    const weekday = (((dayNum + 4) % 7) + 7) % 7;
     if (
       !schedule.some(
         (r) =>
-          r.weekday === p.weekday &&
-          p.minute >= r.start &&
-          p.minute + 5 <= r.end,
+          r.weekday === weekday &&
+          minute >= r.start &&
+          minute + 5 <= r.end,
       )
     )
       return false;

@@ -1813,7 +1813,7 @@ export function StaffApp({
                           </p>
                         </div>
 
-                        {!supervisor && expired && <Button size="sm" variant="secondary" disabled={busy} onClick={() => runStaffCommand('WAITLIST_ACTION', { action: 'EXPIRE_HOLD', waitlistId: w.id }).catch(() => {})}>{t('Kembalikan ke antrean', 'Return to waitlist')}</Button>}
+                        {!supervisor && expired && <Button size="sm" variant="secondary" disabled={busy} onClick={() => { void runStaffCommand('WAITLIST_ACTION', { action: 'EXPIRE_HOLD', waitlistId: w.id }).catch((err: any) => { toast.error(err?.message || t('Gagal mengembalikan antrean.', 'Could not return guest to waitlist.')); }); }}>{t('Kembalikan ke antrean', 'Return to waitlist')}</Button>}
                         {!supervisor && !expired && ['WAITING', 'CALLED'].includes(w.status) && (
                           <div className="flex flex-wrap items-center gap-2">
                             <SelectField data-demo-tour-prompt={!selectedId && tables.length ? t(`Pilih meja untuk ${w.customerName}`, `Choose a table for ${w.customerName}`) : undefined} aria-label={t(`Meja untuk ${w.customerName}`, `Table for ${w.customerName}`)} value={selectedId} disabled={Boolean(w.heldTableId)} onChange={event => setWaitlistTables(current => ({ ...current, [w.id]: event.target.value }))} wrapperClassName="w-[180px]">

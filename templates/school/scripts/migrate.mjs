@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { tursoClient } from '@tampiloka/shared-utils/turso';
 import { manageSchema } from '@tampiloka/shared-utils/db-cli';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { resolveDatabase, runMigrations } from '@tampiloka/storage';
 import { localEnv } from './env.mjs';
 const vars = await localEnv(new URL('../', import.meta.url));
@@ -21,8 +21,17 @@ if (provider === 'd1') {
     process.exit(result.status ?? 1);
 }
 if (provider !== 'postgresql') throw new Error(`Unknown database provider: ${provider}`);
-let sql = await readFile(new URL('../migrations/0001_school.sql', import.meta.url), 'utf8');
-// SQLite integers are 64-bit; PostgreSQL INTEGER cannot hold epoch milliseconds.
-if (provider === 'postgresql') sql = sql.replaceAll('expires_at INTEGER', 'expires_at BIGINT');
-await runMigrations(resolveDatabase({ ...vars, DATABASE_PROVIDER: provider }), [{ id: '0001_school', statements: sql.split(';').map(statement => statement.trim()).filter(Boolean) }]);
+const migrationsDir = new URL('../migrations/', import.meta.url);
+const migrationFiles = (await readdir(migrationsDir)).filter(file => file.endsWith('.sql')).sort();
+const migrations = [];
+for (const file of migrationFiles) {
+    let sql = await readFile(new URL(file, migrationsDir), 'utf8');
+    // SQLite integers are 64-bit; PostgreSQL INTEGER cannot hold epoch milliseconds.
+    sql = sql.replaceAll('expires_at INTEGER', 'expires_at BIGINT');
+    migrations.push({
+        id: file.replace(/\.sql$/, ''),
+        statements: sql.split(';').map(statement => statement.trim()).filter(Boolean),
+    });
+}
+await runMigrations(resolveDatabase({ ...vars, DATABASE_PROVIDER: provider }), migrations);
 console.log(`School migrations applied to ${provider}.`);

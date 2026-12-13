@@ -3,13 +3,24 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import tempfile
+
+
+_SQL_TOKEN = re.compile(
+    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\[[^\]]*\]|--[^\n]*|/\*.*?\*/|;",
+    re.S,
+)
 
 
 def statements(sql):
     # A trigger body or string literal can contain several semicolons.
+    # Skip string literals, quoted identifiers, and comments in a single linear pass.
     start = 0
-    for match in re.finditer(';', sql):
+    for match in _SQL_TOKEN.finditer(sql):
+        if match.group(0) != ';':
+            continue
         end = match.end()
         if sqlite3.complete_statement(sql[start:end]):
             yield sql[start:end]
@@ -43,17 +54,27 @@ def ordered_dump(sql):
 
 
 def stage(dump, directory):
-    directory.mkdir(mode=0o700)  # Never overwrite an earlier snapshot.
-    script = ordered_dump(dump.read_text(encoding='utf-8'))
-    db = sqlite3.connect(directory / 'source.sqlite')
+    directory = Path(directory)
+    if directory.exists():
+        raise FileExistsError(f'Snapshot directory already exists: {directory}')
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f'.{directory.name}-staging-', dir=directory.parent))
+    os.chmod(staging, 0o700)
     try:
-        db.executescript('PRAGMA foreign_keys=ON; BEGIN; PRAGMA defer_foreign_keys=ON;\n' + script)
-        if db.execute('PRAGMA foreign_key_check').fetchone() or db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
-            raise ValueError('Source snapshot failed SQLite integrity or foreign-key checks.')
-        db.commit()
-    finally:
-        db.close()
-    (directory / 'restore.sql').write_text(script, encoding='utf-8')
+        script = ordered_dump(dump.read_text(encoding='utf-8'))
+        (staging / 'restore.sql').write_text(script, encoding='utf-8')
+        db = sqlite3.connect(staging / 'source.sqlite')
+        try:
+            db.executescript('PRAGMA foreign_keys=ON; BEGIN; PRAGMA defer_foreign_keys=ON;\n' + script)
+            if db.execute('PRAGMA foreign_key_check').fetchone() or db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                raise ValueError('Source snapshot failed SQLite integrity or foreign-key checks.')
+            db.commit()
+        finally:
+            db.close()
+        staging.rename(directory)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 if __name__ == '__main__':

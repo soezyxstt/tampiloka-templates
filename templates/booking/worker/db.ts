@@ -17,7 +17,13 @@ import { settingsInput } from "../src/domain/content-validation.ts";
 import { choice, fail } from "../src/domain/validation.ts";
 import type { Env, ScopeRow, Session, Statement } from "./types.ts";
 import { now } from "./types.ts";
-import { digest, random, rateLimit, uid } from "./security.ts";
+import {
+  clientRateLimitId,
+  digest,
+  random,
+  rateLimit,
+  uid,
+} from "./security.ts";
 export const q = (env: Env, sql: string, ...values: unknown[]) =>
   env.DB.prepare(sql).bind(...values);
 export const all = async <T>(
@@ -25,7 +31,23 @@ export const all = async <T>(
   sql: string,
   ...values: unknown[]
 ): Promise<T[]> => (await q(env, sql, ...values).all<T>()).results;
-export async function scopeRow(env: Env, s: Session): Promise<ScopeRow> {
+const scopeCache = new WeakMap<Session, ScopeRow>();
+const configCache = new WeakMap<Session, BusinessSettings>();
+const envConfigCache = new WeakMap<Env, BusinessSettings>();
+let defaultDeploymentConfig: BusinessSettings | undefined;
+export function clearSessionCache(s: Session) {
+  scopeCache.delete(s);
+  configCache.delete(s);
+}
+export async function scopeRow(
+  env: Env,
+  s: Session,
+  fresh = false,
+): Promise<ScopeRow> {
+  if (!fresh) {
+    const cached = scopeCache.get(s);
+    if (cached) return cached;
+  }
   const row = await q(
     env,
     "SELECT * FROM scopes WHERE id=?",
@@ -33,9 +55,16 @@ export async function scopeRow(env: Env, s: Session): Promise<ScopeRow> {
   ).first<ScopeRow>();
   if (!row)
     fail(401, "SESSION_EXPIRED", "Your session expired. Reload this page.");
+  scopeCache.set(s, row);
   return row;
 }
 export function deploymentConfig(env: Env): BusinessSettings {
+  if (!env.BOOKING_CONFIG) {
+    if (defaultDeploymentConfig) return defaultDeploymentConfig;
+  } else {
+    const cached = envConfigCache.get(env);
+    if (cached) return cached;
+  }
   const input = { ...configured, ...env.BOOKING_CONFIG },
     preset = choice(input.preset, PRESETS, "Preset"),
     base = presetContent(preset).config;
@@ -46,7 +75,10 @@ export function deploymentConfig(env: Env): BusinessSettings {
     policy: { ...base.policy, ...("policy" in input ? input.policy : {}) },
     level: choice(input.level, LEVELS, "Level"),
   } as BusinessSettings;
-  return settingsInput(merged, merged);
+  const validated = settingsInput(merged, merged);
+  if (!env.BOOKING_CONFIG) defaultDeploymentConfig = validated;
+  else envConfigCache.set(env, validated);
+  return validated;
 }
 export function units(
   env: Env,
@@ -210,8 +242,7 @@ export async function sessionFor(
   try {
   await rateLimit(
     env,
-    "session:" +
-      (await digest(request.headers.get("cf-connecting-ip") || "local")),
+    "session:" + (await digest(clientRateLimitId(request, env))),
     120,
     3600,
   );
@@ -255,6 +286,8 @@ export async function configFor(
   env: Env,
   s: Session,
 ): Promise<BusinessSettings> {
+  const cached = configCache.get(s);
+  if (cached) return cached;
   const scope = await scopeRow(env, s),
     state = JSON.parse(scope.state_json),
     deployed = deploymentConfig(env);
@@ -270,13 +303,15 @@ export async function configFor(
   if (!row)
     fail(503, "CONFIG_NOT_FOUND", "Business configuration is not initialized.");
   const config = JSON.parse(row.config_json) as BusinessSettings;
-  return {
+  const resolved: BusinessSettings = {
     ...config,
     preset,
     level: s.demo ? state.level : deployed.level,
     ...(s.demo ? { layout: state.layout, palette: state.palette } : {}),
     brand: { ...config.brand, ...(s.demo ? { whatsapp: "", email: "" } : {}) },
   };
+  configCache.set(s, resolved);
+  return resolved;
 }
 export async function entities<T>(
   env: Env,
@@ -406,21 +441,38 @@ export function bumpRevision(
     ...changedGuard(env),
   ];
 }
-export async function expire(env: Env, s?: Session) {
-  const where = `status IN('requested','pending_confirmation','awaiting_payment') AND expires_at IS NOT NULL AND expires_at<=?${s ? " AND scope=?" : ""}`,
-    args = s ? [now(env), s.scope] : [now(env)];
-  await env.DB.batch([
-    q(
-      env,
-      `INSERT INTO booking_events(id,scope,booking_id,action,actor,note,at) SELECT lower(hex(randomblob(16))),scope,id,'expired','system','Reservation expired',? FROM bookings WHERE ${where}`,
-      now(env),
-      ...args,
-    ),
-    q(
-      env,
-      `UPDATE bookings SET status='expired',payment_status=CASE WHEN paid_amount>refunded_amount THEN 'refund_due' ELSE payment_status END,refund_eligible=paid_amount-refunded_amount,expires_at=NULL,version=version+1,updated_at=? WHERE ${where}`,
-      now(env),
-      ...args,
-    ),
-  ]);
+export async function expire(env: Env, s?: Session, bookingId?: string) {
+  const stamp = now(env);
+  const where = `status IN('requested','pending_confirmation','awaiting_payment') AND expires_at IS NOT NULL AND expires_at<=?${s ? " AND scope=?" : ""}${bookingId ? " AND id=?" : ""}`,
+    args = [
+      stamp,
+      ...(s ? [s.scope] : []),
+      ...(bookingId ? [bookingId] : []),
+    ];
+  const due = await q(
+    env,
+    `SELECT 1 AS hit FROM bookings WHERE ${where} LIMIT 1`,
+    ...args,
+  ).first();
+  if (!due) return;
+  const expired = await all<{ id: string; scope: string }>(
+    env,
+    `UPDATE bookings SET status='expired',payment_status=CASE WHEN paid_amount>refunded_amount THEN 'refund_due' ELSE payment_status END,refund_eligible=paid_amount-refunded_amount,expires_at=NULL,version=version+1,updated_at=? WHERE ${where} RETURNING id,scope`,
+    stamp,
+    ...args,
+  );
+  if (expired.length) {
+    await env.DB.batch(
+      expired.map((b) =>
+        q(
+          env,
+          "INSERT INTO booking_events(id,scope,booking_id,action,actor,note,at) VALUES(?,?,?,'expired','system','Reservation expired',?)",
+          uid("ev_"),
+          b.scope,
+          b.id,
+          stamp,
+        ),
+      ),
+    );
+  }
 }

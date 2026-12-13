@@ -1,7 +1,7 @@
 import { shippingMethods } from '../content/store.ts';
 import type { Customer, Order, Quote, StoreConfig } from '../src/shared/contracts.ts';
 import type { SqlStatement, Env, Row, Session } from './types.ts';
-import { all, auditStatement, bootstrap, configFor, eventStatement, orderFor, orderFrom, q, versionGuard } from './db.ts';
+import { all, auditStatement, configFor, eventStatement, orderFor, orderFrom, paymentMethodsFor, q, safeJsonParse, versionGuard } from './db.ts';
 import { capabilities, digest, fail, id, integer, now, requireFeature, staff, text } from './security.ts';
 
 function cartItems(value: unknown) {
@@ -14,16 +14,19 @@ function cartItems(value: unknown) {
   }
   return [...map].map(([variantId,quantity])=>({variantId,quantity})).sort((a,b)=>a.variantId.localeCompare(b.variantId));
 }
-export async function quoteFor(env: Env, session: Session, input: Row, config?: StoreConfig): Promise<Quote> {
+const roundDiv = (num: number, den: number) => Math.floor((num + Math.floor(den / 2)) / den);
+export async function quoteFor(env: Env, session: Session, input: Row, config?: StoreConfig, preloadedMember?: { points_balance: number; completed_spend?: number } | null): Promise<Quote> {
   const cfg = config || await configFor(env,session); const cap = capabilities(cfg); requireFeature(cap,'cart');
   const items = cartItems(input.items); const shippingId = text(input.shippingMethodId || 'regular','Pengiriman',50,true);
   const shipping = (cfg.shippingMethods||shippingMethods).find(s=>s.id===shippingId); if (!shipping) fail(422,'INVALID_SHIPPING','Pilih layanan pengiriman yang tersedia.');
-  const variants = await all(env,'SELECT v.*,p.name AS product_name,p.images_json,p.active FROM variants v JOIN products p ON p.scope=v.scope AND p.id=v.product_id WHERE v.scope=?',session.scope);
+  const placeholders = items.map(()=>'?').join(',');
+  const variants = await all(env,`SELECT v.*,p.name AS product_name,p.images_json,p.active FROM variants v JOIN products p ON p.scope=v.scope AND p.id=v.product_id WHERE v.scope=? AND v.id IN (${placeholders})`,session.scope,...items.map(i=>i.variantId));
+  const variantMap = new Map(variants.map(v=>[v.id,v]));
   const lines = items.map(item=>{
-    const v = variants.find(v=>v.id===item.variantId);
+    const v = variantMap.get(item.variantId);
     if (!v || !v.active) fail(422,'PRODUCT_UNAVAILABLE','Salah satu barang sudah tidak tersedia.');
     if (v.stock<item.quantity) fail(409,'OUT_OF_STOCK',`Stok ${v.product_name} (${v.name}) tidak cukup. Sisa ${v.stock}.`);
-    return {variantId:v.id,productId:v.product_id,name:v.product_name,variantName:v.name,image:JSON.parse(v.images_json)[0]||'',unitPrice:v.price,quantity:item.quantity,subtotal:v.price*item.quantity};
+    return {variantId:v.id,productId:v.product_id,name:v.product_name,variantName:v.name,image:safeJsonParse<string[]>(v.images_json,[])[0]||'',unitPrice:v.price,quantity:item.quantity,subtotal:v.price*item.quantity};
   });
   const subtotal = lines.reduce((sum,i)=>sum+i.subtotal,0); integer(subtotal,'Total barang',0,2_000_000_000);
   const couponCode = text(input.couponCode,'Kode promo',30).toUpperCase() || null; let discount=0;
@@ -40,7 +43,7 @@ export async function quoteFor(env: Env, session: Session, input: Row, config?: 
     requireFeature(cap,'loyaltyPoints');
     pointsRedeemed=integer(input.redeemPoints,'Poin yang ditukar',1,1_000_000_000);
     if(!session.memberId)fail(401,'MEMBER_REQUIRED','Masuk sebagai member untuk menukar poin.');
-    const member=await q(env,'SELECT points_balance FROM members WHERE scope=? AND id=?',session.scope,session.memberId).first<{points_balance:number}>();
+    const member=preloadedMember!==undefined?preloadedMember:await q(env,'SELECT points_balance FROM members WHERE scope=? AND id=?',session.scope,session.memberId).first<{points_balance:number}>();
     const loyalty=cfg.loyalty;
     if(!member || pointsRedeemed>member.points_balance || pointsRedeemed<(loyalty?.minRedeemPoints??10))fail(422,'POINTS_UNAVAILABLE','Saldo poin tidak cukup atau jumlahnya belum mencapai minimum penukaran.');
     pointsDiscount=pointsRedeemed*(loyalty?.pointValueIdr??100);
@@ -50,8 +53,8 @@ export async function quoteFor(env: Env, session: Session, input: Row, config?: 
   const pricing=cfg.pricing||{taxBps:0,taxIncluded:false,serviceFeeBps:0};
   const taxIncluded=cap.taxes && Boolean(pricing.taxIncluded);
   const taxBps=cap.taxes?(pricing.taxBps||0):0;
-  const taxAmount=taxIncluded?Math.round(goodsNet*taxBps/(10000+taxBps)):Math.round(goodsNet*taxBps/10000);
-  const serviceFee=cap.serviceFees?Math.round(goodsNet*(pricing.serviceFeeBps||0)/10000):0;
+  const taxAmount=taxIncluded?roundDiv(goodsNet*taxBps,10000+taxBps):roundDiv(goodsNet*taxBps,10000);
+  const serviceFee=cap.serviceFees?roundDiv(goodsNet*(pricing.serviceFeeBps||0),10000):0;
   const total=goodsNet+shipping.fee+serviceFee+(taxIncluded?0:taxAmount);
   integer(total,'Total pesanan',0,2_000_000_000);
   return {items:lines,subtotal,discount,shippingFee:shipping.fee,taxAmount,taxIncluded,serviceFee,pointsRedeemed,pointsDiscount,total,couponCode,shippingMethod:shipping};
@@ -64,32 +67,32 @@ function customerFor(value: unknown, needsAddress: boolean): Customer {
   return {name:text(c.name,'Nama penerima',100,true),phone,email,address:text(c.address,'Alamat',600,needsAddress),city:text(c.city,'Kota',100),postalCode:text(c.postalCode,'Kode pos',10)};
 }
 export async function createOrder(env: Env, session: Session, input: Row): Promise<Order> {
-  const config = await configFor(env,session); requireFeature(capabilities(config),'checkout');
+  const config = await configFor(env,session); const cap = capabilities(config); requireFeature(cap,'checkout');
   const key=text(input.idempotencyKey,'Kunci permintaan',100,true); if (!/^[A-Za-z0-9_-]{8,100}$/.test(key)) fail(422,'INVALID_KEY','Kunci permintaan tidak valid.');
   const canonical={items:cartItems(input.items),shippingMethodId:input.shippingMethodId||'regular',couponCode:text(input.couponCode,'Kode promo',30).toUpperCase(),redeemPoints:input.redeemPoints??0,customer:input.customer,paymentMethod:input.paymentMethod,expectedTotal:input.expectedTotal,note:text(input.note,'Catatan',500)};
   const requestHash = await digest(JSON.stringify(canonical));
   const prior=await q(env,'SELECT * FROM orders WHERE scope=? AND session_id=? AND idempotency_key=?',session.scope,session.tokenHash,key).first<Row>();
   if (prior) { if (prior.request_hash!==requestHash) fail(409,'IDEMPOTENCY_CONFLICT','Kunci permintaan sudah dipakai untuk pesanan yang berbeda.'); return orderFrom(env,prior); }
-  const quote=await quoteFor(env,session,canonical,config);
+  const memberId=cap.customerAccounts?session.memberId:null;
+  const member=memberId&&cap.loyaltyPoints?await q(env,'SELECT points_balance,completed_spend FROM members WHERE scope=? AND id=?',session.scope,memberId).first<{points_balance:number;completed_spend:number}>():null;
+  const quote=await quoteFor(env,session,canonical,config,member);
   if(input.expectedTotal!==undefined&&integer(input.expectedTotal,'Total yang disetujui',0,2_000_000_000)!==quote.total)fail(409,'PRICE_CHANGED','Total pesanan berubah. Periksa kembali ringkasan sebelum memesan.');
   const customer=customerFor(input.customer,quote.shippingMethod.requiresAddress);
-  const payment=(await bootstrap(env,session)).paymentMethods.find(p=>p.id===input.paymentMethod);
+  const payment=paymentMethodsFor(config,env,session.demo).find(p=>p.id===input.paymentMethod);
   if (!payment || !payment.available) fail(422,'PAYMENT_UNAVAILABLE','Metode pembayaran ini belum tersedia.');
   const orderId=`ord_${id()}`; const stamp=now(); const number=`RPA-${stamp.slice(2,10).replaceAll('-','')}-${orderId.slice(-8).toUpperCase()}`;
   const trackingCode=id();const trackingHash=await digest(trackingCode);
   const status=payment.id==='cod'?'confirmed':'awaiting_payment'; const paymentStatus=payment.id==='midtrans'?'pending':'unpaid';
   const expiresAt=payment.id==='cod'?null:new Date(Date.now()+86400000).toISOString();
-  const memberId=capabilities(config).customerAccounts?session.memberId:null;
   let pointsEarned=0;
-  if(memberId && capabilities(config).loyaltyPoints){
+  if(memberId && cap.loyaltyPoints){
     const loyalty=config.loyalty;
-    const member=await q(env,'SELECT completed_spend FROM members WHERE scope=? AND id=?',session.scope,memberId).first<{completed_spend:number}>();
     const spent=member?.completed_spend||0;
-    const multiplier=capabilities(config).membershipTiers ? (spent>=(loyalty?.goldSpendIdr??5_000_000)?3:spent>=(loyalty?.silverSpendIdr??1_000_000)?2:1):1;
+    const multiplier=cap.membershipTiers ? (spent>=(loyalty?.goldSpendIdr??5_000_000)?3:spent>=(loyalty?.silverSpendIdr??1_000_000)?2:1):1;
     pointsEarned=Math.floor(Math.max(0,quote.subtotal-quote.discount-quote.pointsDiscount)/Math.max(1,loyalty?.earnSpendIdr??10_000))*multiplier;
   }
   const columns=['scope','id','session_id','idempotency_key','request_hash','number','tracking_code_hash','customer_json','shipping_json','subtotal','discount','shipping_fee','total','coupon_code','payment_method','status','payment_status','note','gateway_order_id','created_at','updated_at','expires_at','member_id','points_redeemed','points_discount','points_earned','shipping_base_fee','tax_amount','tax_included','service_fee','loyalty_eligible'];
-  const values=[session.scope,orderId,session.tokenHash,key,requestHash,number,trackingHash,JSON.stringify(customer),JSON.stringify(quote.shippingMethod),quote.subtotal,quote.discount+quote.pointsDiscount,quote.shippingFee+quote.serviceFee+(quote.taxIncluded?0:quote.taxAmount),quote.total,quote.couponCode,payment.id,status,paymentStatus,canonical.note,payment.id==='midtrans'?orderId:null,stamp,stamp,expiresAt,memberId,quote.pointsRedeemed,quote.pointsDiscount,pointsEarned,quote.shippingFee,quote.taxAmount,Number(quote.taxIncluded),quote.serviceFee,Number(capabilities(config).loyaltyPoints)];
+  const values=[session.scope,orderId,session.tokenHash,key,requestHash,number,trackingHash,JSON.stringify(customer),JSON.stringify(quote.shippingMethod),quote.subtotal,quote.discount+quote.pointsDiscount,quote.shippingFee+quote.serviceFee+(quote.taxIncluded?0:quote.taxAmount),quote.total,quote.couponCode,payment.id,status,paymentStatus,canonical.note,payment.id==='midtrans'?orderId:null,stamp,stamp,expiresAt,memberId,quote.pointsRedeemed,quote.pointsDiscount,pointsEarned,quote.shippingFee,quote.taxAmount,Number(quote.taxIncluded),quote.serviceFee,Number(cap.loyaltyPoints)];
   const statements: SqlStatement[]=[q(env,`INSERT INTO orders(${columns.join(',')}) VALUES(${columns.map(()=>'?').join(',')})`,...values)];
   for (const i of quote.items) statements.push(q(env,'INSERT INTO order_items(scope,order_id,variant_id,product_id,name,variant_name,image,unit_price,quantity,subtotal) VALUES(?,?,?,?,?,?,?,?,?,?)',session.scope,orderId,i.variantId,i.productId,i.name,i.variantName,i.image,i.unitPrice,i.quantity,i.subtotal));
   statements.push(eventStatement(env,session,orderId,'created','Pesanan dibuat',session.demo?'Pesanan demo. Tidak ada transaksi uang nyata.':'','customer'),auditStatement(env,{...session,role:'customer'},'order.created',orderId,number));
@@ -169,7 +172,7 @@ export async function staffAction(env:Env,session:Session,orderId:string,input:R
   if(action==='ship') {
     if(row.status!=='processing') fail(409,'INVALID_TRANSITION','Siapkan pesanan sebelum mengirim.');
     if(row.payment_status!=='paid'&&row.payment_method!=='cod') fail(409,'PAYMENT_REQUIRED','Pesanan belum dibayar.');
-    const shipping=JSON.parse(row.shipping_json); const tracking=text(input.trackingNumber,'Nomor resi',100,shipping.requiresAddress); const carrier=text(input.carrier||(shipping.requiresAddress?'':'Ambil di toko'),'Kurir',100,shipping.requiresAddress);
+    const shipping=safeJsonParse<{requiresAddress?:boolean}>(row.shipping_json,{requiresAddress:true}); const tracking=text(input.trackingNumber,'Nomor resi',100,Boolean(shipping.requiresAddress)); const carrier=text(input.carrier||(shipping.requiresAddress?'':'Ambil di toko'),'Kurir',100,Boolean(shipping.requiresAddress));
     return mutateOrder(env,session,row,{status:'shipped',tracking_number:tracking,carrier},action,shipping.requiresAddress?'Pesanan dikirim':'Pesanan siap diambil',note);
   }
   if(action==='complete') {

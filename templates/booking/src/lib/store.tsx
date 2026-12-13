@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -70,13 +71,20 @@ export function BookingProvider({ children }: { children: ReactNode }) {
     setRoute(next);
     if (patch.page) window.scrollTo({ top: 0, behavior: "instant" });
   }, []);
-  const href = (patch: Partial<RouteState>) =>
-    routeUrl(new URL(location.href), { ...route, ...patch }, __PUBLIC_DEMO__);
-  const notify = (message: string) => {
+  const href = useCallback(
+    (patch: Partial<RouteState>) =>
+      routeUrl(
+        new URL(location.href),
+        { ...latest.current, ...patch },
+        __PUBLIC_DEMO__,
+      ),
+    [],
+  );
+  const notify = useCallback((message: string) => {
     setNotice(message);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setNotice(""), 6000);
-  };
+  }, []);
   const refresh = useCallback(async () => {
     const updated = await api<Bootstrap>("/api/bootstrap");
     setData(updated);
@@ -153,24 +161,26 @@ export function BookingProvider({ children }: { children: ReactNode }) {
     document.title = `${data.config.brand.name} · ${route.lang === "id" ? "Janji layanan" : "Appointments"}`;
   }, [data, route.view, route.lang]);
   useEffect(() => () => clearTimeout(timer.current), []);
-  return (
-    <Context.Provider
-      value={{
-        data,
-        route,
-        loading,
-        error,
-        notice,
-        navigate,
-        href,
-        refresh,
-        notify,
-        t: (id, en) => (route.lang === "id" ? id : en),
-      }}
-    >
-      {children}
-    </Context.Provider>
+  const t = useCallback(
+    (id: string, en: string) => (route.lang === "id" ? id : en),
+    [route.lang],
   );
+  const value = useMemo<Store>(
+    () => ({
+      data,
+      route,
+      loading,
+      error,
+      notice,
+      navigate,
+      href,
+      refresh,
+      notify,
+      t,
+    }),
+    [data, route, loading, error, notice, navigate, href, refresh, notify, t],
+  );
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useBooking() {
   const context = useContext(Context);

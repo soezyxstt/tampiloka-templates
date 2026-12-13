@@ -6,6 +6,61 @@ const required = (env, key) => {
   return value;
 };
 
+const FETCH_TIMEOUT_MS = 15_000;
+const MAX_POSTGRES_SQL_CACHE = 500;
+const MAX_PG_POOLS = 16;
+
+const DOLLAR_TAG_RE = /\$[a-zA-Z_][a-zA-Z_0-9]*\$|\$\$/y;
+const FUNC_CALL_RE = /([a-zA-Z_][a-zA-Z_0-9]*)\s*\(/y;
+const RANDOM_ID_RE = /lower\s*\(\s*hex\s*\(\s*randomblob\s*\(\s*16\s*\)\s*\)\s*\)/iy;
+const POSTGRES_SQL_CACHE = new Map();
+
+function isReadOnlyStatement(sql) {
+  let i = 0;
+  while (i < sql.length) {
+    while (i < sql.length && /\s/.test(sql[i])) i++;
+    if (sql.startsWith('--', i)) {
+      const end = sql.indexOf('\n', i + 2);
+      i = end < 0 ? sql.length : end + 1;
+    } else if (sql.startsWith('/*', i)) {
+      const end = sql.indexOf('*/', i + 2);
+      if (end < 0) return false;
+      i = end + 2;
+    } else {
+      break;
+    }
+  }
+  const body = sql.slice(i);
+  if (!/^(?:SELECT|VALUES)\b/i.test(body)) return false;
+  if (/\bFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b/i.test(body)) return false;
+  for (let j = 0; j < body.length;) {
+    const c = body[j];
+    if (c === "'" || c === '"') {
+      j++;
+      while (j < body.length) {
+        if (body[j++] === c) { if (body[j] === c) j++; else break; }
+      }
+      continue;
+    }
+    if (body.startsWith('--', j)) {
+      const end = body.indexOf('\n', j + 2);
+      j = end < 0 ? body.length : end + 1;
+      continue;
+    }
+    if (body.startsWith('/*', j)) {
+      const end = body.indexOf('*/', j + 2);
+      if (end < 0) return false;
+      j = end + 2;
+      continue;
+    }
+    if (c === ';') {
+      if (/\S/.test(body.slice(j + 1))) return false;
+    }
+    j++;
+  }
+  return true;
+}
+
 // Recognize SQL strings, identifiers and comments before translating anonymous placeholders.
 export function postgresParameters(sql) {
   let out = '', i = 0, count = 0;
@@ -30,7 +85,8 @@ export function postgresParameters(sql) {
       out += sql.slice(i, end + 2); i = end + 2; continue;
     }
     if (c === '$') {
-      const tag = sql.slice(i).match(/^\$[a-zA-Z_][a-zA-Z_0-9]*\$|^\$\$/)?.[0];
+      DOLLAR_TAG_RE.lastIndex = i;
+      const tag = DOLLAR_TAG_RE.exec(sql)?.[0];
       if (tag) { const end = sql.indexOf(tag, i + tag.length); if (end < 0) throw new Error('Unterminated dollar quote'); out += sql.slice(i, end + tag.length); i = end + tag.length; continue; }
       if (/\d/.test(n || '')) throw new Error('Use anonymous ? placeholders, not PostgreSQL positional parameters');
     }
@@ -46,6 +102,9 @@ export function postgresParameters(sql) {
 // Translate the deliberately small SQLite expression subset used by worker queries.
 // Parsing is quote-aware and recursive, so commas in nested expressions stay intact.
 export function postgresSQL(sql) {
+  const cached = POSTGRES_SQL_CACHE.get(sql);
+  if (cached) return { sql: cached.sql, count: cached.count };
+
   function translate(input) {
     let out = '';
     for (let i = 0; i < input.length;) {
@@ -60,11 +119,15 @@ export function postgresSQL(sql) {
         if (block && end < 0) throw new Error('Unterminated SQL comment');
         const next = end < 0 ? input.length : end + (block ? 2 : 1); out += input.slice(i, next); i = next; continue;
       }
-      const match = input.slice(i).match(/^([a-zA-Z_][a-zA-Z_0-9]*)\s*\(/);
+      FUNC_CALL_RE.lastIndex = i;
+      const match = FUNC_CALL_RE.exec(input);
       if (!match) { out += input[i++]; continue; }
       const name = match[1].toLowerCase();
-      const randomId = input.slice(i).match(/^lower\s*\(\s*hex\s*\(\s*randomblob\s*\(\s*16\s*\)\s*\)\s*\)/i);
-      if (randomId) { out += "replace(gen_random_uuid()::text, '-', '')"; i += randomId[0].length; continue; }
+      if (name === 'lower') {
+        RANDOM_ID_RE.lastIndex = i;
+        const randomId = RANDOM_ID_RE.exec(input);
+        if (randomId) { out += "replace(gen_random_uuid()::text, '-', '')"; i += randomId[0].length; continue; }
+      }
       let j = i + match[0].length, depth = 1, quote = null, start = j; const args = [];
       for (; j < input.length && depth; j++) {
         const c = input[j];
@@ -90,11 +153,17 @@ export function postgresSQL(sql) {
         else {
           if (a.length < 3 || a.length % 2 !== 1) throw new Error(`Unsupported ${name}`);
           let expr = `((${a[0]})::jsonb)`;
+          const multiPathInsert = name === 'json_insert' && a.length > 3;
           for (let k = 1; k < a.length; k += 2) {
             const p = path(a[k]); const raw = args[k+1].trim();
             const value = /^json\s*\(/i.test(raw) ? a[k+1] : /^-?\d+(?:\.\d+)?$/.test(raw) ? `to_jsonb(${a[k+1]})` : `to_jsonb((${a[k+1]})::text)`;
-            const updated = `jsonb_set(${expr}, ${p}, COALESCE(${value}, 'null'::jsonb), true)`;
-            expr = name === 'json_insert' ? `(CASE WHEN ${expr} #> ${p} IS NULL THEN ${updated} ELSE ${expr} END)` : updated;
+            if (multiPathInsert) {
+              // Bind intermediate jsonb value once per step to prevent O(3^k) expression blowup.
+              expr = `((SELECT CASE WHEN _v #> ${p} IS NULL THEN jsonb_set(_v, ${p}, COALESCE(${value}, 'null'::jsonb), true) ELSE _v END FROM (VALUES (${expr})) AS _t(_v)))`;
+            } else {
+              const updated = `jsonb_set(${expr}, ${p}, COALESCE(${value}, 'null'::jsonb), true)`;
+              expr = name === 'json_insert' ? `(CASE WHEN ${expr} #> ${p} IS NULL THEN ${updated} ELSE ${expr} END)` : updated;
+            }
           }
           out += `(${expr})::text`;
         }
@@ -114,7 +183,12 @@ export function postgresSQL(sql) {
     if (/\bON\s+CONFLICT\b/i.test(translated) || /;\s*\S/.test(translated)) throw new Error('Unsupported INSERT OR IGNORE');
     translated = translated.replace(/INSERT\s+OR\s+IGNORE\s+INTO/i, 'INSERT INTO').replace(/;?\s*$/, ' ON CONFLICT DO NOTHING');
   }
-  return { sql: translated, count: parameterized.count };
+  const entry = { sql: translated, count: parameterized.count };
+  if (POSTGRES_SQL_CACHE.size >= MAX_POSTGRES_SQL_CACHE) {
+    POSTGRES_SQL_CACHE.delete(POSTGRES_SQL_CACHE.keys().next().value);
+  }
+  POSTGRES_SQL_CACHE.set(sql, entry);
+  return { sql: entry.sql, count: entry.count };
 }
 
 function result(rows, changes = 0, extra = {}) { return { success: true, results: rows, meta: { changes, ...extra } }; }
@@ -137,9 +211,25 @@ function restD1(env) {
   return database(async statements => {
     if (!statements.length) return [];
     const batch = statements.map(s => ({ sql: s.sql, params: s.values }));
-    const response = await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ batch }) });
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed?.errors || parsed?.result) detail = JSON.stringify(parsed.errors || parsed.result);
+      } catch {}
+      throw new Error(`D1 query failed (${response.status}): ${detail}`);
+    }
     const data = await response.json();
-    if (!response.ok || !data.success || !Array.isArray(data.result) || data.result.some(r => !r.success)) throw new Error(`D1 query failed: ${JSON.stringify(data.errors || data.result)}`);
+    if (!data.success || !Array.isArray(data.result) || data.result.some(r => !r.success)) {
+      throw new Error(`D1 query failed: ${JSON.stringify(data.errors || data.result)}`);
+    }
     return data.result;
   });
 }
@@ -154,17 +244,64 @@ function postgresNumber(value) {
   }
   return number;
 }
+let pgModulePromise;
+let cachedPgTypes;
+const pgPools = new Map();
+
+function loadPg() {
+  return (pgModulePromise ||= import('pg').catch(error => {
+    pgModulePromise = undefined;
+    throw error;
+  }));
+}
+
+async function getPgTypes() {
+  if (cachedPgTypes) return cachedPgTypes;
+  const pg = await loadPg();
+  const pgTypes = pg.types || pg.default.types;
+  cachedPgTypes = {
+    getTypeParser(oid, format) {
+      return (oid === 20 || oid === 1700) && format !== 'binary'
+        ? postgresNumber
+        : pgTypes.getTypeParser(oid, format);
+    },
+  };
+  return cachedPgTypes;
+}
+
+function getPostgresPool(connectionString) {
+  let poolPromise = pgPools.get(connectionString);
+  if (poolPromise) return poolPromise;
+  poolPromise = loadPg().then(pg => {
+    const Pool = pg.Pool || pg.default?.Pool;
+    return new Pool({
+      connectionString,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+    });
+  }).catch(error => {
+    pgPools.delete(connectionString);
+    throw error;
+  });
+  if (pgPools.size >= MAX_PG_POOLS) {
+    const oldestKey = pgPools.keys().next().value;
+    const oldestPool = pgPools.get(oldestKey);
+    pgPools.delete(oldestKey);
+    oldestPool?.then(p => p.end?.()).catch(() => {});
+  }
+  pgPools.set(connectionString, poolPromise);
+  return poolPromise;
+}
+
 function postgres(env) {
   const connectionString = required(env, 'DATABASE_URL');
-  // A Worker socket belongs to the invocation that created it. Never cache a
-  // driver pool across invocations; use an external pooler for connection reuse.
-  return createPostgresDatabase({ async connect() {
-    const pg = await import('pg');
-    const client = new (pg.Client || pg.default.Client)({ connectionString });
-    try { await client.connect(); }
-    catch (error) { await client.end().catch(() => {}); throw error; }
-    return { query: (...args) => client.query(...args), release: () => client.end() };
-  } });
+  return createPostgresDatabase({
+    async connect() {
+      const pool = await getPostgresPool(connectionString);
+      return pool.connect();
+    },
+  });
 }
 // Accept a pg-compatible pool so the production execution path can be tested in process.
 export function createPostgresDatabase(pool) {
@@ -177,16 +314,19 @@ export function createPostgresDatabase(pool) {
       if (parsed.count !== s.values.length + Number(guard)) throw new Error('SQL placeholder count does not match bindings');
       return { text: parsed.sql, values: s.values, guard };
     });
-    const pg = await import('pg');
-    const pgTypes = pg.types || pg.default.types;
-    const types = { getTypeParser(oid, format) { return (oid === 20 || oid === 1700) && format !== 'binary' ? postgresNumber : pgTypes.getTypeParser(oid, format); } };
+    const types = await getPgTypes();
+    const singleRead = queries.length === 1 && !queries[0].guard && isReadOnlyStatement(queries[0].text);
     const client = await pool.connect();
     try {
+      if (singleRead) {
+        const r = await client.query({ text: queries[0].text, values: queries[0].values, types });
+        return [result(r.rows, r.rowCount || 0)];
+      }
       await client.query('BEGIN');
       const results = [];
       for (const query of queries) { const r = await client.query({ text: query.text, values: query.guard ? [...query.values, results.at(-1).meta.changes] : query.values, types }); results.push(result(r.rows, r.rowCount || 0)); }
       await client.query('COMMIT'); return results;
-    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; }
+    } catch (error) { if (!singleRead) { try { await client.query('ROLLBACK'); } catch {} } throw error; }
     finally { await client.release(); }
   });
 }
@@ -203,7 +343,11 @@ function s3(env) {
   const endpoint = required(env, 'S3_ENDPOINT'), bucket = required(env, 'S3_BUCKET');
   const accessKeyId = required(env, 'S3_ACCESS_KEY_ID'), secretAccessKey = required(env, 'S3_SECRET_ACCESS_KEY');
   let sdk;
-  async function getSdk() { return sdk ||= import('@aws-sdk/client-s3').then(m => ({ ...m, client: new m.S3Client({ endpoint, region: env.S3_REGION || 'auto', forcePathStyle: true, credentials: { accessKeyId, secretAccessKey } }) })); }
+  async function getSdk() {
+    return (sdk ||= import('@aws-sdk/client-s3')
+      .then(m => ({ ...m, client: new m.S3Client({ endpoint, region: env.S3_REGION || 'auto', forcePathStyle: true, credentials: { accessKeyId, secretAccessKey } }) }))
+      .catch(error => { sdk = undefined; throw error; }));
+  }
   return {
     async put(key, body, options = {}) { const m = await getSdk(); await m.client.send(new m.PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: options.contentType })); return { key, ...(env.S3_PUBLIC_URL ? { url: `${env.S3_PUBLIC_URL.replace(/\/$/, '')}/${key.split('/').map(encodeURIComponent).join('/')}` } : {}) }; },
     async get(key) { const m = await getSdk(); try { const r = await m.client.send(new m.GetObjectCommand({ Bucket: bucket, Key: key })); return { body: await r.Body.transformToByteArray(), contentType: r.ContentType }; } catch (e) { if (e.$metadata?.httpStatusCode === 404 || e.name === 'NoSuchKey') return null; throw e; } },
@@ -213,7 +357,11 @@ function s3(env) {
 function uploadthing(env) {
   const token = required(env, 'UPLOADTHING_TOKEN');
   let api;
-  async function getApi() { return api ||= import('uploadthing/server').then(m => new m.UTApi({ token })); }
+  async function getApi() {
+    return (api ||= import('uploadthing/server')
+      .then(m => new m.UTApi({ token }))
+      .catch(error => { api = undefined; throw error; }));
+  }
   return {
     privateUploads: true,
     async put(key, body, options = {}) {
@@ -227,7 +375,7 @@ function uploadthing(env) {
     async get(key) {
       const u = await getApi();
       const signed = await u.generateSignedURL(key);
-      const response = await fetch(signed.url);
+      const response = await fetch(signed.url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (response.status === 404) return null;
       if (!response.ok) throw new Error(`UploadThing download failed: ${response.status}`);
       return { body: new Uint8Array(await response.arrayBuffer()), contentType: response.headers.get('content-type') || undefined };
@@ -249,6 +397,12 @@ export async function runMigrations(db, migrations) {
   for (const migration of migrations) {
     if (!migration.id || !Array.isArray(migration.statements) || !migration.statements.every(s => typeof s === 'string' && s.trim())) throw new Error('Migration requires an id and non-empty SQL statements array');
     if (await db.prepare('SELECT id FROM _tampiloka_migrations WHERE id = ?').bind(migration.id).first()) continue;
-    await db.batch([...migration.statements.map(sql => db.prepare(sql)), db.prepare('INSERT INTO _tampiloka_migrations (id) VALUES (?)').bind(migration.id)]);
+    try {
+      await db.batch([...migration.statements.map(sql => db.prepare(sql)), db.prepare('INSERT INTO _tampiloka_migrations (id) VALUES (?)').bind(migration.id)]);
+    } catch (error) {
+      // If a concurrent migrator won the race and committed this migration atomically, continue safely.
+      if (await db.prepare('SELECT id FROM _tampiloka_migrations WHERE id = ?').bind(migration.id).first()) continue;
+      throw error;
+    }
   }
 }

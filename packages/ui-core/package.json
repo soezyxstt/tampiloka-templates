@@ -3,10 +3,17 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "sideEffects": [
+    "*.css"
+  ],
   "exports": {
     ".": "./src/index.tsx",
+    "./primitives": "./src/primitives.tsx",
+    "./layout": "./src/layout.tsx",
     "./styles.css": "./src/styles.css",
     "./demo": "./src/demo-shell.tsx",
+    "./demo-tour": "./src/demo-tour.tsx",
+    "./demo-action-tour": "./src/demo-action-tour.tsx",
     "./demo.css": "./src/demo.css"
   },
   "files": [

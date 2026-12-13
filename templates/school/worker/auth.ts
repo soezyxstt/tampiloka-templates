@@ -13,7 +13,10 @@ export async function passwordHash(password: string, pepper: string, salt = rand
 export async function passwordMatches(password: string, stored: string, pepper: string) {
     if (password.length < 12 || password.length > 128)
         return false;
-    const actual = await passwordHash(password, pepper, stored.split(':')[0]);
+    const sep = stored.indexOf(':');
+    if (sep <= 0 || sep === stored.length - 1)
+        return false;
+    const actual = await passwordHash(password, pepper, stored.slice(0, sep));
     return constantEqual(actual, stored);
 }
 export function constantEqual(a: string, b: string) { if (a.length !== b.length)

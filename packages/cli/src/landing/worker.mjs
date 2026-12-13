@@ -258,6 +258,7 @@ async function proxyCafe(request, url, fetcher, binding) {
       headers,
       body,
       redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
       ...(native && { credentials: 'omit' }),
     });
     const outgoing = new Headers(response.headers);
@@ -278,8 +279,9 @@ async function proxyCafe(request, url, fetcher, binding) {
     outgoing.set('x-robots-tag', 'noindex');
     if (url.pathname.startsWith('/api/')) outgoing.set('cache-control', 'private, no-store');
     return new Response(response.body, { status: response.status, headers: outgoing });
-  } catch {
-    return new Response(null, { status: 502, headers: cors });
+  } catch (error) {
+    const status = error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 504 : 502;
+    return new Response(null, { status, headers: cors });
   }
 }
 

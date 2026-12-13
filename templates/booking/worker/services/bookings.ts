@@ -25,6 +25,7 @@ import {
   bootstrap,
   bumpRevision,
   changedGuard,
+  clearSessionCache,
   configFor,
   expire,
   q,
@@ -34,6 +35,7 @@ import {
 import {
   digest,
   hmac,
+  isConflictError,
   requireCapability,
   requireStaff,
   uid,
@@ -135,8 +137,9 @@ export async function bookingDetail(
   s: Session,
   bookingId: string,
   staff = false,
+  preloadedConfig?: BusinessSettings,
 ): Promise<Booking> {
-  const cfg = await configFor(env, s);
+  const cfg = preloadedConfig ?? (await configFor(env, s));
   requireCapability(capabilities(cfg.level), "booking");
   const row = await rawBooking(env, s, bookingId, staff),
     result = mapBooking(row),
@@ -327,8 +330,9 @@ export async function createBooking(
   s: Session,
   input: unknown,
 ): Promise<Booking> {
-  const raw = object(input),
-    data = await bootstrap(env, s);
+  const raw = object(input);
+  await expire(env, s);
+  const data = await bootstrap(env, s);
   requireCapability(data.capabilities, "booking");
   const key = id(raw.idempotencyKey, "Idempotency key");
   if (key.length < 16)
@@ -362,18 +366,25 @@ export async function createBooking(
         "This request key belongs to a different appointment.",
       );
     return {
-      ...(await bookingDetail(env, s, existing.id)),
+      ...(await bookingDetail(env, s, existing.id, false, data.config)),
       accessToken: await accessToken(env, s, existing),
     };
   }
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) clearSessionCache(s);
     const {
       slot,
       service,
       quote,
       selection,
       data: fresh,
-    } = await selectedSlot(env, s, raw);
+    } = await selectedSlot(
+      env,
+      s,
+      raw,
+      "",
+      attempt === 0 ? data : undefined,
+    );
     if (expectedTotal !== quote.total)
       fail(
         409,
@@ -480,8 +491,9 @@ export async function createBooking(
         ...eventStatements(env, s, bookingId, "created"),
         ...issueTicket(env, s, bookingId, fresh.capabilities.tickets),
       ]);
+      clearSessionCache(s);
       return {
-        ...(await bookingDetail(env, s, bookingId)),
+        ...(await bookingDetail(env, s, bookingId, false, fresh.config)),
         accessToken: token,
       };
     } catch (error) {
@@ -500,12 +512,11 @@ export async function createBooking(
             "This key belongs to another request.",
           );
         return {
-          ...(await bookingDetail(env, s, prior.id)),
+          ...(await bookingDetail(env, s, prior.id, false, fresh.config)),
           accessToken: await accessToken(env, s, prior),
         };
       }
-      if (!/constraint|mutation_guards|SQLITE_BUSY/i.test(String(error)))
-        throw error;
+      if (!isConflictError(error)) throw error;
       if (attempt === 2)
         fail(
           409,
@@ -592,7 +603,7 @@ export async function bookingAction(
     cap = capabilities(cfg.level);
   requireCapability(cap, "booking");
   if (staff) requireStaff(s, true);
-  await expire(env, s);
+  await expire(env, s, bookingId);
   const row = await rawBooking(env, s, bookingId, staff),
     raw = object(input),
     action = text(raw.action, "Action", 30, true),
@@ -604,7 +615,7 @@ export async function bookingAction(
     fail(409, "STALE_VERSION", "The appointment changed. Refresh its details.");
   if (action === "cancel") {
     if (row.status === "cancelled")
-      return bookingDetail(env, s, bookingId, staff);
+      return bookingDetail(env, s, bookingId, staff, cfg);
     assertTransition(row.status, "cancelled");
     if (!staff && row.starts_at - now(env) < policy.cancellationHours * 3600000)
       fail(
@@ -662,7 +673,7 @@ export async function bookingAction(
         "This service changed. Contact staff before rescheduling.",
       );
     if (next.slot.startsAt === row.starts_at)
-      return bookingDetail(env, s, bookingId, staff);
+      return bookingDetail(env, s, bookingId, staff, cfg);
     const status: BookingStatus =
       policy.manualConfirmation && row.status === "confirmed"
         ? "pending_confirmation"
@@ -701,6 +712,7 @@ export async function bookingAction(
       ),
       ...issueTicket(env, s, row.id, cap.tickets),
     ]);
+    clearSessionCache(s);
   } else {
     if (!staff)
       fail(403, "STAFF_REQUIRED", "This action requires staff access.");
@@ -774,7 +786,7 @@ export async function bookingAction(
       ]);
     } else fail(422, "UNKNOWN_ACTION", "Unsupported appointment action.");
   }
-  return bookingDetail(env, s, bookingId, staff);
+  return bookingDetail(env, s, bookingId, staff, cfg);
 }
 export async function restoreAccess(env: Env, s: Session, input: unknown) {
   const cfg = await configFor(env, s);

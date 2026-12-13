@@ -60,7 +60,7 @@ export class CafeContainer extends DurableObject {
       url.port = '';
       const forwarded = new Request(url, request);
       forwarded.headers.delete('host');
-      const response = await this.ctx.container.getTcpPort(port).fetch(forwarded);
+      const response = await this.ctx.container.getTcpPort(port).fetch(forwarded, { signal: AbortSignal.timeout(30_000) });
       if (response.status >= 500) {
         await response.body?.cancel();
         return new Response(null, { status: 503 });
@@ -69,8 +69,9 @@ export class CafeContainer extends DurableObject {
       const location = headers.get('location');
       if (location?.startsWith('http://container/')) headers.set('location', new URL(location).pathname + new URL(location).search);
       return new Response(response.body, { status: response.status, headers });
-    } catch {
-      return new Response(null, { status: 503, headers: { 'cache-control': 'no-store' } });
+    } catch (error) {
+      const status = error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 504 : 503;
+      return new Response(null, { status, headers: { 'cache-control': 'no-store' } });
     }
   }
 }
