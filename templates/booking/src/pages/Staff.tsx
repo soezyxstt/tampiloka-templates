@@ -355,11 +355,8 @@ function BookingOperations({
     status,
   });
   if (page === "calendar") {
-    const startBound = utcCandidates(monday, snapshot.config.timezone)[0];
-    const endBound = utcCandidates(
-      dayShift(monday, 7),
-      snapshot.config.timezone,
-    )[0];
+    const startBound = Date.parse(`${monday}T00:00:00Z`);
+    const endBound = Date.parse(`${dayShift(monday, 7)}T00:00:00Z`);
     query.set("from", String(Math.max(0, startBound - 14 * 3600000)));
     query.set("to", String(endBound + 14 * 3600000));
   }

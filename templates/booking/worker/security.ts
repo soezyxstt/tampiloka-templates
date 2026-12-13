@@ -119,23 +119,22 @@ export function clientRateLimitId(
   env: Env,
   fallback?: string,
 ): string {
-  if (env.TRUST_CF_HEADERS !== "false") {
-    const cfIp = request.headers.get("cf-connecting-ip")?.trim();
-    if (cfIp) return cfIp;
-  }
   if (env.TRUST_PROXY_HEADERS === "true") {
     const realIp = request.headers.get("x-real-ip")?.trim();
     if (realIp) return realIp;
-    const forwarded = request.headers
+    const xffParts = request.headers
       .get("x-forwarded-for")
-      ?.split(",")[0]
-      ?.trim();
+      ?.split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const forwarded = xffParts?.at(-1);
     if (forwarded) return forwarded;
+  } else if (env.TRUST_CF_HEADERS !== "false") {
+    const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+    if (cfIp) return cfIp;
   }
   if (fallback) return `principal:${fallback}`;
-  const ua = request.headers.get("user-agent") || "";
-  const lang = request.headers.get("accept-language") || "";
-  return `client:${ua}|${lang}`;
+  return "local";
 }
 export async function rateLimit(
   env: Env,

@@ -212,6 +212,24 @@ export async function getOrCreateFirebaseUser(uid: string, email: string, name?:
   }
 }
 
+function mergeById<T extends { id: string }>(primary: readonly T[], secondary: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const row of primary) {
+    if (!seen.has(row.id)) {
+      seen.add(row.id);
+      merged.push(row);
+    }
+  }
+  for (const row of secondary) {
+    if (!seen.has(row.id)) {
+      seen.add(row.id);
+      merged.push(row);
+    }
+  }
+  return merged;
+}
+
 export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLUG, options?: { surface?: Surface }) {
   assertDemoRuntime();
   assertValidOutlet(outletSlug, DEFAULT_OUTLET_SLUG);
@@ -219,7 +237,8 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
     await ensureSeeded();
 
     const includeStaffOnly = options?.surface !== 'customer';
-    const historyWindowStart = new Date(Date.now() - SNAPSHOT_HISTORY_WINDOW_MS);
+    const now = new Date();
+    const historyWindowStart = new Date(now.getTime() - SNAPSHOT_HISTORY_WINDOW_MS);
 
     const [
       outletRows,
@@ -233,16 +252,22 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       roomRows,
       tableRows,
       layoutRows,
-      visitRows,
-      participantRows,
+      openVisitRows,
+      recentVisitRows,
+      activeParticipantRows,
+      recentParticipantRows,
       joinCodeRows,
       quoteRows,
-      requestRows,
+      pendingRequestRows,
+      recentRequestRows,
       orderRows,
-      unitRows,
-      billRows,
-      allocationRows,
-      attemptRows,
+      activeUnitRows,
+      recentUnitRows,
+      openBillRows,
+      recentBillRows,
+      recentAllocationRows,
+      pendingAttemptRows,
+      recentAttemptRows,
       receiptRows,
       adjustmentRows,
       refundRows,
@@ -251,8 +276,10 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       rewardRows,
       memberRows,
       wifiRows,
-      serviceReqRows,
-      waitlistRows,
+      activeServiceReqRows,
+      recentServiceReqRows,
+      activeWaitlistRows,
+      recentWaitlistRows,
       feedbackRows,
       shiftRows,
       cashMoveRows,
@@ -274,16 +301,22 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       includeStaffOnly ? db.select().from(rooms).where(eq(rooms.outletId, DEFAULT_OUTLET_ID)) : Promise.resolve([]),
       db.select().from(cafeTables).where(eq(cafeTables.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(cafeTables.label)),
       includeStaffOnly ? db.select().from(layoutVersions).where(eq(layoutVersions.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(layoutVersions.revision)).limit(20) : Promise.resolve([]),
-      db.select().from(visits).where(and(eq(visits.outletId, DEFAULT_OUTLET_ID), or(eq(visits.status, 'OPEN'), gte(visits.openedAt, historyWindowStart)))).orderBy(desc(visits.openedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
-      db.select().from(visitParticipants).where(eq(visitParticipants.outletId, DEFAULT_OUTLET_ID)).limit(SNAPSHOT_UNITS_LIMIT),
+      db.select().from(visits).where(and(eq(visits.outletId, DEFAULT_OUTLET_ID), eq(visits.status, 'OPEN'))).orderBy(desc(visits.openedAt)),
+      db.select().from(visits).where(and(eq(visits.outletId, DEFAULT_OUTLET_ID), gte(visits.openedAt, historyWindowStart))).orderBy(desc(visits.openedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(visitParticipants).where(and(eq(visitParticipants.outletId, DEFAULT_OUTLET_ID), eq(visitParticipants.status, 'ACTIVE'), gt(visitParticipants.expiresAt, now))).orderBy(desc(visitParticipants.expiresAt)),
+      db.select().from(visitParticipants).where(eq(visitParticipants.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(visitParticipants.expiresAt)).limit(SNAPSHOT_UNITS_LIMIT),
       includeStaffOnly ? db.select().from(joinCodes).where(eq(joinCodes.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(joinCodes.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
       db.select().from(quotes).where(eq(quotes.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(quotes.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
-      db.select().from(orderRequests).where(and(eq(orderRequests.outletId, DEFAULT_OUTLET_ID), or(eq(orderRequests.state, 'REQUESTED'), gte(orderRequests.createdAt, historyWindowStart)))).orderBy(desc(orderRequests.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(orderRequests).where(and(eq(orderRequests.outletId, DEFAULT_OUTLET_ID), eq(orderRequests.state, 'REQUESTED'))).orderBy(desc(orderRequests.createdAt)),
+      db.select().from(orderRequests).where(and(eq(orderRequests.outletId, DEFAULT_OUTLET_ID), gte(orderRequests.createdAt, historyWindowStart))).orderBy(desc(orderRequests.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
       db.select().from(orders).where(eq(orders.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(orders.acceptedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
-      db.select().from(orderItemUnits).where(and(eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID), or(inArray(orderItemUnits.fulfillmentStatus, ['HELD_FOR_PAYMENT', 'QUEUED', 'PREPARING', 'READY']), gte(orderItemUnits.createdAt, historyWindowStart)))).orderBy(asc(orderItemUnits.createdAt)).limit(SNAPSHOT_UNITS_LIMIT),
-      db.select().from(bills).where(and(eq(bills.outletId, DEFAULT_OUTLET_ID), or(eq(bills.lifecycle, 'OPEN'), gte(bills.createdAt, historyWindowStart)))).orderBy(desc(bills.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(orderItemUnits).where(and(eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID), inArray(orderItemUnits.fulfillmentStatus, ['HELD_FOR_PAYMENT', 'QUEUED', 'PREPARING', 'READY']))).orderBy(asc(orderItemUnits.createdAt)),
+      db.select().from(orderItemUnits).where(and(eq(orderItemUnits.outletId, DEFAULT_OUTLET_ID), gte(orderItemUnits.createdAt, historyWindowStart))).orderBy(desc(orderItemUnits.createdAt)).limit(SNAPSHOT_UNITS_LIMIT),
+      db.select().from(bills).where(and(eq(bills.outletId, DEFAULT_OUTLET_ID), eq(bills.lifecycle, 'OPEN'))).orderBy(desc(bills.createdAt)),
+      db.select().from(bills).where(and(eq(bills.outletId, DEFAULT_OUTLET_ID), gte(bills.createdAt, historyWindowStart))).orderBy(desc(bills.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
       db.select().from(billUnitAllocations).where(eq(billUnitAllocations.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(billUnitAllocations.createdAt)).limit(SNAPSHOT_UNITS_LIMIT),
-      db.select().from(paymentAttempts).where(and(eq(paymentAttempts.outletId, DEFAULT_OUTLET_ID), or(inArray(paymentAttempts.status, ['CREATING', 'PENDING', 'UNKNOWN']), gte(paymentAttempts.createdAt, historyWindowStart)))).orderBy(desc(paymentAttempts.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(paymentAttempts).where(and(eq(paymentAttempts.outletId, DEFAULT_OUTLET_ID), inArray(paymentAttempts.status, ['CREATING', 'PENDING', 'UNKNOWN']))).orderBy(desc(paymentAttempts.createdAt)),
+      db.select().from(paymentAttempts).where(and(eq(paymentAttempts.outletId, DEFAULT_OUTLET_ID), gte(paymentAttempts.createdAt, historyWindowStart))).orderBy(desc(paymentAttempts.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
       db.select().from(paymentReceipts).where(eq(paymentReceipts.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(paymentReceipts.receivedAt)).limit(SNAPSHOT_HISTORY_LIMIT),
       db.select().from(financialAdjustments).where(eq(financialAdjustments.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(financialAdjustments.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
       db.select().from(refunds).where(eq(refunds.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(refunds.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
@@ -292,8 +325,10 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       includeStaffOnly ? db.select().from(rewardEntitlements).where(eq(rewardEntitlements.tenantId, DEFAULT_TENANT_ID)) : Promise.resolve([]),
       includeStaffOnly ? db.select().from(customerMemberships).where(eq(customerMemberships.tenantId, DEFAULT_TENANT_ID)) : Promise.resolve([]),
       db.select().from(wifiNetworks).where(eq(wifiNetworks.outletId, DEFAULT_OUTLET_ID)).orderBy(asc(wifiNetworks.sortOrder)),
-      db.select().from(serviceRequests).where(and(eq(serviceRequests.outletId, DEFAULT_OUTLET_ID), or(inArray(serviceRequests.state, ['OPEN', 'ACKNOWLEDGED']), gte(serviceRequests.createdAt, historyWindowStart)))).orderBy(desc(serviceRequests.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
-      db.select().from(waitlistEntries).where(and(eq(waitlistEntries.outletId, DEFAULT_OUTLET_ID), or(inArray(waitlistEntries.status, ['WAITING', 'CALLED']), gte(waitlistEntries.createdAt, historyWindowStart)))).orderBy(asc(waitlistEntries.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(serviceRequests).where(and(eq(serviceRequests.outletId, DEFAULT_OUTLET_ID), inArray(serviceRequests.state, ['OPEN', 'ACKNOWLEDGED']))).orderBy(desc(serviceRequests.createdAt)),
+      db.select().from(serviceRequests).where(and(eq(serviceRequests.outletId, DEFAULT_OUTLET_ID), gte(serviceRequests.createdAt, historyWindowStart))).orderBy(desc(serviceRequests.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
+      db.select().from(waitlistEntries).where(and(eq(waitlistEntries.outletId, DEFAULT_OUTLET_ID), inArray(waitlistEntries.status, ['WAITING', 'CALLED']))).orderBy(asc(waitlistEntries.createdAt)),
+      db.select().from(waitlistEntries).where(and(eq(waitlistEntries.outletId, DEFAULT_OUTLET_ID), gte(waitlistEntries.createdAt, historyWindowStart))).orderBy(desc(waitlistEntries.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT),
       includeStaffOnly ? db.select().from(feedbackEntries).where(eq(feedbackEntries.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(feedbackEntries.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
       includeStaffOnly ? db.select().from(cashShifts).where(and(eq(cashShifts.outletId, DEFAULT_OUTLET_ID), or(eq(cashShifts.state, 'OPEN'), gte(cashShifts.openedAt, historyWindowStart)))).orderBy(desc(cashShifts.openedAt)).limit(50) : Promise.resolve([]),
       includeStaffOnly ? db.select().from(cashMovements).where(eq(cashMovements.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(cashMovements.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
@@ -304,6 +339,33 @@ export async function getFullApplicationSnapshot(outletSlug = DEFAULT_OUTLET_SLU
       includeStaffOnly ? db.select().from(auditEvents).where(eq(auditEvents.outletId, DEFAULT_OUTLET_ID)).orderBy(desc(auditEvents.createdAt)).limit(SNAPSHOT_HISTORY_LIMIT) : Promise.resolve([]),
       db.select().from(paymentAccounts).where(eq(paymentAccounts.outletId, DEFAULT_OUTLET_ID)),
     ]);
+
+    const visitRows = mergeById(openVisitRows, recentVisitRows);
+    const participantRows = mergeById(activeParticipantRows, recentParticipantRows);
+    const requestRows = mergeById(pendingRequestRows, recentRequestRows);
+    const unitRows = mergeById(activeUnitRows, [...recentUnitRows].reverse()).sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+    );
+    const billRows = mergeById(openBillRows, recentBillRows);
+    const openBillIds = openBillRows.map((b) => b.id);
+    const openBillAllocationRows = openBillIds.length > 0
+      ? await db
+          .select()
+          .from(billUnitAllocations)
+          .where(
+            and(
+              eq(billUnitAllocations.outletId, DEFAULT_OUTLET_ID),
+              eq(billUnitAllocations.active, true),
+              inArray(billUnitAllocations.billId, openBillIds),
+            ),
+          )
+      : [];
+    const allocationRows = mergeById(openBillAllocationRows, recentAllocationRows);
+    const attemptRows = mergeById(pendingAttemptRows, recentAttemptRows);
+    const serviceReqRows = mergeById(activeServiceReqRows, recentServiceReqRows);
+    const waitlistRows = mergeById(activeWaitlistRows, [...recentWaitlistRows].reverse()).sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+    );
 
     const outlet = {
       ...outletRows[0], name: cafeConfig.venue.name, address: cafeConfig.venue.address,

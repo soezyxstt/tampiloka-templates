@@ -45,7 +45,8 @@ function School() {
     useEffect(() => { const back = () => { setParams(resolveLocation(location.pathname, location.search)); setMessage(''); }; addEventListener('popstate', back); return () => removeEventListener('popstate', back); }, []);
     useEffect(() => { if (params.get('page') === '__not-found') return; const canonical = href({}); if (canonical !== location.pathname + location.search + location.hash) history.replaceState(null, '', canonical); }, [params]);
     const request = useCallback(async <T,>(path: string, data?: unknown): Promise<T> => { const u = new URL(path, location.origin); u.searchParams.set('preset', params.get('preset')!); u.searchParams.set('level', params.get('level')!); let r: Response; try {
-        r = await fetch(u, { method: data === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-School-Request': '1', 'X-Demo-Role': role }, body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(20000) });
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(20000) : undefined;
+        r = await fetch(u, { method: data === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-School-Request': '1', 'X-Demo-Role': role }, body: data === undefined ? undefined : JSON.stringify(data), signal });
     }
     catch {
         throw new Error(errorText('network_error', lang));

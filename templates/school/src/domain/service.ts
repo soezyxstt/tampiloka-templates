@@ -440,10 +440,23 @@ export function command(s: SchoolState, ctx: Context, cmd: Command, preset?: Pre
             result = mod.command(s, ctx, p);
         }
     }
-    s.idempotency[key] = { fingerprint, result };
+    s.idempotency[key] = { fingerprint, result, at: ctx.now };
+    const nowMs = Date.parse(ctx.now);
+    const idempotencyCutoff = Number.isFinite(nowMs) ? nowMs - 30 * 24 * 60 * 60 * 1000 : NaN;
+    if (Number.isFinite(idempotencyCutoff)) {
+        for (const [k, entry] of Object.entries(s.idempotency)) {
+            if (k === key || !entry.at) continue;
+            const entryMs = Date.parse(entry.at);
+            if (Number.isFinite(entryMs) && entryMs < idempotencyCutoff)
+                delete s.idempotency[k];
+        }
+    }
     const idempotencyKeys = Object.keys(s.idempotency);
-    if (idempotencyKeys.length > 200) {
-        for (const oldKey of idempotencyKeys.slice(0, idempotencyKeys.length - 200))
+    if (idempotencyKeys.length > 5000) {
+        const sortedOldest = idempotencyKeys
+            .filter(k => k !== key)
+            .sort((a, b) => (Date.parse(s.idempotency[a]?.at ?? '') || 0) - (Date.parse(s.idempotency[b]?.at ?? '') || 0));
+        for (const oldKey of sortedOldest.slice(0, idempotencyKeys.length - 5000))
             delete s.idempotency[oldKey];
     }
     return result;

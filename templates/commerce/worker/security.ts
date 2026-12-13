@@ -61,9 +61,38 @@ const decoder = new TextDecoder();
 export async function body(request: Request): Promise<Record<string, any>> {
   const length = Number(request.headers.get('content-length') || 0);
   if (length > 65_536) fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength > 65_536) fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
-  const raw = decoder.decode(buf);
+  let raw: string;
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > 65_536) {
+          await reader.cancel().catch(() => undefined);
+          fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    raw = decoder.decode(combined);
+  } else {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > 65_536) fail(413, 'BODY_TOO_LARGE', 'Data permintaan terlalu besar.');
+    raw = decoder.decode(buf);
+  }
   let value; try { value = JSON.parse(raw || '{}'); } catch { fail(400, 'INVALID_JSON', 'Format data tidak valid.'); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'INVALID_JSON', 'Data permintaan harus berupa objek.'); return value;
 }

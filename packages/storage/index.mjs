@@ -274,21 +274,23 @@ function getPostgresPool(connectionString) {
   if (poolPromise) return poolPromise;
   poolPromise = loadPg().then(pg => {
     const Pool = pg.Pool || pg.default?.Pool;
-    return new Pool({
+    const pool = new Pool({
       connectionString,
       max: 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
     });
+    pool.on?.('error', err => {
+      console.error('[storage] idle postgres pool error:', err instanceof Error ? err.message : String(err));
+    });
+    return pool;
   }).catch(error => {
-    pgPools.delete(connectionString);
+    if (pgPools.get(connectionString) === poolPromise) pgPools.delete(connectionString);
     throw error;
   });
   if (pgPools.size >= MAX_PG_POOLS) {
     const oldestKey = pgPools.keys().next().value;
-    const oldestPool = pgPools.get(oldestKey);
     pgPools.delete(oldestKey);
-    oldestPool?.then(p => p.end?.()).catch(() => {});
   }
   pgPools.set(connectionString, poolPromise);
   return poolPromise;

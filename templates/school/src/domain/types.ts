@@ -261,6 +261,7 @@ export interface SchoolState {
     idempotency: Record<string, {
         fingerprint: string;
         result: Json;
+        at?: string;
     }>;
 }
 export interface Context {
