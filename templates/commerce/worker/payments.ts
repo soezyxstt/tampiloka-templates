@@ -135,7 +135,8 @@ export async function gatewayRefund(env:Env,session:Session,orderId:string,input
     if(refundAmount>remaining) {
       fail(409,'REFUND_EXCEEDS_REMAINING',`Jumlah refund melebihi sisa yang dapat dikembalikan (Rp${remaining.toLocaleString('id-ID')}).`);
     }
-    refundKey=committedTotal===0&&refundAmount===row.total?`refund-${row.id}`:`refund-${row.id}-${id().slice(0,8)}`;
+    const defaultFullKey=`refund-${row.id}`;
+    refundKey=committedTotal===0&&refundAmount===row.total&&!attempts.some(a=>a.refund_key===defaultFullKey)?defaultFullKey:`refund-${row.id}-${id().slice(0,8)}`;
     effectiveAmount=refundAmount;
     const stamp=now();
     // Reserve the refund attempt and advance order version atomically before calling the provider.
