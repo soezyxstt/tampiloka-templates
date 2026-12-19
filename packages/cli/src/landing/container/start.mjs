@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { initializeCatalog, schemaVersion } from './tampiloka-initialize.mjs';
 import { assertPostgresSchema, postgresSchemaVersion, verifyPostgresCatalog } from './tampiloka-postgres.mjs';
@@ -21,6 +21,17 @@ async function postgresModel() {
     await assertPostgresSchema(client, snapshot, diff);
   };
   return { version: postgresSchemaVersion(snapshot), verify };
+}
+
+// Cafe builds before the versioned migration registry fall back to the legacy fingerprint check.
+async function migrationRegistry() {
+  const registry = new URL('src/db/migrations/index.ts', core);
+  try {
+    await access(registry);
+  } catch {
+    return undefined;
+  }
+  return import(registry);
 }
 
 async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
@@ -50,7 +61,7 @@ async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
   await client.connect();
   try {
     await verifyPostgresCatalog(client, { ...binding, schemaVersion: postgres.version }, () => postgres.verify(client), {
-      adopt, legacyVersion: adopt ? schemaVersion(binding.schema) : undefined,
+      adopt, legacyVersion: adopt ? schemaVersion(binding.schema) : undefined, migrations: adopt ? binding.migrations : undefined,
     });
   } finally {
     await client.end();
@@ -72,12 +83,14 @@ try {
   const postgres = provider === 'postgresql' ? await postgresModel() : null;
   const needsSqliteSchema = provider === 'turso' || adopt;
   const schema = needsSqliteSchema ? (await import(new URL('src/db/sqlite.ts', core))).sqliteSchema() : undefined;
+  const migrations = needsSqliteSchema ? await migrationRegistry() : undefined;
+  const sqliteVersion = needsSqliteSchema ? migrations?.cafeSchemaVersion() ?? schemaVersion(schema) : undefined;
   if (command === '--schema-version') {
-    process.stdout.write((postgres?.version ?? schemaVersion(schema)) + '\n');
+    process.stdout.write((postgres?.version ?? sqliteVersion) + '\n');
   } else {
     const config = await load('config/cafe.json');
     const binding = {
-      config, schema, tenantSlug: config.venue.tenantSlug, outletSlug: config.venue.outletSlug,
+      config, schema, migrations, schemaVersion: sqliteVersion, tenantSlug: config.venue.tenantSlug, outletSlug: config.venue.outletSlug,
       projectId: process.env.TAMPILOKA_PROJECT_ID, organizationId: process.env.TAMPILOKA_ORG_ID,
       serviceId: process.env.TAMPILOKA_SERVICE_INSTANCE_ID, coreOutletId: process.env.TAMPILOKA_OUTLET_ID,
     };

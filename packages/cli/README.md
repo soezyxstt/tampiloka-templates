@@ -445,6 +445,22 @@ langkah eksplisit ini jika seluruh binding dan skema PostgreSQL cocok.
 `--check-postgres` memeriksa database yang sudah terikat, tanpa mengubah data
 atau menjalankan server.
 
+**Migrasi skema berversi.** Revisi Cafe yang memiliki
+`packages/cafe-core/src/db/migrations/` membawa daftar migrasi berurutan yang
+hanya menambah (kolom dengan `DEFAULT`, tabel atau indeks `IF NOT EXISTS`).
+Database mencatat langkah yang sudah diterapkan di tabel
+`_tampiloka_migrations`. Untuk Turso, inisialisasi Workers dan startup
+container menerapkan langkah yang tertunda dalam satu transaksi tulis bersama
+pembaruan `schema_version` pada catatan kepemilikan. Database lama tanpa
+ledger yang masih memakai fingerprint baseline diadopsi tanpa perubahan
+skema. CLI menolak ledger yang berisi langkah tidak dikenal atau lebih baru
+dari build yang dideploy, fingerprint lama yang bukan baseline, dan langkah
+yang tidak aditif. Untuk PostgreSQL, `--adopt-postgres` menerapkan langkah
+tertunda pada database yang sudah memiliki ledger, lalu tetap membandingkan
+hasilnya dengan skema Cafe sebelum commit. Revisi Cafe tanpa direktori
+tersebut tetap memakai pemeriksaan fingerprint lama. Panduan menambah
+migrasi ada di `packages/cafe-core/docs/migrations.md` pada repo Cafe.
+
 Jika fingerprint skema PostgreSQL berubah, cadangkan database lalu uji
 migrasi dan pemulihan secara terpisah. Gunakan database tujuan yang sudah
 diverifikasi untuk versi skema baru. Simpan database asal selama masa
