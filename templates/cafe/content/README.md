@@ -17,7 +17,7 @@ A table link has this form:
 /t/<tenantSlug>/<outletSlug>/m/<qrToken>
 ```
 
-The slugs come from `config/cafe.json`. Each table ID, label and token must be unique. Set `active: false` to disable a table's link. A QR token is the only proof that a guest is at that table, so treat it as a secret printed on the table. Production refuses a token shorter than 22 URL-safe characters or with fewer than 10 distinct characters, and the POS does not start. The sample tokens in `tables.json` here are public; `npm run cafe -- init` replaces them with random tokens for each client, and `npm run cafe -- rotate-table-tokens` replaces any weak token later. Reprint a table's QR code after its token changes.
+The slugs come from `config/cafe.json`. Each table ID, label and token must be unique. Set `active: false` to disable a table's link. A QR token is the only proof that a guest is at that table, so treat it as a secret printed on the table. Production refuses a token shorter than 22 URL-safe characters or with fewer than 10 distinct characters, and the POS does not start. The sample tokens in `tables.json` here are public; `npm run cafe -- init` replaces them with random tokens for each client, and `npm run cafe -- rotate-table-tokens` replaces any weak token later. A database that is already initialized keeps its own copy: run `npm run cafe -- sync-table-tokens-to-db` after rotating. Reprint a table's QR code after its token changes.
 
 Choose the `catalog` preset and leave `CAFE_DEMO_DB` unset or `0` to serve this menu without a database. Run `npm run dev` for local editing, then `npm run build` and `npm start` for the production server. Menu changes need a rebuild when running a production build.
 

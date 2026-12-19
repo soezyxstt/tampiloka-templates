@@ -354,7 +354,11 @@ export async function deployLanding(options, {
     redirectUri: `${origin}/auth/callback`,
     ...(options['native-pos'] && { nativePos: true }),
   };
-  const managedOptions = ['cafe-ref', 'cafe-runtime-revision', 'cafe-runtime', 'init-database', 'provision-turso'];
+  const managedOptions = ['cafe-ref', 'cafe-runtime-revision', 'cafe-runtime', 'init-database', 'provision-turso', 'allow-weak-table-tokens'];
+  // The emergency override needs the explicit flag; an inherited environment variable is never enough.
+  if (env.TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS && !options['allow-weak-table-tokens']) {
+    throw new Error('TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS diabaikan tanpa --allow-weak-table-tokens. Hapus variabel itu, atau pakai flag tersebut hanya dalam keadaan darurat.');
+  }
   if (options['cafe-runtime'] && !['containers', 'workers'].includes(options['cafe-runtime'])) {
     throw new Error('--cafe-runtime harus containers atau workers.');
   }

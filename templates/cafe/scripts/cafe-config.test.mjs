@@ -337,9 +337,10 @@ test('every init gets its own strong table tokens; doctor flags weak ones and ro
   check = tokenCheck(first); assert.equal(check.status, 'fail');
   assert.equal(doctor.stdout.includes('qr_meranti_m02'), false); assert.equal(doctor.stdout.includes(a[0]), false);
 
+  const beforeDry = await readFile(path, 'utf8');
   const dry = cli(['rotate-table-tokens', '--dir', first, '--dry-run', '--json']);
   assert.equal(dry.status, 0, dry.stderr); assert.deepEqual(JSON.parse(dry.stdout).rotated, ['tbl_m02']);
-  assert.equal((await tokens(first))[1], 'qr_meranti_m02');
+  assert.equal(await readFile(path, 'utf8'), beforeDry); // dry run writes nothing
   const rotate = cli(['rotate-table-tokens', '--dir', first]);
   assert.equal(rotate.status, 0, rotate.stderr); assert.match(rotate.stdout, /tbl_m02/);
   const rotated = await tokens(first);

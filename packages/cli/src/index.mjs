@@ -11,7 +11,7 @@ import { landingOptions, loadLanding, writeLanding } from './landing/config.mjs'
 
 const VERSION = '1.0.0';
 const HERE = dirname(fileURLToPath(import.meta.url));
-const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'init-database', 'provision-turso', 'native-pos', 'help', 'version', 'confirm-production']);
+const BOOL = new Set(['yes', 'json', 'dry-run', 'preflight', 'landing-only', 'init-database', 'provision-turso', 'native-pos', 'help', 'version', 'confirm-production', 'allow-weak-table-tokens']);
 const VALUES = new Set(['template','preset','level','layout','theme','card','button','name','phone','whatsapp','color','features','out','dir','typography','modules','database','object-storage','email','address','logo','landing-theme','landing-accent','landing','outlets','domain','org','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','turso-generation','reuse-cafe-worker-version','evidence','env']);
 const HELP = `Tampiloka ${VERSION}
 
@@ -36,6 +36,7 @@ Usage:
   --turso-generation <outlet-id>:<id> Pilih generasi Turso tetap untuk provisioning Cafe Workers environment terpilih
   --reuse-cafe-worker-version <uuid> Wajibkan reuse Worker privat dan kredensial Turso yang sudah tersimpan
   --native-pos    Izinkan POS native Tampiloka untuk proyek Cafe ini
+  --allow-weak-table-tokens  Darurat saja: jalankan POS walau token QR meja mudah ditebak
   tampiloka adopt-turso --org <id> [--dir <path>] --domain <hostname> --evidence <file> --yes [--env staging|production] [--confirm-production]
                                             Pulihkan receipt Turso environment terpilih dari bukti deploy sebelumnya
   tampiloka rollback --org <id> [--dir <path>] [--domain <hostname>] [--yes] [--env staging|production] [--confirm-production]
@@ -114,9 +115,9 @@ export function parseArguments(argv) {
   if(positionals.length>(['create','presets'].includes(command)?1:0))throw new Error('Terlalu banyak argumen. Lihat --help.');
   const deployKeys = ['dir','domain','org','yes','json','help','version','env','confirm-production'];
   const allowed = {
-    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','turso-generation','reuse-cafe-worker-version','native-pos','evidence','env','confirm-production'].includes(key))),
+    create: new Set([...BOOL,...VALUES].filter(key=>!['dir','domain','org','preflight','landing-only','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','turso-generation','reuse-cafe-worker-version','native-pos','evidence','env','confirm-production','allow-weak-table-tokens'].includes(key))),
     doctor: new Set(['dir','json','help','version']),
-    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','turso-generation','reuse-cafe-worker-version','native-pos']),
+    deploy: new Set([...deployKeys,'dry-run','landing-only','preflight','cafe-source','cafe-ref','cafe-runtime-revision','cafe-runtime','init-database','provision-turso','turso-generation','reuse-cafe-worker-version','native-pos','allow-weak-table-tokens']),
     'adopt-turso': new Set([...deployKeys, 'evidence']),
     rollback: new Set([...deployKeys,'landing-only']),
   }[command] ?? new Set(['template','json','help','version']);
@@ -492,7 +493,7 @@ export async function cafeTableTokenCheck(directory,sourceRoot) {
   try{tables=(await json(join(directory,'content/tables.json'))).tables;}catch{return {name:'Token QR meja',status:'warn',detail:'content/tables.json tidak ada atau bukan JSON valid.'};}
   try{menu=await json(join(directory,'content/menu.json'));}catch{menu=undefined;}
   const weak=findWeakTableTokens(tables),status=weakTableTokenStatus(menu,weak);
-  if(status==='pass')return {name:'Token QR meja',status,detail:'Token QR semua meja acak dan minimal 22 karakter.'};
+  if(status==='pass')return {name:'Token QR meja',status,detail:'Semua token QR di content/tables.json, termasuk meja nonaktif, memenuhi aturan kekuatan. Pemeriksaan ini hanya membaca berkas, bukan token yang sudah ada di database.'};
   return {name:'Token QR meja',status,detail:`Token QR mudah ditebak untuk meja ${weak.join(', ')}. Production menolak token ini dan POS tidak akan berjalan. Ganti token di content/tables.json dan database, lalu cetak ulang QR meja tersebut. Lihat panduan rotasi token di README CLI.`};
 }
 

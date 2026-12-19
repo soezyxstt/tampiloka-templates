@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, readdir, lstat, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { COMPATIBILITY_DATE } from './config.mjs';
 import { assertCafeWorkerEntry, cafeWorkerEntryPath, readCafeWorkerUpload } from './cafe-worker-proof.mjs';
@@ -185,6 +186,15 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
   if (initialize && JSON.parse(files.get('content/menu.json')).sample !== false) {
     throw new Error('Verifikasi katalog klien dan tetapkan sample=false sebelum menggunakan --init-database.');
   }
+  // Production refuses weak table QR tokens and the POS never becomes ready, so stop before any provider change.
+  const allowWeakTableTokens = options['allow-weak-table-tokens'] === true;
+  const weakTables = await weakTableTokenIds(files);
+  if (weakTables.length && !allowWeakTableTokens) {
+    throw new Error(`Token QR mudah ditebak untuk meja ${weakTables.join(', ')}. Production menolak token ini dan POS tidak akan berjalan. Jalankan npm run cafe -- rotate-table-tokens, sinkronkan database, lalu deploy ulang.`);
+  }
+  if (allowWeakTableTokens) {
+    process.stderr.write('Peringatan: --allow-weak-table-tokens aktif. POS diizinkan berjalan dengan token QR meja yang mudah ditebak. Rotasi token, lalu deploy ulang tanpa flag ini.\n');
+  }
   const cafe = JSON.parse(files.get('config/cafe.json'));
   if (cafe.venue?.tenantSlug !== plan.slug || cafe.venue?.outletSlug !== plan.primaryOutletSlug ||
       !Array.isArray(cafe.modules) || !cafe.modules.includes('cashier') || !cafe.modules.includes('ordering')) {
@@ -206,6 +216,8 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
     ...(workers && { portal }),
     organizationId: plan.organizationId, serviceId: plan.serviceId,
     ...(turso && { turso: [turso.organization, turso.group, turso.name] }),
+    // The override is a runtime variable, so it must change the release or a redeploy would reuse the old one.
+    ...(allowWeakTableTokens && { allowWeakTableTokens }),
   }));
   for (const collection of [files, runtime]) {
     for (const [path, bytes] of collection) hash.update(JSON.stringify([path, bytes.length])).update(bytes);
@@ -213,16 +225,16 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
   const release = hash.digest('hex');
   const worker = posWorkerName(release, profile);
   const owner = `Tampiloka POS ${plan.projectId} ${release}`;
-  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner, workers, portal, environment: profile.id };
+  return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner, workers, portal, environment: profile.id, allowWeakTableTokens };
 }
 
-// Emergency override only: never set by the CLI. It reaches the POS only when the operator's runtime has it.
-function weakTableTokenOverride(env) {
-  const value = env.TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS;
-  if (value === undefined || value === '') return {};
-  if (value !== '1') throw new Error('TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS hanya menerima 1. Hapus variabel ini bila tidak dalam keadaan darurat.');
-  process.stderr.write('Peringatan: TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS=1 aktif. POS akan berjalan dengan token QR meja yang mudah ditebak. Ganti token itu, lalu deploy ulang tanpa variabel ini.\n');
-  return { TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS: '1' };
+async function weakTableTokenIds(files) {
+  // Same rule as production (tampiloka-cafe findWeakTableTokens), from the template shipped with this CLI.
+  const { findSourceRoot } = await import('../index.mjs');
+  const { findWeakTableTokens } = await import(pathToFileURL(join(await findSourceRoot(), 'templates/cafe/scripts/table-tokens.mjs')).href);
+  let tables;
+  try { tables = JSON.parse(files.get('content/tables.json')).tables; } catch { throw new Error('content/tables.json bukan JSON valid.'); }
+  return findWeakTableTokens(Array.isArray(tables) ? tables : []);
 }
 
 export function cafeRuntimeSettings(cafe, plan, outletId, env) {
@@ -247,7 +259,6 @@ export function cafeRuntimeSettings(cafe, plan, outletId, env) {
     }
   }
   const optional = cafe.storage === 's3' ? ['S3_REGION', 'S3_PUBLIC_URL'] : [];
-  const weakTokens = weakTableTokenOverride(env);
   return {
     variables: {
       CAFE_RUNTIME_MODE: 'production',
@@ -263,7 +274,8 @@ export function cafeRuntimeSettings(cafe, plan, outletId, env) {
       ...(cafe.workers
         ? { TAMPILOKA_PORTAL_ORIGIN: cafe.portal }
         : { TAMPILOKA_CAFE_RELEASE_ID: cafe.release }),
-      ...weakTokens,
+      // Emergency override: only with an explicit deploy --allow-weak-table-tokens, never by default.
+      ...(cafe.allowWeakTableTokens === true && { TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS: '1' }),
     },
     secrets: Object.fromEntries([...required, ...optional.filter((name) => env[name])].map((name) => [name, env[name]])),
   };

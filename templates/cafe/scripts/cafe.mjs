@@ -22,6 +22,8 @@ Usage:
   cafe doctor [--dir <path>] [--json] Check settings and local assets
   cafe rotate-table-tokens [--dir <path>] [--dry-run] [--json]
                                      Replace weak table QR tokens in content/tables.json
+  cafe sync-table-tokens-to-db [--dir <path>] [--dry-run] [--json]
+                                     Copy changed table QR tokens into the Turso database
   cafe presets [--json]              List service packages
   cafe themes [--json]               List visual themes
   cafe modules [--json]              List individual modules
@@ -90,14 +92,14 @@ function parseArguments(argv) {
     options[key] = value;
   }
   const command = positional.shift() || 'help';
-  if (!['init', 'configure', 'doctor', 'rotate-table-tokens', 'presets', 'themes', 'modules', 'help'].includes(command)) throw new Error(`Unknown command ${command}. Use --help.`);
+  if (!['init', 'configure', 'doctor', 'rotate-table-tokens', 'sync-table-tokens-to-db', 'presets', 'themes', 'modules', 'help'].includes(command)) throw new Error(`Unknown command ${command}. Use --help.`);
   if (positional.length > (command === 'init' ? 1 : 0)) throw new Error(`Unexpected argument ${positional[command === 'init' ? 1 : 0]}.`);
   const allowed = command === 'init'
     ? new Set([...BOOLEAN_OPTIONS, ...CLIENT_OPTIONS])
     : command === 'configure'
       ? new Set([...BOOLEAN_OPTIONS, ...CLIENT_OPTIONS, 'dir'])
       : command === 'doctor' ? new Set(['json', 'help', 'dir'])
-        : command === 'rotate-table-tokens' ? new Set(['json', 'help', 'dir', 'dry-run']) : new Set(['json', 'help']);
+        : ['rotate-table-tokens', 'sync-table-tokens-to-db'].includes(command) ? new Set(['json', 'help', 'dir', 'dry-run']) : new Set(['json', 'help']);
   for (const key of Object.keys(options)) if (!allowed.has(key)) throw new Error(`Option --${key} does not apply to ${command}.`);
   if (options.preset !== undefined && options.modules !== undefined) throw new Error('Use --preset or --modules, not both.');
   if (options.logo !== undefined && options['logo-file'] !== undefined) throw new Error('Use --logo or --logo-file, not both.');
@@ -462,8 +464,8 @@ async function tableTokenCheck(directory, menu) {
   catch { return { name: 'Table QR tokens', status: 'warn', detail: 'content/tables.json is missing or not valid JSON.' }; }
   const weak = findWeakTableTokens(tables);
   const status = weakTableTokenStatus(menu, weak);
-  if (status === 'pass') return { name: 'Table QR tokens', status, detail: `${Array.isArray(tables) ? tables.length : 0} table token(s) are random and at least 22 characters.` };
-  return { name: 'Table QR tokens', status, detail: `Guessable QR token for table ${weak.join(', ')}. Production refuses these tokens and the POS will not start. Run npm run cafe -- rotate-table-tokens, then update the database and reprint those QR codes.` };
+  if (status === 'pass') return { name: 'Table QR tokens', status, detail: `${Array.isArray(tables) ? tables.length : 0} table token(s) in content/tables.json, inactive tables included, meet the strength rule. This checks the file only, not tokens already in a database.` };
+  return { name: 'Table QR tokens', status, detail: `Guessable QR token for table ${weak.join(', ')}. Production refuses these tokens and the POS will not start. Run npm run cafe -- rotate-table-tokens and npm run cafe -- sync-table-tokens-to-db, then reprint those QR codes.` };
 }
 
 async function rotateTokens(options) {
@@ -482,7 +484,7 @@ async function rotateTokens(options) {
     }
   }
   output(options, result, rotated.length
-    ? `${options['dry-run'] ? 'Would replace' : 'Replaced'} the QR token for table ${rotated.join(', ')} in content/tables.json.${options['dry-run'] ? '' : '\nA database that is already initialized keeps its old tokens: update them there too, then reprint those QR codes.'}`
+    ? `${options['dry-run'] ? 'Would replace' : 'Replaced'} the QR token for table ${rotated.join(', ')} in content/tables.json.${options['dry-run'] ? '' : '\nA database that is already initialized keeps its old tokens: run npm run cafe -- sync-table-tokens-to-db, then reprint those QR codes.'}`
     : 'Every table QR token is already strong. Nothing changed.');
 }
 
@@ -497,6 +499,12 @@ async function main() {
   if (command === 'init') await init(target, options);
   else if (command === 'configure') await configure(options);
   else if (command === 'rotate-table-tokens') await rotateTokens(options);
+  else if (command === 'sync-table-tokens-to-db') {
+    const { safeSyncError, syncSummary, syncTableTokens } = await import('./sync-table-tokens.mjs');
+    let result;
+    try { result = await syncTableTokens(options); } catch (error) { throw new Error(safeSyncError(error)); }
+    output(options, result, syncSummary(result));
+  }
   else await doctor(options);
 }
 
