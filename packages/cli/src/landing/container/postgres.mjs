@@ -1,4 +1,4 @@
-import { assertCatalogOwnership, assertCatalogScope, expectedOwner, marker, ownerTableSql, schemaVersion, verifyOwner } from './tampiloka-initialize.mjs';
+import { CafeDatabaseError, assertMigrationRegistryShape, assertCatalogOwnership, migrationStepSql, assertCatalogScope, expectedOwner, marker, ownerTableSql, schemaVersion, verifyOwner } from './tampiloka-initialize.mjs';
 
 function canonicalJson(input) {
   return JSON.stringify(input, (_key, value) =>
@@ -103,19 +103,27 @@ export async function assertPostgresSchema(client, snapshot, migration) {
   }
 }
 
-export async function verifyPostgresCatalog(client, binding, checkSchema, { adopt = false, legacyVersion } = {}) {
+export async function verifyPostgresCatalog(client, binding, checkSchema, { adopt = false, legacyVersion, migrations } = {}) {
   await client.query(adopt ? 'BEGIN ISOLATION LEVEL SERIALIZABLE' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
   try {
     const { rows: [scope] } = await client.query("SELECT current_schema() AS name, to_regclass('public.tampiloka_cafe_owner') AS marker");
-    if (scope.name !== 'public') throw new Error('Managed Cafe PostgreSQL must use the public schema');
+    if (scope.name !== 'public') throw new CafeDatabaseError('Cafe database must use the public PostgreSQL schema');
     const db = { execute: (sql) => client.query(sql) };
+    let steps;
     if (adopt) {
       await client.query("SELECT pg_advisory_xact_lock(hashtext('tampiloka_cafe_owner'))");
-      if (scope.marker) {
-        const version = await verifyOwner(db, binding);
-        if (version !== binding.schemaVersion && version !== legacyVersion) {
-          throw new Error('Cafe database requires a reviewed schema migration');
-        }
+      const version = scope.marker ? await verifyOwner(db, binding) : undefined;
+      // A ledgered database receives the build's pending additive steps here; the
+      // exact model comparison below still decides whether the result commits.
+      steps = migrations ? assertMigrationRegistryShape(migrations) : undefined;
+      const migrated = migrations ? await migrations.migratePostgres(client, steps, { generate: migrationStepSql }) : null;
+      // The exact model comparison below cannot accept extra columns, so an older
+      // build never adopts (or lowers the version of) a PostgreSQL database that is ahead.
+      if (migrated?.ahead?.length) {
+        throw new CafeDatabaseError('Cafe PostgreSQL database is ahead of this build; deploy a build that includes its migrations');
+      }
+      if (scope.marker && !migrated && version !== binding.schemaVersion && version !== legacyVersion) {
+        throw new CafeDatabaseError('Cafe database requires a reviewed schema migration');
       }
       await assertCatalogScope(db, binding);
     } else {
@@ -130,6 +138,8 @@ export async function verifyPostgresCatalog(client, binding, checkSchema, { adop
       } else {
         await client.query('UPDATE ' + marker + ' SET schema_version = $1 WHERE id = 1', [binding.schemaVersion]);
       }
+      // The schema now matches this build exactly, so every registered step is recorded.
+      if (migrations) await migrations.initializePostgresLedger(client, steps);
     }
     await client.query('COMMIT');
   } catch (error) {
