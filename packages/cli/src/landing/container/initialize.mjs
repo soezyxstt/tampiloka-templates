@@ -115,12 +115,26 @@ function identifiers(value) {
 
 const quote = text => "'" + text.replaceAll("'", "''") + "'";
 
+const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+/** A full ISO-8601 timestamp with seconds and an offset; `now`, `infinity` and similar are refused. */
+export function isTimestampLiteral(value) {
+  const match = TIMESTAMP.exec(value);
+  if (!match) return false;
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  date.setUTCFullYear(year);
+  return year >= 1 && date.getUTCMonth() === month - 1 && date.getUTCDate() === day && hour < 24 && minute < 60 && second < 60 &&
+    (match[7] === undefined || (Number(match[8]) <= 14 && Number(match[9]) < 60));
+}
+
 function literal(value, type, dialect) {
   if (value === undefined || value === null) return null;
   switch (type) {
     case 'text':
     case 'timestamptz':
-      if (typeof value !== 'string' || value.length > 1000 || /[\u0000-\u001f]/.test(value)) invalid();
+      if (typeof value !== 'string' || value.length > 1000 || /[\u0000-\u001f]/.test(value) || !value.isWellFormed()) invalid();
+      if (type === 'timestamptz' && !isTimestampLiteral(value)) invalid();
       return quote(value);
     case 'integer':
     case 'bigint':
@@ -135,7 +149,8 @@ function literal(value, type, dialect) {
     case 'jsonb': {
       let canonical;
       try { canonical = typeof value === 'string' ? JSON.stringify(JSON.parse(value)) : undefined; } catch { canonical = undefined; }
-      if (typeof value !== 'string' || canonical !== value || value.length > 1000) invalid();
+      // PostgreSQL jsonb refuses \u0000 and lone surrogate escapes.
+      if (typeof value !== 'string' || canonical !== value || value.length > 1000 || !value.isWellFormed() || /\\u(0000|d[89a-f])/i.test(value)) invalid();
       return dialect === 'sqlite' ? quote(value) : quote(value) + '::jsonb';
     }
     default:
@@ -171,11 +186,17 @@ const quoted = names => names.map(name => '"' + name + '"').join(', ');
  * createIndex with allowlisted types, validated identifiers and literal
  * defaults. `known` holds the tables before the step and gains the new ones.
  */
-export function assertMigrationStepShape(value, known) {
+export function assertMigrationStepShape(value, known, knownNames = new Set(known)) {
   const step = fields(value, ['id', 'ops']);
   if (typeof step.id !== 'string' || !/^\d{4}_[a-z0-9_]+$/.test(step.id) || step.id === BASELINE_ID) invalid();
   if (!Array.isArray(step.ops) || !step.ops.length) invalid();
   const created = new Map();
+  const names = new Set(knownNames);
+  // Tables, primary keys and indexes share one namespace in SQLite and PostgreSQL.
+  const claim = name => {
+    if (names.has(name) || known.has(name)) invalid();
+    names.add(name);
+  };
   for (const raw of step.ops) {
     if (!isRecord(raw)) invalid();
     if (raw.op === 'addColumn') {
@@ -190,31 +211,36 @@ export function assertMigrationStepShape(value, known) {
       const op = fields(raw, ['op', 'table', 'columns', 'primaryKey'], ['foreignKeys']);
       const table = identifier(op.table);
       if (known.has(table)) rejected();
+      claim(table);
+      claim(table + '_pkey');
       if (!Array.isArray(op.columns) || !op.columns.length) invalid();
-      const names = new Set(op.columns.map(item => column(item).name));
-      if (names.size !== op.columns.length) invalid();
+      const columns = op.columns.map(column);
+      const own = new Set(columns.map(spec => spec.name));
+      if (own.size !== columns.length) invalid();
       const primaryKey = identifiers(op.primaryKey);
-      if (primaryKey.length !== 1 || !names.has(primaryKey[0])) invalid();
+      if (primaryKey.length !== 1 || !own.has(primaryKey[0])) invalid();
       if (op.foreignKeys !== undefined) {
         if (!Array.isArray(op.foreignKeys)) invalid();
         for (const key of op.foreignKeys) {
           const fk = fields(key, ['columns', 'references'], ['onDelete']);
           const local = identifiers(fk.columns);
-          if (!local.every(name => names.has(name))) invalid();
+          if (!local.every(name => own.has(name))) invalid();
           const target = fields(fk.references, ['table', 'columns']);
           const targetTable = identifier(target.table);
           if (!known.has(targetTable) && !created.has(targetTable)) invalid();
           if (identifiers(target.columns).length !== local.length) invalid();
           if (fk.onDelete !== undefined && !ON_DELETE.includes(fk.onDelete)) invalid();
+          if (fk.onDelete === 'SET NULL' && !local.every(name => columns.find(spec => spec.name === name)?.nullable)) invalid();
           identifier(foreignKeyName(table, fk));
         }
       }
-      created.set(table, names);
+      created.set(table, own);
     } else if (raw.op === 'createIndex') {
       const op = fields(raw, ['op', 'table', 'name', 'columns'], ['unique']);
       const table = identifier(op.table);
-      identifier(op.name);
+      const name = identifier(op.name);
       if (!known.has(table) && !created.has(table)) invalid();
+      claim(name);
       const columns = identifiers(op.columns);
       if (op.unique !== undefined && typeof op.unique !== 'boolean') invalid();
       if (op.unique && !created.has(table)) rejected();
@@ -225,13 +251,16 @@ export function assertMigrationStepShape(value, known) {
     }
   }
   for (const table of created.keys()) known.add(table);
+  for (const name of names) knownNames.add(name);
   return step;
 }
 
 /**
- * SQL for one step, generated here from the validated operations. The Cafe
- * build's runner receives this generator, so it never executes SQL text that
- * the deployed revision supplies for a step. Matches Cafe's `stepSql()`.
+ * SQL for one step, generated here from the validated operations and passed
+ * to the Cafe build's runner as its generator, so step SQL comes from this
+ * code rather than from the revision. The revision's runner still executes it,
+ * along with the hash-checked baseline and legacy SQL, so this is a check for
+ * mistakes rather than a security boundary. Matches Cafe's `stepSql()`.
  */
 export function migrationStepSql(step, dialect) {
   return step.ops.flatMap(op => {
@@ -260,12 +289,25 @@ export function migrationStepSql(step, dialect) {
  * must be structured data that passes the checks above. Returns the steps.
  */
 export function assertMigrationRegistryShape(migrations) {
-  const baseline = migrations?.BASELINE;
+  // Read the registry exactly once: accessors run a single time, and both the
+  // checks below and the SQL generator only ever see this plain copy.
+  let snapshot;
+  try {
+    snapshot = JSON.parse(JSON.stringify({
+      BASELINE: migrations?.BASELINE, LEGACY_UPGRADES: migrations?.LEGACY_UPGRADES, CAFE_MIGRATIONS: migrations?.CAFE_MIGRATIONS,
+    }, (key, value) => {
+      if ((typeof value === 'number' && !Number.isFinite(value)) || typeof value === 'function' || typeof value === 'symbol') throw new TypeError('not JSON');
+      return value;
+    }));
+  } catch {
+    invalid();
+  }
+  const baseline = snapshot.BASELINE;
   if (!isRecord(baseline) || baseline.id !== BASELINE_ID || !Array.isArray(baseline.sqlite) || !Array.isArray(baseline.postgres) ||
       schemaVersion(baseline.sqlite) !== BASELINE_SQLITE_SHA256 || schemaVersion(baseline.postgres) !== BASELINE_POSTGRES_SHA256) {
     throw new CafeDatabaseError('Cafe baseline migration does not match the frozen baseline');
   }
-  const legacy = migrations.LEGACY_UPGRADES ?? {};
+  const legacy = snapshot.LEGACY_UPGRADES ?? {};
   if (!isRecord(legacy)) invalid();
   for (const [fingerprint, statements] of Object.entries(legacy)) {
     if (fingerprint === BASELINE_SQLITE_SHA256 || !Array.isArray(statements) || !statements.length ||
@@ -274,11 +316,16 @@ export function assertMigrationRegistryShape(migrations) {
       throw new CafeDatabaseError('Cafe legacy upgrade does not match the frozen baseline');
     }
   }
-  const steps = migrations.CAFE_MIGRATIONS;
+  const steps = snapshot.CAFE_MIGRATIONS;
   if (!Array.isArray(steps)) invalid();
   const known = new Set(baseline.sqlite.map(sql => /^CREATE TABLE IF NOT EXISTS "([a-z0-9_]+)"/.exec(sql)?.[1]).filter(Boolean));
+  const names = new Set([...known].flatMap(table => [table, table + '_pkey']));
+  for (const sql of baseline.sqlite) {
+    const index = /^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS "([a-z0-9_]+)"/.exec(sql)?.[1];
+    if (index) names.add(index);
+  }
   steps.forEach((step, index) => {
-    assertMigrationStepShape(step, known);
+    assertMigrationStepShape(step, known, names);
     if (index && step.id <= steps[index - 1].id) invalid();
   });
   return steps;

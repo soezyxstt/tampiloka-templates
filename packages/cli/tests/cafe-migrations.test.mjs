@@ -216,6 +216,98 @@ test('CLI generator and Cafe stepSql agree, and the initializer runs SQL from th
   }
 });
 
+test('generated matrix: Cafe and the CLI accept and reject the same steps and emit the same SQL', { skip }, async () => {
+  const real = await import(pathToFileURL(registryPath));
+  const literals = {
+    text: ['', 'a', "it's", 'kopi \u{1F600}', 'now()', 'x'.repeat(1000), 'x'.repeat(1001), 'a\nb', 'tab\tx', '\u0000', 'half \ud800', 1, true, {}],
+    integer: [0, -1, 2147483647, 2147483648, -2147483648, -2147483649, 1.5, NaN, '1', true],
+    bigint: [0, 9007199254740991, -9007199254740991, 9007199254740992, 1.5, '9'],
+    boolean: [true, false, 0, 1, 'true'],
+    real: [0, -0, 1.5, -2.25, 1e300, 5e-324, Infinity, -Infinity, NaN, '1.5'],
+    timestamptz: ['2026-01-31T08:00:00Z', '2026-01-31T15:00:00.5+07:00', '2024-02-29T23:59:59.123456-05:30', '0001-01-01T00:00:00Z',
+      'now', 'today', 'infinity', '-infinity', 'epoch', 'not a date', '2026-01-31', '2026-01-31T08:00:00', '2026-02-30T00:00:00Z',
+      '2025-02-29T00:00:00Z', '2026-01-31T24:00:00Z', '2026-01-31T08:00:00+15:00', '2026-01-31T08:00:00.1234567Z', 0],
+    jsonb: ['{}', '[]', 'null', '1', '"s"', '{"a":[1,null,true]}', '{ "a": 1 }', '{"a":"\u00e9"}', '"\\u0000"', '"\\ud800"', '"\\udc00"',
+      '"\\u00e9"', '"\u{1F600}"', 'x', '', 1, {}],
+  };
+  const cases = [];
+  const addCase = (ops) => cases.push({ id: '9000_test_matrix', ops });
+  for (const [type, values] of Object.entries(literals)) {
+    for (const value of [undefined, null, ...values]) {
+      for (const nullable of [true, false]) {
+        const column = { name: 'test_col', type, nullable, ...(value === undefined ? {} : { default: value }) };
+        addCase([{ op: 'addColumn', table: 'menu_items', column }]);
+        for (const primary of [true, false]) {
+          const columns = primary ? [column] : [{ name: 'id', type: 'text', nullable: false }, column];
+          addCase([{ op: 'createTable', table: 'test_matrix', columns, primaryKey: [primary ? 'test_col' : 'id'] }]);
+        }
+      }
+    }
+  }
+  for (const onDelete of [undefined, 'CASCADE', 'SET NULL', 'RESTRICT', 'NO ACTION', 'SET DEFAULT', 'cascade']) {
+    for (const nullable of [true, false]) {
+      addCase([{ op: 'createTable', table: 'test_matrix', primaryKey: ['id'], columns: [{ name: 'id', type: 'text', nullable: false }, { name: 'item_id', type: 'text', nullable }],
+        foreignKeys: [{ columns: ['item_id'], references: { table: 'menu_items', columns: ['id'] }, ...(onDelete ? { onDelete } : {}) }] }]);
+    }
+  }
+  const newTable = { op: 'createTable', table: 'test_matrix', primaryKey: ['id'], columns: [{ name: 'id', type: 'text', nullable: false }, { name: 'ref', type: 'text', nullable: true }] };
+  for (const unique of [undefined, true, false, 'yes']) {
+    for (const [table, columns] of [['menu_items', ['slug']], ['menu_items', ['outlet_id', 'slug']], ['test_matrix', ['ref']], ['test_matrix', ['missing']], ['test_matrix', ['id', 'ref']]]) {
+      for (const name of ['test_matrix_idx', 'cash_shifts_outlet_open_unique', 'menu_items', 'menu_items_pkey', 'test_matrix', 'test_matrix_pkey']) {
+        const index = { op: 'createIndex', table, name, columns, ...(unique === undefined ? {} : { unique }) };
+        addCase(table === 'test_matrix' ? [newTable, index] : [index]);
+      }
+    }
+  }
+  addCase([{ op: 'createIndex', table: 'menu_items', name: 'test_twice', columns: ['slug'] }, { op: 'createIndex', table: 'menu_items', name: 'test_twice', columns: ['name'] }]);
+
+  let accepted = 0;
+  for (const step of cases) {
+    const label = JSON.stringify(step, (key, value) => (typeof value === 'number' && !Number.isFinite(value) ? String(value) : value)).slice(0, 240);
+    let cafe = true;
+    try { real.assertMigrationRegistry([...real.CAFE_MIGRATIONS, step]); } catch (error) { assert.equal(error.name, 'CafeMigrationError', label); cafe = false; }
+    let cli = true;
+    try { assertMigrationRegistryShape(extend(real, step)); } catch (error) { assert.ok(error instanceof CafeDatabaseError, label); cli = false; }
+    assert.equal(cli, cafe, label);
+    if (cafe) {
+      accepted += 1;
+      for (const dialect of ['sqlite', 'postgres']) assert.deepEqual(migrationStepSql(step, dialect), real.stepSql(step, dialect), label);
+    }
+  }
+  assert.ok(cases.length > 500 && accepted > 100 && cases.length - accepted > 100, `${cases.length} cases, ${accepted} accepted`);
+});
+
+test('the CLI reads the registry once and validates and generates from that snapshot', { skip }, async () => {
+  const real = await import(pathToFileURL(registryPath));
+  const safe = { id: '9000_test_snapshot', ops: [{ op: 'addColumn', table: 'menu_items', column: { name: 'test_safe', type: 'text', nullable: true } }] };
+  let reads = 0;
+  const flipping = {
+    ...real,
+    get CAFE_MIGRATIONS() {
+      reads += 1;
+      return reads === 1 ? [safe] : [{ id: '9000_test_snapshot', ops: [{ op: 'dropTable', table: 'menu_items' }] }];
+    },
+  };
+  const steps = assertMigrationRegistryShape(flipping);
+  assert.equal(reads, 1);
+  assert.deepEqual(steps, [safe]);
+  assert.notEqual(steps[0], safe);
+  // A getter on an operation runs once; its first value is what is checked and generated.
+  let columnReads = 0;
+  const step = { id: '9000_test_snapshot', ops: [{ op: 'addColumn', table: 'menu_items', get column() {
+    columnReads += 1;
+    return columnReads === 1 ? { name: 'test_safe', type: 'text', nullable: true } : { name: 'x" TEXT; DROP TABLE "outlets', type: 'text', nullable: true };
+  } }] };
+  const [copy] = assertMigrationRegistryShape({ ...real, CAFE_MIGRATIONS: [step] });
+  assert.equal(columnReads, 1);
+  assert.deepEqual(migrationStepSql(copy, 'sqlite'), ['ALTER TABLE "menu_items" ADD COLUMN "test_safe" TEXT']);
+  // Values JSON cannot carry are refused rather than silently changed.
+  for (const value of [Infinity, NaN]) {
+    assert.throws(() => assertMigrationRegistryShape(extend(real, { id: '9000_test_snapshot', ops: [{ op: 'addColumn', table: 'menu_items', column: { name: 'x', type: 'real', nullable: true, default: value } }] })), /registry is invalid/);
+  }
+  assert.throws(() => assertMigrationRegistryShape(extend(real, { id: '9000_test_snapshot', ops: [{ op: 'addColumn', table: 'menu_items', column: { name: 'x', type: 'real', nullable: true, default: 1n } }] })), /registry is invalid/);
+});
+
 test('startup failures show only fixed Tampiloka messages', () => {
   assert.equal(startupFailureMessage(new CafeDatabaseError('Cafe database belongs to a different project or outlet')),
     'Cafe POS startup failed: Cafe database belongs to a different project or outlet');
