@@ -453,7 +453,8 @@ Database mencatat langkah yang sudah diterapkan di tabel
 container menerapkan langkah yang tertunda dalam satu transaksi tulis bersama
 pembaruan `schema_version` pada catatan kepemilikan. Database lama tanpa
 ledger yang masih memakai fingerprint baseline diadopsi tanpa perubahan
-skema. CLI menolak ledger yang berisi langkah tidak dikenal atau lebih baru
+skema. Fingerprint lama yang dikenal registry (`LEGACY_UPGRADES`) lebih dulu
+dinaikkan ke baseline dengan indeks yang dibekukan. CLI menolak ledger yang berisi langkah tidak dikenal atau lebih baru
 dari build yang dideploy, fingerprint lama yang bukan baseline, dan langkah
 yang tidak aditif. Untuk PostgreSQL, `--adopt-postgres` menerapkan langkah
 tertunda pada database yang sudah memiliki ledger, lalu tetap membandingkan

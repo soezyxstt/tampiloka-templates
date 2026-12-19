@@ -88,6 +88,7 @@ test('additive gate rejects a registry whose later steps could lose data', () =>
   assert.throws(() => assertAdditiveMigrations(registry({ ...sample, postgres: ['ALTER TABLE "menu_items" ADD COLUMN "x" text'] }), 'postgres'), /non-additive/);
   assert.throws(() => assertAdditiveMigrations({ CAFE_MIGRATIONS: [sample] }, 'sqlite'), /registry is invalid/);
   assert.throws(() => assertAdditiveMigrations(registry({ ...sample, sqlite: [] }), 'sqlite'), /registry is invalid/);
+  assert.throws(() => assertAdditiveMigrations({ ...registry(sample), LEGACY_UPGRADES: { old: ['DROP INDEX "x"'] } }, 'sqlite'), /non-additive/);
 });
 
 test('Turso initializer adopts a legacy database, applies pending additive steps and refuses newer ledgers', { skip }, async () => {
@@ -149,6 +150,22 @@ test('Turso initializer adopts a legacy database, applies pending additive steps
     await assert.rejects(initializeCatalog(sqliteClient(stale), { ...owner, schema, migrations: real, schemaVersion: real.cafeSchemaVersion() }), /reviewed schema migration/);
   } finally {
     stale.close();
+  }
+
+  // A database from before the baseline indexes is brought to the baseline by its frozen upgrade.
+  for (const [fingerprint, statements] of Object.entries(real.LEGACY_UPGRADES)) {
+    const older = new DatabaseSync(':memory:');
+    try {
+      await initializeCatalog(sqliteClient(older), { ...owner, schema: schema.filter(sql => !statements.includes(sql)) }, () => catalog);
+      assert.equal(older.prepare('SELECT schema_version FROM tampiloka_cafe_owner').get().schema_version, fingerprint);
+      await initializeCatalog(sqliteClient(older), { ...owner, schema, migrations: real, schemaVersion: real.cafeSchemaVersion() });
+      assert.equal(older.prepare('SELECT schema_version FROM tampiloka_cafe_owner').get().schema_version, real.cafeSchemaVersion());
+      assert.equal(older.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").get().n,
+        schema.filter(sql => /^CREATE (UNIQUE )?INDEX/.test(sql)).length);
+      assert.equal(older.prepare('SELECT COUNT(*) AS n FROM menu_items').get().n, 1);
+    } finally {
+      older.close();
+    }
   }
 
   // A fresh database is created at the latest step with its ledger in the same transaction.

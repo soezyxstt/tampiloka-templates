@@ -62,8 +62,10 @@ export function assertAdditiveMigrations(migrations, dialect) {
   const steps = migrations?.CAFE_MIGRATIONS;
   if (!Array.isArray(steps) || steps[0]?.id !== '0001_baseline') throw new Error('Cafe migration registry is invalid');
   const patterns = dialect === 'postgres' ? postgresAdditive : sqliteAdditive;
-  for (const step of steps.slice(1)) {
-    const statements = step?.[dialect];
+  const groups = steps.slice(1).map(step => step?.[dialect]);
+  // Frozen upgrades that bring known pre-baseline SQLite fingerprints to the baseline.
+  if (dialect === 'sqlite') groups.push(...Object.values(migrations.LEGACY_UPGRADES ?? {}));
+  for (const statements of groups) {
     if (!Array.isArray(statements) || !statements.length) throw new Error('Cafe migration registry is invalid');
     for (const statement of statements) {
       const sql = String(statement).trim();
