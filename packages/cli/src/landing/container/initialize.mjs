@@ -20,7 +20,8 @@ export class CafeDatabaseError extends Error {
 export function startupFailureMessage(error) {
   const safe = ['CafeDatabaseError', 'CafeMigrationError'].includes(error?.name) && typeof error.message === 'string'
     ? error.message
-    : /SQLITE_BUSY|database is locked/i.test(String(error?.code ?? '')) ? 'Cafe database is locked by another writer; run the deploy again' : null;
+    : /SQLITE_BUSY|database is locked/i.test(String(error?.code ?? '') + ' ' + String(error?.message ?? ''))
+      ? 'Cafe database is locked by another writer; run the deploy again' : null;
   return safe
     ? 'Cafe POS startup failed: ' + safe.replace(/[\r\n]+/g, ' ').slice(0, 300)
     : 'Cafe POS startup failed. Check the staging database ownership, schema version, and runtime configuration.';
@@ -75,6 +76,16 @@ const postgresAdditive = [
   /^ALTER TABLE "[a-z0-9_]+" ADD COLUMN IF NOT EXISTS "[a-z0-9_]+" /i,
 ];
 
+function hasTopLevelComma(sql) {
+  let depth = 0;
+  for (const character of sql) {
+    if (character === '(') depth += 1;
+    else if (character === ')') depth -= 1;
+    else if (character === ',' && depth === 0) return true;
+  }
+  return false;
+}
+
 function additive(statement, dialect) {
   const sql = String(statement).trim();
   const column = /^ALTER TABLE/i.test(sql);
@@ -85,6 +96,11 @@ function additive(statement, dialect) {
   if (!(dialect === 'postgres' ? postgresAdditive : sqliteAdditive).some(pattern => pattern.test(sql))) return false;
   if (sql.includes(';') || /\b(DROP|RENAME|DELETE|UPDATE|INSERT|REPLACE|TRUNCATE)\b/i.test(keywords)) return false;
   if (!column) return true;
+  // Exactly one action: a second ADD COLUMN, ALTER COLUMN or ADD CONSTRAINT would escape the checks below.
+  if (hasTopLevelComma(unquoted) || (unquoted.match(/\bADD\s+COLUMN\b/gi) ?? []).length !== 1 ||
+      /\b(ALTER\s+COLUMN|ADD\s+CONSTRAINT)\b/i.test(unquoted)) return false;
+  // serial types create a sequence and a per-row default.
+  if (/\b(SMALL|BIG)?SERIAL[248]?\b/i.test(unquoted)) return false;
   if (/\bNOT NULL\b/i.test(unquoted) && !/\bDEFAULT\b/i.test(unquoted)) return false;
   if (/\b(PRIMARY KEY|UNIQUE|GENERATED)\b/i.test(unquoted)) return false;
   if (dialect === 'postgres') {

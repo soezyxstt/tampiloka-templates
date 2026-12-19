@@ -62,12 +62,21 @@ function extend(real, ...steps) {
   };
 }
 
-/** node:sqlite stand-in for the libSQL client that counts write transactions. */
-function sqliteClient(db) {
+/**
+ * node:sqlite stand-in for the libSQL client that counts write transactions.
+ * `beforeWrite` runs once, between the read plan and the write transaction,
+ * to simulate another writer committing in that gap.
+ */
+function sqliteClient(db, { beforeWrite } = {}) {
   const client = {
     writes: 0,
     async transaction(mode) {
-      if (mode === 'write') client.writes += 1;
+      if (mode === 'write') {
+        client.writes += 1;
+        const hook = beforeWrite;
+        beforeWrite = undefined;
+        if (hook) await hook();
+      }
       db.exec(mode === 'write' ? 'BEGIN IMMEDIATE' : 'BEGIN');
       let open = true;
       return {
@@ -102,6 +111,19 @@ test('additive gate rejects a registry whose later steps could lose data', () =>
   ]) {
     assert.throws(() => assertAdditiveMigrations(registry({ ...sample, postgres: [pg] }), 'postgres'), /non-additive/);
   }
+  for (const pg of [
+    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" text, ALTER COLUMN "name" TYPE integer',
+    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" text DEFAULT \'a\', ADD COLUMN "y" text NOT NULL',
+    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" serial',
+    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" bigserial',
+    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" text ADD CONSTRAINT "c" CHECK ("x" <> \'\')',
+  ]) {
+    assert.throws(() => assertAdditiveMigrations(registry({ ...sample, postgres: [pg] }), 'postgres'), /non-additive/);
+  }
+  for (const sql of ['ALTER TABLE "menu_items" ADD COLUMN "x" TEXT, ADD COLUMN "y" TEXT NOT NULL', 'ALTER TABLE "menu_items" ADD COLUMN "x" serial']) {
+    assert.throws(() => assertAdditiveMigrations(registry({ ...sample, sqlite: [sql] }), 'sqlite'), /non-additive/);
+  }
+  assertAdditiveMigrations(registry({ ...sample, sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "x" TEXT NOT NULL DEFAULT \'a,b\' CHECK ("x" IN (\'a,b\', \'c\'))'] }), 'sqlite');
   assert.throws(() => assertAdditiveMigrations({ CAFE_MIGRATIONS: [sample] }, 'sqlite'), /registry is invalid/);
   assert.throws(() => assertAdditiveMigrations(registry({ ...sample, sqlite: [] }), 'sqlite'), /registry is invalid/);
   assert.throws(() => assertAdditiveMigrations({ ...registry(sample), LEGACY_UPGRADES: { old: ['DROP INDEX "x"'] } }, 'sqlite'), /non-additive/);
@@ -114,6 +136,7 @@ test('startup failures show only fixed Tampiloka messages', () => {
   assert.match(startupFailureMessage(migration), /^Cafe POS startup failed: Duplicate rows block index cash_shifts_outlet_open_unique/);
   assert.equal(startupFailureMessage(Object.assign(new Error('SQLITE_BUSY: database is locked'), { code: 'SQLITE_BUSY' })),
     'Cafe POS startup failed: Cafe database is locked by another writer; run the deploy again');
+  assert.equal(startupFailureMessage(new Error('database is locked')), 'Cafe POS startup failed: Cafe database is locked by another writer; run the deploy again');
   const leaky = new Error('connect failed for libsql://db.example.test?authToken=secret-value');
   assert.doesNotMatch(startupFailureMessage(leaky), /secret-value|libsql/);
   assert.match(startupFailureMessage(leaky), /Check the staging database ownership/);
@@ -247,6 +270,100 @@ test('Turso initializer works against a real libSQL file database', { skip }, as
   assert.equal((await check.execute('SELECT schema_version FROM tampiloka_cafe_owner')).rows[0].schema_version, 'cafe-migrations:' + sample.id);
   assert.deepEqual((await check.execute('SELECT id FROM _tampiloka_migrations ORDER BY id')).rows.map(row => row.id), [...real.CAFE_MIGRATION_IDS, sample.id]);
   assert.equal((await check.execute('SELECT test_badge FROM menu_items')).rows[0].test_badge, 'none');
+});
+
+test('the write transaction re-validates when another writer commits after the read plan', { skip }, async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const real = await import(pathToFileURL(registryPath));
+  const { sqliteSchema } = await import(pathToFileURL(join(core, 'src/db/sqlite.ts')));
+  const { createClient } = requireCore('@libsql/client');
+  const schema = sqliteSchema();
+  const later = extend(real, sample);
+  const third = { id: '9001_test_rank', sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "test_rank" INTEGER'], postgres: ['ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "test_rank" integer'] };
+  const newest = extend(real, sample, third);
+  const binding = (migrations, statements) => {
+    let checks = 0;
+    return {
+      ...owner, schema: statements, migrations, schemaVersion: migrations.cafeSchemaVersion(),
+      referenceSchema: () => { checks += 1; return sqliteReferenceSchema(createClient, statements, migrations); },
+      checks: () => checks,
+    };
+  };
+  async function adopted() {
+    const db = new DatabaseSync(':memory:');
+    await initializeCatalog(sqliteClient(db), { ...owner, schema }, () => catalog);
+    await initializeCatalog(sqliteClient(db), { ...owner, schema, migrations: real, schemaVersion: real.cafeSchemaVersion() });
+    return db;
+  }
+  const state = (db) => ({
+    version: db.prepare('SELECT schema_version FROM tampiloka_cafe_owner').get().schema_version,
+    ledger: db.prepare('SELECT id FROM _tampiloka_migrations ORDER BY id').all().map(row => row.id),
+  });
+
+  // Another deploy of the same build wins the race: the write transaction applies nothing.
+  const same = await adopted();
+  try {
+    const next = binding(later, [...schema, ...sample.sqlite]);
+    const client = sqliteClient(same, { beforeWrite: () => initializeCatalog(sqliteClient(same), next) });
+    await initializeCatalog(client, next);
+    assert.deepEqual(state(same), { version: 'cafe-migrations:' + sample.id, ledger: [...real.CAFE_MIGRATION_IDS, sample.id] });
+  } finally {
+    same.close();
+  }
+
+  // A newer build wins the race: the ledger is ahead, nothing is applied or lowered, and the
+  // structural check inside the write transaction accepts the newer additive column.
+  const ahead = await adopted();
+  try {
+    const next = binding(later, [...schema, ...sample.sqlite]);
+    const winner = binding(newest, [...schema, ...sample.sqlite, ...third.sqlite]);
+    const client = sqliteClient(ahead, { beforeWrite: () => initializeCatalog(sqliteClient(ahead), winner) });
+    await initializeCatalog(client, next);
+    assert.equal(client.writes, 1);
+    assert.equal(next.checks(), 1);
+    assert.deepEqual(state(ahead), { version: 'cafe-migrations:' + third.id, ledger: [...real.CAFE_MIGRATION_IDS, sample.id, third.id] });
+  } finally {
+    ahead.close();
+  }
+
+  // The owner changes in the gap: the write transaction re-checks ownership and refuses.
+  const claimed = await adopted();
+  try {
+    const next = binding(later, [...schema, ...sample.sqlite]);
+    const client = sqliteClient(claimed, { beforeWrite: async () => { claimed.exec("UPDATE tampiloka_cafe_owner SET project_id = 'other'"); } });
+    await assert.rejects(initializeCatalog(client, next), /different project/);
+    assert.deepEqual(state(claimed).ledger, [...real.CAFE_MIGRATION_IDS]);
+  } finally {
+    claimed.close();
+  }
+});
+
+test('Turso initializer under SQLITE_BUSY changes nothing and a rerun succeeds', { skip }, async (t) => {
+  const real = await import(pathToFileURL(registryPath));
+  const { sqliteSchema } = await import(pathToFileURL(join(core, 'src/db/sqlite.ts')));
+  const { createClient } = requireCore('@libsql/client');
+  const directory = await mkdtemp(join(tmpdir(), 'tampiloka-cafe-busy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const url = pathToFileURL(join(directory, 'cafe.db')).href;
+  const open = () => { const client = createClient({ url }); t.after(() => client.close()); return client; };
+  const schema = sqliteSchema();
+  await initializeCatalog(open(), { ...owner, schema }, () => catalog);
+  await initializeCatalog(open(), { ...owner, schema, migrations: real, schemaVersion: real.cafeSchemaVersion() });
+  const later = extend(real, sample);
+  const next = { ...owner, schema: [...schema, ...sample.sqlite], migrations: later, schemaVersion: later.cafeSchemaVersion() };
+
+  const holder = open();
+  const held = await holder.transaction('write');
+  await held.execute('SELECT 1');
+  let failure;
+  await assert.rejects(initializeCatalog(open(), next), (error) => { failure = error; return /BUSY|locked/i.test(`${error.code} ${error.message}`); });
+  assert.equal(startupFailureMessage(failure), 'Cafe POS startup failed: Cafe database is locked by another writer; run the deploy again');
+  held.close();
+
+  const check = open();
+  assert.deepEqual((await check.execute('SELECT id FROM _tampiloka_migrations ORDER BY id')).rows.map(row => row.id), [...real.CAFE_MIGRATION_IDS]);
+  await initializeCatalog(open(), next);
+  assert.deepEqual((await check.execute('SELECT id FROM _tampiloka_migrations ORDER BY id')).rows.map(row => row.id), [...real.CAFE_MIGRATION_IDS, sample.id]);
 });
 
 test('container entry reports the registry version and keeps the legacy fingerprint at the baseline', { skip }, async (t) => {

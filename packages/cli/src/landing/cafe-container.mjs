@@ -374,6 +374,24 @@ export async function deployCafeContainer(cafe, settings, env, { dryRun = false 
   }
 }
 
+const initializerVariables = [
+  'CAFE_RUNTIME_MODE', 'CAFE_DEMO_DB', 'DATABASE_PROVIDER', 'TAMPILOKA_INITIALIZE_TURSO',
+  'TAMPILOKA_PROJECT_ID', 'TAMPILOKA_ORG_ID', 'TAMPILOKA_SERVICE_INSTANCE_ID', 'TAMPILOKA_OUTLET_ID',
+];
+
+/**
+ * The deployed revision's initializer only needs the Turso connection and the
+ * ownership binding. Media, storage and Identity secrets stay out of its process.
+ */
+export function cafeWorkerInitializerEnvironment(runtime, variables, secrets) {
+  return {
+    ...runtime,
+    ...Object.fromEntries(initializerVariables.filter((name) => variables[name] !== undefined).map((name) => [name, variables[name]])),
+    TURSO_DATABASE_URL: secrets.TURSO_DATABASE_URL,
+    TURSO_AUTH_TOKEN: secrets.TURSO_AUTH_TOKEN,
+  };
+}
+
 /** Build an exact, private Workers release without running Docker or the Next server. */
 export async function deployCafeWorker(cafe, settings, env, { dryRun = false, beforeUpload } = {}) {
   const context = await mkdtemp(join(tmpdir(), 'tampiloka-cafe-worker-'));
@@ -417,7 +435,7 @@ export async function deployCafeWorker(cafe, settings, env, { dryRun = false, be
     }
     await run(process.execPath, ['--experimental-strip-types', 'tampiloka-start.mjs', '--initialize-worker-turso'], {
       cwd: context,
-      env: { ...runtime, ...variables, TAMPILOKA_INITIALIZE_TURSO, ...settings.secrets },
+      env: cafeWorkerInitializerEnvironment(runtime, settings.variables, settings.secrets),
       stage: 'Verifikasi kepemilikan dan katalog database Cafe Workers',
       reportLine: /^Cafe POS startup failed: [^\r\n]{1,400}$/,
     });

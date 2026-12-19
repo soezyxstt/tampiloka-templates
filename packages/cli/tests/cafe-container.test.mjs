@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { cafeRuntimeSettings, cafeWranglerConfig, planCafeBackend, stageCafeBuild } from '../src/landing/cafe-container.mjs';
+import { cafeRuntimeSettings, cafeWorkerInitializerEnvironment, cafeWranglerConfig, planCafeBackend, stageCafeBuild } from '../src/landing/cafe-container.mjs';
 import { buildLanding, cafeConfigDigest, normalizeSite } from '../src/landing/config.mjs';
 import { deployLanding } from '../src/landing/deploy.mjs';
 import { cloudflare } from '../src/landing/cloudflare.mjs';
@@ -708,4 +708,25 @@ test('Worker upload proof accepts only the uploader result for its exact Worker 
   await receipt.record(uploadedVersion);
   await assert.rejects(receipt.record('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'), /Versi privat Worker POS/);
   assert.equal(await receipt.read(), version);
+});
+
+test('the Workers database initializer receives only the Turso credentials and ownership binding', () => {
+  const env = {
+    TAMPILOKA_INTROSPECTION_API_KEY: 'introspection-secret', CAFE_MEDIA_SECRET: 'm'.repeat(40),
+    TURSO_DATABASE_URL: 'libsql://cafe.example.test', TURSO_AUTH_TOKEN: 'turso-secret',
+    S3_ENDPOINT: 'https://r2.example.test', S3_BUCKET: 'bucket', S3_ACCESS_KEY_ID: 's3-key', S3_SECRET_ACCESS_KEY: 's3-secret',
+    S3_REGION: 'auto', S3_PUBLIC_URL: 'https://media.example.test', UPLOADTHING_TOKEN: 'uploadthing-secret',
+  };
+  const cafe = { database: 'turso', storage: 's3', initialize: true, workers: true, portal: 'https://app.example.test', release: 'r' };
+  const settings = cafeRuntimeSettings(cafe, plan, 'out_test', env);
+  const runtime = { PATH: '/usr/bin', HOME: '/home/test', WRANGLER_LOG_PATH: '/dev/null' };
+  const initializer = cafeWorkerInitializerEnvironment(runtime, settings.variables, { ...settings.secrets, UPLOADTHING_TOKEN: 'uploadthing-secret' });
+  assert.deepEqual(Object.keys(initializer).sort(), [
+    'CAFE_DEMO_DB', 'CAFE_RUNTIME_MODE', 'DATABASE_PROVIDER', 'HOME', 'PATH', 'TAMPILOKA_INITIALIZE_TURSO', 'TAMPILOKA_ORG_ID',
+    'TAMPILOKA_OUTLET_ID', 'TAMPILOKA_PROJECT_ID', 'TAMPILOKA_SERVICE_INSTANCE_ID', 'TURSO_AUTH_TOKEN', 'TURSO_DATABASE_URL', 'WRANGLER_LOG_PATH',
+  ]);
+  assert.equal(initializer.TURSO_AUTH_TOKEN, 'turso-secret');
+  assert.equal(initializer.TAMPILOKA_INITIALIZE_TURSO, '1');
+  const values = JSON.stringify(initializer);
+  for (const secret of ['introspection-secret', 'm'.repeat(40), 's3-key', 's3-secret', 'uploadthing-secret']) assert.ok(!values.includes(secret));
 });
