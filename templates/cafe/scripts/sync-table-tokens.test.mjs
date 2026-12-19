@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createClient } from '@libsql/client';
 import { generateTableToken } from './table-tokens.mjs';
-import { planTableTokenSync } from './sync-table-tokens.mjs';
+import { planTableTokenSync, safeSyncError, syncSummary, syncTableTokens } from './sync-table-tokens.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -71,4 +71,86 @@ test('sync-table-tokens-to-db updates rotated tokens with bound parameters and p
   assert.match(broken.stderr, /Database request failed/);
   assert.equal(broken.stderr.includes(directory), false);
   db.close();
+});
+
+async function database(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'cafe-sync-race-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, 'client');
+  await mkdir(join(project, 'config'), { recursive: true });
+  await mkdir(join(project, 'content'), { recursive: true });
+  await writeFile(join(project, 'config/cafe.json'), JSON.stringify({ venue: { tenantSlug: 'kedai', outletSlug: 'garut' } }));
+  const url = `file:${join(directory, 'cafe.db')}`;
+  const db = createClient({ url });
+  t.after(() => db.close());
+  await db.batch([
+    'CREATE TABLE tenants (id TEXT PRIMARY KEY, slug TEXT NOT NULL)',
+    'CREATE TABLE outlets (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, slug TEXT NOT NULL)',
+    'CREATE TABLE tables (id TEXT PRIMARY KEY, outlet_id TEXT NOT NULL, qr_token TEXT NOT NULL)',
+    "INSERT INTO tenants VALUES ('tenant_kedai', 'kedai')",
+    "INSERT INTO outlets VALUES ('outlet_garut', 'tenant_kedai', 'garut')",
+    "INSERT INTO tables VALUES ('tbl_1', 'outlet_garut', 'qr_old_1'), ('tbl_2', 'outlet_garut', 'qr_old_2')",
+  ], 'write');
+  await writeFile(join(project, 'content/tables.json'), JSON.stringify({ schemaVersion: 1, tables: [
+    { id: 'tbl_1', qrToken: generateTableToken() }, { id: 'tbl_2', qrToken: generateTableToken() },
+  ] }));
+  const tokens = async () => Object.fromEntries((await db.execute('SELECT id, qr_token FROM tables ORDER BY id')).rows.map(row => [row.id, row.qr_token]));
+  // Wraps the real client so a test can act between planning and the write transaction.
+  const connect = (beforeTransaction, record = {}) => async () => {
+    const client = createClient({ url });
+    return {
+      execute: (statement) => client.execute(statement),
+      batch: (...args) => { record.batch = true; return client.batch(...args); },
+      transaction: async (mode) => { record.transaction = mode; await beforeTransaction?.(); return client.transaction(mode); },
+      close: () => client.close(),
+    };
+  };
+  return { project, url, db, tokens, connect };
+}
+
+test('a table deleted after planning rolls back every update and the message says so', async (t) => {
+  const { project, url, db, tokens, connect } = await database(t);
+  const before = await tokens();
+  let error;
+  try {
+    await syncTableTokens({ dir: project }, {
+      env: { TURSO_DATABASE_URL: url },
+      connect: connect(() => db.execute("DELETE FROM tables WHERE id = 'tbl_2'")),
+    });
+  } catch (caught) { error = caught; }
+  assert.ok(error, 'sync must fail when a planned row disappears');
+  const message = safeSyncError(error);
+  assert.match(message, /^Rolled back: table tbl_2 changed/);
+  assert.match(message, /no token was changed/);
+  assert.doesNotMatch(message, /[\u2013\u2014]/);
+  assert.deepEqual(await tokens(), { tbl_1: before.tbl_1 }); // tbl_1 keeps its old token: nothing committed
+});
+
+test('dry run never opens a write transaction; a real run commits all updates in one transaction', async (t) => {
+  const { project, url, tokens, connect } = await database(t);
+  const before = await tokens();
+  const record = {};
+  const dry = await syncTableTokens({ dir: project, 'dry-run': true }, { env: { TURSO_DATABASE_URL: url }, connect: connect(undefined, record) });
+  assert.deepEqual(dry.updated, ['tbl_1', 'tbl_2']);
+  assert.deepEqual(record, {});
+  assert.deepEqual(await tokens(), before);
+  const live = {};
+  const result = await syncTableTokens({ dir: project }, { env: { TURSO_DATABASE_URL: url }, connect: connect(undefined, live) });
+  assert.deepEqual(live, { transaction: 'write' });
+  assert.match(syncSummary(result), /Updated the QR token for table tbl_1, tbl_2\./);
+  const after = await tokens();
+  assert.notEqual(after.tbl_1, before.tbl_1); assert.notEqual(after.tbl_2, before.tbl_2);
+});
+
+test('invalid venue slugs fail with a config error before the database is opened', async (t) => {
+  const { project, url } = await database(t);
+  for (const venue of [undefined, { tenantSlug: 'kedai' }, { tenantSlug: 'kedai', outletSlug: 7 }, { tenantSlug: '', outletSlug: 'garut' }]) {
+    await writeFile(join(project, 'config/cafe.json'), JSON.stringify({ venue }));
+    let opened = false, error;
+    try {
+      await syncTableTokens({ dir: project }, { env: { TURSO_DATABASE_URL: url }, connect: async () => { opened = true; throw new Error('opened'); } });
+    } catch (caught) { error = caught; }
+    assert.equal(opened, false);
+    assert.equal(safeSyncError(error), 'config/cafe.json needs venue.tenantSlug and venue.outletSlug as text.');
+  }
 });

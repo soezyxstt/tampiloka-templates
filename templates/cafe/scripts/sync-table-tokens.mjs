@@ -39,9 +39,37 @@ export function planTableTokenSync(fileTables, databaseRows) {
   return { updates, missing, extra };
 }
 
+/**
+ * All updates commit together or not at all. A batch would commit even when an UPDATE matches no row
+ * (for example a table deleted after planning), so each row count is checked inside an interactive
+ * transaction and anything unexpected rolls the whole transaction back.
+ */
+async function applyUpdates(client, updates, outletId) {
+  const tx = await client.transaction('write');
+  try {
+    for (const update of updates) {
+      const result = await tx.execute({
+        sql: 'UPDATE tables SET qr_token = ? WHERE id = ? AND outlet_id = ?',
+        args: [update.qrToken, update.id, outletId],
+      });
+      if (result.rowsAffected !== 1) {
+        await tx.rollback();
+        throw new Error(`Rolled back: table ${update.id} changed in the database during the update, so no token was changed. Run the command again.`);
+      }
+    }
+    await tx.commit();
+  } finally {
+    tx.close();
+  }
+}
+
 export async function syncTableTokens(options, { env = process.env, connect } = {}) {
   const directory = resolve(options.dir || process.cwd());
   const config = JSON.parse(await readFile(join(directory, 'config', 'cafe.json'), 'utf8'));
+  const tenantSlug = config?.venue?.tenantSlug, outletSlug = config?.venue?.outletSlug;
+  if (typeof tenantSlug !== 'string' || !tenantSlug || typeof outletSlug !== 'string' || !outletSlug) {
+    throw new Error('config/cafe.json needs venue.tenantSlug and venue.outletSlug as text.');
+  }
   const tables = JSON.parse(await readFile(join(directory, 'content', 'tables.json'), 'utf8')).tables;
   if (!Array.isArray(tables)) throw new Error('content/tables.json has no tables list.');
   const weak = findWeakTableTokens(tables);
@@ -54,19 +82,14 @@ export async function syncTableTokens(options, { env = process.env, connect } = 
   try {
     const outlets = await client.execute({
       sql: 'SELECT outlets.id AS id FROM outlets JOIN tenants ON tenants.id = outlets.tenant_id WHERE tenants.slug = ? AND outlets.slug = ?',
-      args: [config.venue.tenantSlug, config.venue.outletSlug],
+      args: [tenantSlug, outletSlug],
     });
     if (outlets.rows.length !== 1) throw new Error('The database has no single outlet for the tenant and outlet slugs in config/cafe.json.');
     const outletId = String(outlets.rows[0].id);
     const rows = await client.execute({ sql: 'SELECT id, qr_token FROM tables WHERE outlet_id = ?', args: [outletId] });
     const plan = planTableTokenSync(tables, rows.rows);
-    if (!options['dry-run'] && plan.updates.length) {
-      const results = await client.batch(plan.updates.map(update => ({
-        sql: 'UPDATE tables SET qr_token = ? WHERE id = ? AND outlet_id = ?',
-        args: [update.qrToken, update.id, outletId],
-      })), 'write');
-      if (results.some(result => result.rowsAffected !== 1)) throw new Error('A table changed during the update. Nothing was committed; run the command again.');
-    }
+    // A dry run only reads: it never opens a write transaction.
+    if (!options['dry-run'] && plan.updates.length) await applyUpdates(client, plan.updates, outletId);
     return { command: 'sync-table-tokens-to-db', dryRun: Boolean(options['dry-run']), updated: plan.updates.map(update => update.id), missingInDatabase: plan.missing, notInFile: plan.extra };
   } finally {
     client.close();
@@ -93,7 +116,7 @@ export async function runSync(argv) {
 /** Database errors can echo connection details, so only this script's own messages are shown. */
 export function safeSyncError(error) {
   if (error?.code === 'ENOENT' && error.path) return `Missing file: ${error.path}`;
-  const own = error instanceof Error && /^(?:Guessable|Set TURSO|The database|A table|content\/tables|Unknown or)/.test(error.message);
+  const own = error instanceof Error && /^(?:Guessable|Set TURSO|The database|Rolled back|config\/cafe\.json|content\/tables|Unknown or)/.test(error.message);
   return own ? error.message : 'Database request failed. Check TURSO_DATABASE_URL, TURSO_AUTH_TOKEN and the database schema.';
 }
 
