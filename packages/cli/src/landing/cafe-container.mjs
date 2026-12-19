@@ -25,6 +25,8 @@ async function run(command, args, {
   stage,
   timeoutMs = BUILD_TIMEOUT_MS,
   maxOutputBytes = DEFAULT_MAX_COLLECT_BYTES,
+  // Only a stderr line matching this pattern is ever surfaced; everything else is discarded.
+  reportLine,
 }) {
   return await new Promise((resolve, reject) => {
     const useGroup = process.platform !== 'win32';
@@ -32,7 +34,11 @@ async function run(command, args, {
       cwd,
       env,
       detached: useGroup,
-      stdio: [input ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', 'ignore'],
+      stdio: [input ? 'pipe' : 'ignore', collect ? 'pipe' : 'ignore', reportLine ? 'pipe' : 'ignore'],
+    });
+    let stderr = '';
+    if (reportLine) child.stderr.on('data', (chunk) => {
+      if (stderr.length < 16 * 1024) stderr += chunk.toString('utf8');
     });
     const chunks = [];
     let stdoutBytes = 0;
@@ -76,7 +82,8 @@ async function run(command, args, {
         const stdout = Buffer.concat(chunks).toString('utf8');
         resolve(preserveWhitespace ? stdout : stdout.trim());
       } else {
-        reject(new Error(`${stage} gagal (exit ${code ?? 'signal'}).`));
+        const reported = reportLine ? stderr.split('\n').find((line) => reportLine.test(line)) : undefined;
+        reject(new Error(`${stage} gagal (exit ${code ?? 'signal'}).` + (reported ? ' ' + reported.trim() : '')));
       }
     });
     if (input) {
@@ -412,6 +419,7 @@ export async function deployCafeWorker(cafe, settings, env, { dryRun = false, be
       cwd: context,
       env: { ...runtime, ...variables, TAMPILOKA_INITIALIZE_TURSO, ...settings.secrets },
       stage: 'Verifikasi kepemilikan dan katalog database Cafe Workers',
+      reportLine: /^Cafe POS startup failed: [^\r\n]{1,400}$/,
     });
     // Check the target again after the build and database work, immediately before upload.
     await beforeUpload();

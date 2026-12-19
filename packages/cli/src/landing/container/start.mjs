@@ -1,6 +1,6 @@
 import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { initializeCatalog, schemaVersion } from './tampiloka-initialize.mjs';
+import { initializeCatalog, schemaVersion, sqliteReferenceSchema, startupFailureMessage } from './tampiloka-initialize.mjs';
 import { assertPostgresSchema, postgresSchemaVersion, verifyPostgresCatalog } from './tampiloka-postgres.mjs';
 
 const root = new URL('./', import.meta.url);
@@ -47,7 +47,10 @@ async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
         const [menu, tables] = await Promise.all([load('content/menu.json'), load('content/tables.json')]);
         return clientCatalogStatements(menu, tables, binding.config);
       } : undefined;
-      await initializeCatalog(client, binding, loadCatalog);
+      const referenceSchema = binding.migrations
+        ? () => sqliteReferenceSchema(requireCore('@libsql/client').createClient, binding.schema, binding.migrations)
+        : undefined;
+      await initializeCatalog(client, { ...binding, referenceSchema }, loadCatalog);
     } finally {
       client.close();
     }
@@ -111,8 +114,8 @@ try {
     const require = createRequire(new URL('package.json', starter));
     require('next/dist/bin/next');
   }
-} catch {
+} catch (error) {
   // Database/provider errors can contain credentials and must stay out of container logs.
-  process.stderr.write('Cafe POS startup failed. Check the staging database ownership, schema version, and runtime configuration.\n');
+  process.stderr.write(startupFailureMessage(error) + '\n');
   process.exitCode = 1;
 }

@@ -5,6 +5,27 @@ const ownerFields = ['project_id', 'organization_id', 'service_id', 'core_outlet
 export const ownerTableSql = 'CREATE TABLE ' + marker + ' (id INTEGER PRIMARY KEY CHECK (id = 1), ' +
   ownerFields.map(field => field + ' TEXT NOT NULL').join(', ') + ')';
 
+/** Fixed, credential-free messages that the container entry may show to an operator. */
+export class CafeDatabaseError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'CafeDatabaseError';
+  }
+}
+
+/**
+ * The single line the container entry writes on failure. Database and provider
+ * errors can contain credentials, so only Tampiloka's fixed messages are shown.
+ */
+export function startupFailureMessage(error) {
+  const safe = ['CafeDatabaseError', 'CafeMigrationError'].includes(error?.name) && typeof error.message === 'string'
+    ? error.message
+    : /SQLITE_BUSY|database is locked/i.test(String(error?.code ?? '')) ? 'Cafe database is locked by another writer; run the deploy again' : null;
+  return safe
+    ? 'Cafe POS startup failed: ' + safe.replace(/[\r\n]+/g, ' ').slice(0, 300)
+    : 'Cafe POS startup failed. Check the staging database ownership, schema version, and runtime configuration.';
+}
+
 export function schemaVersion(schema) {
   return createHash('sha256').update(JSON.stringify(schema)).digest('hex');
 }
@@ -18,9 +39,9 @@ export async function verifyOwner(executor, binding) {
   const owners = await executor.execute('SELECT id, ' + ownerFields.join(', ') + ' FROM ' + marker + ' LIMIT 2');
   const current = owners.rows[0];
   const expected = expectedOwner(binding);
-  if (owners.rows.length !== 1 || current.id !== 1 ||
+  if (owners.rows.length !== 1 || Number(current.id) !== 1 ||
       ownerFields.some((field, index) => field !== 'schema_version' && current[field] !== expected[index])) {
-    throw new Error('Cafe database belongs to a different project or outlet');
+    throw new CafeDatabaseError('Cafe database belongs to a different project or outlet');
   }
   return current.schema_version;
 }
@@ -31,13 +52,14 @@ export async function assertCatalogScope(executor, binding) {
   const outlet = rows.rows[0];
   if (rows.rows.length !== 1 || outlet.tenant_id !== expected[4] || outlet.outlet_id !== expected[5] ||
       outlet.tenant_slug !== binding.tenantSlug || outlet.outlet_slug !== binding.outletSlug) {
-    throw new Error('Cafe database tenant and outlet do not match the ownership record');
+    throw new CafeDatabaseError('Cafe database tenant and outlet do not match the ownership record');
   }
 }
 
-export async function assertCatalogOwnership(executor, binding) {
-  if (await verifyOwner(executor, binding) !== expectedOwner(binding).at(-1)) {
-    throw new Error('Cafe database requires a reviewed schema migration');
+/** `version` is the owner version this build accepts; it defaults to the build's own version. */
+export async function assertCatalogOwnership(executor, binding, version = expectedOwner(binding).at(-1)) {
+  if (await verifyOwner(executor, binding) !== version) {
+    throw new CafeDatabaseError('Cafe database requires a reviewed schema migration');
   }
   await assertCatalogScope(executor, binding);
 }
@@ -53,67 +75,131 @@ const postgresAdditive = [
   /^ALTER TABLE "[a-z0-9_]+" ADD COLUMN IF NOT EXISTS "[a-z0-9_]+" /i,
 ];
 
+function additive(statement, dialect) {
+  const sql = String(statement).trim();
+  const column = /^ALTER TABLE/i.test(sql);
+  const unquoted = sql.replace(/'(?:[^']|'')*'|"[^"]*"/g, "''");
+  const keywords = /^CREATE TABLE/i.test(sql)
+    ? unquoted.replace(/\bON (DELETE|UPDATE) (CASCADE|SET NULL|RESTRICT|NO ACTION)\b/gi, '')
+    : unquoted;
+  if (!(dialect === 'postgres' ? postgresAdditive : sqliteAdditive).some(pattern => pattern.test(sql))) return false;
+  if (sql.includes(';') || /\b(DROP|RENAME|DELETE|UPDATE|INSERT|REPLACE|TRUNCATE)\b/i.test(keywords)) return false;
+  if (!column) return true;
+  if (/\bNOT NULL\b/i.test(unquoted) && !/\bDEFAULT\b/i.test(unquoted)) return false;
+  if (/\b(PRIMARY KEY|UNIQUE|GENERATED)\b/i.test(unquoted)) return false;
+  if (dialect === 'postgres') {
+    const fallback = /\bDEFAULT\b([\s\S]*)$/i.exec(unquoted)?.[1] ?? '';
+    if (/[a-z_][a-z0-9_]*\s*\(/i.test(fallback) || /\b(CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)\b/i.test(fallback)) return false;
+  }
+  return true;
+}
+
 /**
- * Independent gate over the build's migration registry: only the frozen
- * baseline may create the initial schema, and every later step must be
- * additive. The build's own runner validates again before applying.
+ * A second, CLI-maintained check of the registry the Cafe build supplies.
+ * It catches an accidental non-additive step even if the build's own check
+ * regressed. It is not a security boundary: the build's runner is code from
+ * the same revision and executes with the same database credentials.
  */
 export function assertAdditiveMigrations(migrations, dialect) {
   const steps = migrations?.CAFE_MIGRATIONS;
-  if (!Array.isArray(steps) || steps[0]?.id !== '0001_baseline') throw new Error('Cafe migration registry is invalid');
-  const patterns = dialect === 'postgres' ? postgresAdditive : sqliteAdditive;
+  if (!Array.isArray(steps) || steps[0]?.id !== '0001_baseline') throw new CafeDatabaseError('Cafe migration registry is invalid');
   const groups = steps.slice(1).map(step => step?.[dialect]);
   // Frozen upgrades that bring known pre-baseline SQLite fingerprints to the baseline.
   if (dialect === 'sqlite') groups.push(...Object.values(migrations.LEGACY_UPGRADES ?? {}));
   for (const statements of groups) {
-    if (!Array.isArray(statements) || !statements.length) throw new Error('Cafe migration registry is invalid');
-    for (const statement of statements) {
-      const sql = String(statement).trim();
-      const column = /^ALTER TABLE/i.test(sql);
-      if (!patterns.some(pattern => pattern.test(sql)) || sql.includes(';') ||
-          /\b(DROP|RENAME|DELETE|UPDATE|INSERT|REPLACE|TRUNCATE)\b/i.test(sql.replace(/'(?:[^']|'')*'|"[^"]*"/g, "''")) ||
-          (column && /\bNOT NULL\b/i.test(sql) && !/\bDEFAULT\b/i.test(sql)) ||
-          (column && /\b(PRIMARY KEY|UNIQUE)\b/i.test(sql))) {
-        throw new Error('Cafe database requires a reviewed non-additive schema migration');
-      }
+    if (!Array.isArray(statements) || !statements.length) throw new CafeDatabaseError('Cafe migration registry is invalid');
+    if (!statements.every(statement => additive(statement, dialect))) {
+      throw new CafeDatabaseError('Cafe database requires a reviewed non-additive schema migration');
     }
   }
 }
 
-// Bring an owned database to the deploying build's latest migration in the
-// caller's write transaction. Unknown or newer ledgers are refused by the build.
-async function migrateOwnedCatalog(tx, binding) {
-  const current = await verifyOwner(tx, binding);
-  assertAdditiveMigrations(binding.migrations, 'sqlite');
-  const { version } = await binding.migrations.migrateSqlite(tx, current);
-  if (version !== expectedOwner(binding).at(-1)) throw new Error('Cafe database requires a reviewed schema migration');
-  if (version !== current) {
-    await tx.execute({ sql: 'UPDATE ' + marker + ' SET schema_version = ? WHERE id = 1', args: [version] });
+/** Describe an in-memory database built from the build's `sqliteSchema()`, for the post-migration check. */
+export async function sqliteReferenceSchema(createClient, schema, migrations) {
+  const reference = createClient({ url: ':memory:' });
+  try {
+    for (const statement of schema) await reference.execute(statement);
+    return await migrations.describeSqliteSchema(reference);
+  } finally {
+    reference.close();
   }
 }
 
-export async function initializeCatalog(client, binding, loadCatalog) {
-  // Builds with a migration registry may need to write the ledger on an existing database.
-  const tx = await client.transaction(loadCatalog || binding.migrations ? 'write' : 'read');
+async function initializeLegacy(client, binding, loadCatalog) {
+  const tx = await client.transaction(loadCatalog ? 'write' : 'read');
   try {
     const tables = await tx.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
     if (!tables.rows.length && loadCatalog) {
       for (const statement of binding.schema) await tx.execute(statement);
       for (const statement of await loadCatalog()) await tx.execute(statement);
-      if (binding.migrations) {
-        assertAdditiveMigrations(binding.migrations, 'sqlite');
-        if (await binding.migrations.initializeSqliteLedger(tx) !== expectedOwner(binding).at(-1)) {
-          throw new Error('Cafe migration registry is invalid');
-        }
-      }
       await tx.execute(ownerTableSql);
       await tx.execute({ sql: 'INSERT INTO ' + marker + ' VALUES (1, ?, ?, ?, ?, ?, ?, ?)', args: expectedOwner(binding) });
     } else if (!tables.rows.some(({ name }) => name === marker)) {
-      throw new Error('Cafe database is unowned; initialize an empty dedicated database or perform a reviewed migration');
-    } else if (binding.migrations) {
-      await migrateOwnedCatalog(tx, binding);
+      throw new CafeDatabaseError('Cafe database is unowned; initialize an empty dedicated database or perform a reviewed migration');
     }
     await assertCatalogOwnership(tx, binding);
+    await tx.commit();
+  } finally {
+    await tx.close();
+  }
+}
+
+async function tableNames(tx) {
+  return (await tx.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")).rows.map(({ name }) => name);
+}
+
+export async function initializeCatalog(client, binding, loadCatalog) {
+  if (!binding.migrations) return initializeLegacy(client, binding, loadCatalog);
+  const { migrations } = binding;
+  assertAdditiveMigrations(migrations, 'sqlite');
+
+  // Most boots find the database current: check it in a read transaction and
+  // take the write lock only for creation, adoption or pending steps.
+  const read = await client.transaction('read');
+  try {
+    const tables = await tableNames(read);
+    if (tables.length || !loadCatalog) {
+      if (!tables.includes(marker)) {
+        throw new CafeDatabaseError('Cafe database is unowned; initialize an empty dedicated database or perform a reviewed migration');
+      }
+      const plan = await migrations.inspectSqlite(read, await verifyOwner(read, binding));
+      if (!plan.needsWrite) {
+        await assertCatalogOwnership(read, binding, plan.version);
+        await read.commit();
+        return;
+      }
+    }
+  } finally {
+    await read.close();
+  }
+
+  const tx = await client.transaction('write');
+  try {
+    // State may have changed between the two transactions; decide again under the lock.
+    const tables = await tableNames(tx);
+    let version = expectedOwner(binding).at(-1);
+    if (!tables.length && loadCatalog) {
+      for (const statement of binding.schema) await tx.execute(statement);
+      for (const statement of await loadCatalog()) await tx.execute(statement);
+      if (await migrations.initializeSqliteLedger(tx) !== version) throw new CafeDatabaseError('Cafe migration registry is invalid');
+      await tx.execute(ownerTableSql);
+      await tx.execute({ sql: 'INSERT INTO ' + marker + ' VALUES (1, ?, ?, ?, ?, ?, ?, ?)', args: expectedOwner(binding) });
+    } else if (!tables.includes(marker)) {
+      throw new CafeDatabaseError('Cafe database is unowned; initialize an empty dedicated database or perform a reviewed migration');
+    } else {
+      const current = await verifyOwner(tx, binding);
+      const result = await migrations.migrateSqlite(tx, current);
+      version = result.version;
+      if (version !== current) {
+        await tx.execute({ sql: 'UPDATE ' + marker + ' SET schema_version = ? WHERE id = 1', args: [version] });
+      }
+      // Prove the migrated structure matches this build before committing.
+      if (binding.referenceSchema) {
+        migrations.assertSqliteSchemaMatches(await migrations.describeSqliteSchema(tx), await binding.referenceSchema(),
+          { allowAdditions: result.ahead.length > 0 });
+      }
+    }
+    await assertCatalogOwnership(tx, binding, version);
     await tx.commit();
   } finally {
     await tx.close();

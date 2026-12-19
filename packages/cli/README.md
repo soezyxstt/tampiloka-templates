@@ -450,17 +450,28 @@ atau menjalankan server.
 hanya menambah (kolom dengan `DEFAULT`, tabel atau indeks `IF NOT EXISTS`).
 Database mencatat langkah yang sudah diterapkan di tabel
 `_tampiloka_migrations`. Untuk Turso, inisialisasi Workers dan startup
-container menerapkan langkah yang tertunda dalam satu transaksi tulis bersama
-pembaruan `schema_version` pada catatan kepemilikan. Database lama tanpa
-ledger yang masih memakai fingerprint baseline diadopsi tanpa perubahan
-skema. Fingerprint lama yang dikenal registry (`LEGACY_UPGRADES`) lebih dulu
-dinaikkan ke baseline dengan indeks yang dibekukan. CLI menolak ledger yang berisi langkah tidak dikenal atau lebih baru
-dari build yang dideploy, fingerprint lama yang bukan baseline, dan langkah
-yang tidak aditif. Untuk PostgreSQL, `--adopt-postgres` menerapkan langkah
-tertunda pada database yang sudah memiliki ledger, lalu tetap membandingkan
-hasilnya dengan skema Cafe sebelum commit. Revisi Cafe tanpa direktori
-tersebut tetap memakai pemeriksaan fingerprint lama. Panduan menambah
-migrasi ada di `packages/cafe-core/docs/migrations.md` pada repo Cafe.
+container lebih dulu memeriksa dalam transaksi baca. Transaksi tulis hanya
+dibuka untuk database baru, adopsi, atau langkah tertunda. Langkah tertunda
+diterapkan bersama pembaruan `schema_version` pada catatan kepemilikan, lalu
+struktur tabel dan indeks dibandingkan dengan database referensi di memori
+dari `sqliteSchema()` sebelum commit. Database lama tanpa ledger yang masih
+memakai fingerprint baseline diadopsi tanpa perubahan skema. Fingerprint
+lama yang dikenal registry (`LEGACY_UPGRADES`) lebih dulu dinaikkan ke
+baseline dengan indeks yang dibekukan. Ledger yang lebih baru dari build
+diterima selama langkah tambahannya tercatat aditif, sehingga rollback dan
+upload yang gagal setelah migrasi tetap aman, dan `schema_version` tidak
+pernah diturunkan. CLI menolak langkah dengan jenis lain, fingerprint lama
+yang tidak dikenal, dan pernyataan yang tidak aditif. Pemeriksaan aditif di
+CLI adalah pemeriksaan kedua atas registry dari build yang sama untuk
+menangkap kesalahan, bukan batas keamanan, karena runner migrasi juga berasal
+dari build tersebut. Pesan kegagalan buatan Tampiloka ditampilkan setelah
+`Cafe POS startup failed:` tanpa kredensial. Untuk PostgreSQL,
+`--adopt-postgres` menerapkan langkah tertunda pada database yang sudah
+memiliki ledger, lalu tetap membandingkan hasilnya dengan skema Cafe sebelum
+commit. Database PostgreSQL yang lebih baru dari build ditolak. Revisi Cafe
+tanpa direktori tersebut tetap memakai pemeriksaan fingerprint lama. Panduan
+menambah migrasi ada di `packages/cafe-core/docs/migrations.md` pada repo
+Cafe.
 
 Jika fingerprint skema PostgreSQL berubah, cadangkan database lalu uji
 migrasi dan pemulihan secara terpisah. Gunakan database tujuan yang sudah
