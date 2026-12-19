@@ -65,69 +65,223 @@ export async function assertCatalogOwnership(executor, binding, version = expect
   await assertCatalogScope(executor, binding);
 }
 
-const sqliteAdditive = [
-  /^CREATE TABLE IF NOT EXISTS "[a-z0-9_]+" \(/i,
-  /^CREATE (UNIQUE )?INDEX IF NOT EXISTS "[a-z0-9_]+" ON "[a-z0-9_]+" \(/i,
-  /^ALTER TABLE "[a-z0-9_]+" ADD COLUMN "[a-z0-9_]+" /i,
-];
-const postgresAdditive = [
-  /^CREATE TABLE IF NOT EXISTS "[a-z0-9_]+" \(/i,
-  /^CREATE (UNIQUE )?INDEX IF NOT EXISTS "[a-z0-9_]+" ON "[a-z0-9_]+"( USING [a-z]+)? \(/i,
-  /^ALTER TABLE "[a-z0-9_]+" ADD COLUMN IF NOT EXISTS "[a-z0-9_]+" /i,
-];
+// Frozen Cafe SQL, checked by exact content. These never change: a new
+// schema change is a structured step, never an edit of the baseline.
+const BASELINE_ID = '0001_baseline';
+const BASELINE_SQLITE_SHA256 = 'f79451b64b00c63ebc0f1a68de8263d3c6c59dd1e09d54e15c2072132b825e66';
+const BASELINE_POSTGRES_SHA256 = '565b0756ea6d0549bdbe309dab32fb6ffd1fc9714c638e389a9d3fe712d21a36';
 
-function hasTopLevelComma(sql) {
-  let depth = 0;
-  for (const character of sql) {
-    if (character === '(') depth += 1;
-    else if (character === ')') depth -= 1;
-    else if (character === ',' && depth === 0) return true;
-  }
-  return false;
+const COLUMN_TYPES = {
+  text: { sqlite: 'TEXT', postgres: 'text' },
+  integer: { sqlite: 'INTEGER', postgres: 'integer' },
+  bigint: { sqlite: 'INTEGER', postgres: 'bigint' },
+  boolean: { sqlite: 'INTEGER', postgres: 'boolean' },
+  real: { sqlite: 'REAL', postgres: 'double precision' },
+  timestamptz: { sqlite: 'TEXT', postgres: 'timestamp with time zone' },
+  jsonb: { sqlite: 'TEXT', postgres: 'jsonb' },
+};
+const ON_DELETE = ['CASCADE', 'SET NULL', 'RESTRICT', 'NO ACTION'];
+const IDENTIFIER = /^[a-z][a-z0-9_]*$/;
+const RESERVED = /^(sqlite_|tampiloka_cafe_owner$)/;
+
+function invalid() {
+  throw new CafeDatabaseError('Cafe migration registry is invalid');
 }
 
-function additive(statement, dialect) {
-  const sql = String(statement).trim();
-  const column = /^ALTER TABLE/i.test(sql);
-  const unquoted = sql.replace(/'(?:[^']|'')*'|"[^"]*"/g, "''");
-  const keywords = /^CREATE TABLE/i.test(sql)
-    ? unquoted.replace(/\bON (DELETE|UPDATE) (CASCADE|SET NULL|RESTRICT|NO ACTION)\b/gi, '')
-    : unquoted;
-  if (!(dialect === 'postgres' ? postgresAdditive : sqliteAdditive).some(pattern => pattern.test(sql))) return false;
-  if (sql.includes(';') || /\b(DROP|RENAME|DELETE|UPDATE|INSERT|REPLACE|TRUNCATE)\b/i.test(keywords)) return false;
-  if (!column) return true;
-  // Exactly one action: a second ADD COLUMN, ALTER COLUMN or ADD CONSTRAINT would escape the checks below.
-  if (hasTopLevelComma(unquoted) || (unquoted.match(/\bADD\s+COLUMN\b/gi) ?? []).length !== 1 ||
-      /\b(ALTER\s+COLUMN|ADD\s+CONSTRAINT)\b/i.test(unquoted)) return false;
-  // serial types create a sequence and a per-row default.
-  if (/\b(SMALL|BIG)?SERIAL[248]?\b/i.test(unquoted)) return false;
-  if (/\bNOT NULL\b/i.test(unquoted) && !/\bDEFAULT\b/i.test(unquoted)) return false;
-  if (/\b(PRIMARY KEY|UNIQUE|GENERATED)\b/i.test(unquoted)) return false;
-  if (dialect === 'postgres') {
-    const fallback = /\bDEFAULT\b([\s\S]*)$/i.exec(unquoted)?.[1] ?? '';
-    if (/[a-z_][a-z0-9_]*\s*\(/i.test(fallback) || /\b(CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)\b/i.test(fallback)) return false;
+function rejected() {
+  throw new CafeDatabaseError('Cafe database requires a reviewed non-additive schema migration');
+}
+
+const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function fields(value, required, optional = []) {
+  if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) invalid();
+  for (const key of Object.keys(value)) if (!required.includes(key) && !optional.includes(key)) invalid();
+  for (const key of required) if (!Object.hasOwn(value, key)) invalid();
+  return value;
+}
+
+function identifier(value) {
+  if (typeof value !== 'string' || !IDENTIFIER.test(value) || value.length > 63 || RESERVED.test(value)) invalid();
+  return value;
+}
+
+function identifiers(value) {
+  if (!Array.isArray(value) || !value.length) invalid();
+  const names = value.map(identifier);
+  if (new Set(names).size !== names.length) invalid();
+  return names;
+}
+
+const quote = text => "'" + text.replaceAll("'", "''") + "'";
+
+function literal(value, type, dialect) {
+  if (value === undefined || value === null) return null;
+  switch (type) {
+    case 'text':
+    case 'timestamptz':
+      if (typeof value !== 'string' || value.length > 1000 || /[\u0000-\u001f]/.test(value)) invalid();
+      return quote(value);
+    case 'integer':
+    case 'bigint':
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || (type === 'integer' && Math.abs(value) > 2147483647)) invalid();
+      return String(value);
+    case 'real':
+      if (typeof value !== 'number' || !Number.isFinite(value)) invalid();
+      return String(value);
+    case 'boolean':
+      if (typeof value !== 'boolean') invalid();
+      return dialect === 'sqlite' ? (value ? '1' : '0') : String(value);
+    case 'jsonb': {
+      let canonical;
+      try { canonical = typeof value === 'string' ? JSON.stringify(JSON.parse(value)) : undefined; } catch { canonical = undefined; }
+      if (typeof value !== 'string' || canonical !== value || value.length > 1000) invalid();
+      return dialect === 'sqlite' ? quote(value) : quote(value) + '::jsonb';
+    }
+    default:
+      return invalid();
   }
-  return true;
+}
+
+function column(value) {
+  const spec = fields(value, ['name', 'type', 'nullable'], ['default']);
+  identifier(spec.name);
+  if (typeof spec.type !== 'string' || !Object.hasOwn(COLUMN_TYPES, spec.type)) invalid();
+  if (typeof spec.nullable !== 'boolean') invalid();
+  literal(spec.default, spec.type, 'sqlite');
+  return spec;
+}
+
+function columnSql(spec, dialect, primary) {
+  const type = COLUMN_TYPES[spec.type][dialect];
+  const fallback = literal(spec.default, spec.type, dialect);
+  const defaultSql = fallback ? ' DEFAULT ' + fallback : '';
+  if (dialect === 'sqlite') {
+    return '"' + spec.name + '" ' + type + (primary ? ' PRIMARY KEY' : '') + (!spec.nullable && !primary ? ' NOT NULL' : '') + defaultSql;
+  }
+  return '"' + spec.name + '" ' + type + (primary ? ' PRIMARY KEY' : '') + defaultSql + (!spec.nullable || primary ? ' NOT NULL' : '');
+}
+
+const foreignKeyName = (table, key) =>
+  table + '_' + key.columns.join('_') + '_' + key.references.table + '_' + key.references.columns.join('_') + '_fk';
+const quoted = names => names.map(name => '"' + name + '"').join(', ');
+
+/**
+ * The CLI's own check of one structured step: only addColumn, createTable and
+ * createIndex with allowlisted types, validated identifiers and literal
+ * defaults. `known` holds the tables before the step and gains the new ones.
+ */
+export function assertMigrationStepShape(value, known) {
+  const step = fields(value, ['id', 'ops']);
+  if (typeof step.id !== 'string' || !/^\d{4}_[a-z0-9_]+$/.test(step.id) || step.id === BASELINE_ID) invalid();
+  if (!Array.isArray(step.ops) || !step.ops.length) invalid();
+  const created = new Map();
+  for (const raw of step.ops) {
+    if (!isRecord(raw)) invalid();
+    if (raw.op === 'addColumn') {
+      const op = fields(raw, ['op', 'table', 'column']);
+      const table = identifier(op.table);
+      if (!known.has(table) && !created.has(table)) invalid();
+      const spec = column(op.column);
+      if (!spec.nullable && (spec.default === undefined || spec.default === null)) rejected();
+      if (created.get(table)?.has(spec.name)) invalid();
+      created.get(table)?.add(spec.name);
+    } else if (raw.op === 'createTable') {
+      const op = fields(raw, ['op', 'table', 'columns', 'primaryKey'], ['foreignKeys']);
+      const table = identifier(op.table);
+      if (known.has(table)) rejected();
+      if (!Array.isArray(op.columns) || !op.columns.length) invalid();
+      const names = new Set(op.columns.map(item => column(item).name));
+      if (names.size !== op.columns.length) invalid();
+      const primaryKey = identifiers(op.primaryKey);
+      if (primaryKey.length !== 1 || !names.has(primaryKey[0])) invalid();
+      if (op.foreignKeys !== undefined) {
+        if (!Array.isArray(op.foreignKeys)) invalid();
+        for (const key of op.foreignKeys) {
+          const fk = fields(key, ['columns', 'references'], ['onDelete']);
+          const local = identifiers(fk.columns);
+          if (!local.every(name => names.has(name))) invalid();
+          const target = fields(fk.references, ['table', 'columns']);
+          const targetTable = identifier(target.table);
+          if (!known.has(targetTable) && !created.has(targetTable)) invalid();
+          if (identifiers(target.columns).length !== local.length) invalid();
+          if (fk.onDelete !== undefined && !ON_DELETE.includes(fk.onDelete)) invalid();
+          identifier(foreignKeyName(table, fk));
+        }
+      }
+      created.set(table, names);
+    } else if (raw.op === 'createIndex') {
+      const op = fields(raw, ['op', 'table', 'name', 'columns'], ['unique']);
+      const table = identifier(op.table);
+      identifier(op.name);
+      if (!known.has(table) && !created.has(table)) invalid();
+      const columns = identifiers(op.columns);
+      if (op.unique !== undefined && typeof op.unique !== 'boolean') invalid();
+      if (op.unique && !created.has(table)) rejected();
+      const own = created.get(table);
+      if (own && !columns.every(name => own.has(name))) invalid();
+    } else {
+      rejected();
+    }
+  }
+  for (const table of created.keys()) known.add(table);
+  return step;
 }
 
 /**
- * A second, CLI-maintained check of the registry the Cafe build supplies.
- * It catches an accidental non-additive step even if the build's own check
- * regressed. It is not a security boundary: the build's runner is code from
- * the same revision and executes with the same database credentials.
+ * SQL for one step, generated here from the validated operations. The Cafe
+ * build's runner receives this generator, so it never executes SQL text that
+ * the deployed revision supplies for a step. Matches Cafe's `stepSql()`.
  */
-export function assertAdditiveMigrations(migrations, dialect) {
-  const steps = migrations?.CAFE_MIGRATIONS;
-  if (!Array.isArray(steps) || steps[0]?.id !== '0001_baseline') throw new CafeDatabaseError('Cafe migration registry is invalid');
-  const groups = steps.slice(1).map(step => step?.[dialect]);
-  // Frozen upgrades that bring known pre-baseline SQLite fingerprints to the baseline.
-  if (dialect === 'sqlite') groups.push(...Object.values(migrations.LEGACY_UPGRADES ?? {}));
-  for (const statements of groups) {
-    if (!Array.isArray(statements) || !statements.length) throw new CafeDatabaseError('Cafe migration registry is invalid');
-    if (!statements.every(statement => additive(statement, dialect))) {
-      throw new CafeDatabaseError('Cafe database requires a reviewed non-additive schema migration');
+export function migrationStepSql(step, dialect) {
+  return step.ops.flatMap(op => {
+    if (op.op === 'addColumn') {
+      return ['ALTER TABLE "' + op.table + '" ADD COLUMN ' + (dialect === 'postgres' ? 'IF NOT EXISTS ' : '') + columnSql(op.column, dialect, false)];
+    }
+    if (op.op === 'createTable') {
+      const parts = op.columns.map(spec => columnSql(spec, dialect, spec.name === op.primaryKey[0]));
+      if (dialect === 'postgres') {
+        for (const key of op.foreignKeys ?? []) {
+          parts.push('CONSTRAINT "' + foreignKeyName(op.table, key) + '" FOREIGN KEY (' + quoted(key.columns) + ') REFERENCES "' +
+            key.references.table + '"(' + quoted(key.references.columns) + ') ON DELETE ' + (key.onDelete ?? 'NO ACTION').toLowerCase() + ' ON UPDATE no action');
+        }
+      }
+      return ['CREATE TABLE IF NOT EXISTS "' + op.table + '" (' + parts.join(', ') + ')'];
+    }
+    return ['CREATE ' + (op.unique ? 'UNIQUE ' : '') + 'INDEX IF NOT EXISTS "' + op.name + '" ON "' + op.table + '"' +
+      (dialect === 'postgres' ? ' USING btree' : '') + ' (' + quoted(op.columns) + ')'];
+  });
+}
+
+/**
+ * The CLI's check of the registry the Cafe build supplies. The frozen
+ * baseline must match its pinned hashes, each legacy upgrade must restore only
+ * baseline statements (its complement hashes to its key), and every later step
+ * must be structured data that passes the checks above. Returns the steps.
+ */
+export function assertMigrationRegistryShape(migrations) {
+  const baseline = migrations?.BASELINE;
+  if (!isRecord(baseline) || baseline.id !== BASELINE_ID || !Array.isArray(baseline.sqlite) || !Array.isArray(baseline.postgres) ||
+      schemaVersion(baseline.sqlite) !== BASELINE_SQLITE_SHA256 || schemaVersion(baseline.postgres) !== BASELINE_POSTGRES_SHA256) {
+    throw new CafeDatabaseError('Cafe baseline migration does not match the frozen baseline');
+  }
+  const legacy = migrations.LEGACY_UPGRADES ?? {};
+  if (!isRecord(legacy)) invalid();
+  for (const [fingerprint, statements] of Object.entries(legacy)) {
+    if (fingerprint === BASELINE_SQLITE_SHA256 || !Array.isArray(statements) || !statements.length ||
+        !statements.every(sql => baseline.sqlite.includes(sql)) ||
+        schemaVersion(baseline.sqlite.filter(sql => !statements.includes(sql))) !== fingerprint) {
+      throw new CafeDatabaseError('Cafe legacy upgrade does not match the frozen baseline');
     }
   }
+  const steps = migrations.CAFE_MIGRATIONS;
+  if (!Array.isArray(steps)) invalid();
+  const known = new Set(baseline.sqlite.map(sql => /^CREATE TABLE IF NOT EXISTS "([a-z0-9_]+)"/.exec(sql)?.[1]).filter(Boolean));
+  steps.forEach((step, index) => {
+    assertMigrationStepShape(step, known);
+    if (index && step.id <= steps[index - 1].id) invalid();
+  });
+  return steps;
 }
 
 /** Describe an in-memory database built from the build's `sqliteSchema()`, for the post-migration check. */
@@ -167,7 +321,7 @@ async function tableNames(tx) {
 export async function initializeCatalog(client, binding, loadCatalog) {
   if (!binding.migrations) return initializeLegacy(client, binding, loadCatalog);
   const { migrations } = binding;
-  assertAdditiveMigrations(migrations, 'sqlite');
+  const steps = assertMigrationRegistryShape(migrations);
 
   // Most boots find the database current: check it in a read transaction and
   // take the write lock only for creation, adoption or pending steps.
@@ -178,7 +332,7 @@ export async function initializeCatalog(client, binding, loadCatalog) {
       if (!tables.includes(marker)) {
         throw new CafeDatabaseError('Cafe database is unowned; initialize an empty dedicated database or perform a reviewed migration');
       }
-      const plan = await migrations.inspectSqlite(read, await verifyOwner(read, binding));
+      const plan = await migrations.inspectSqlite(read, await verifyOwner(read, binding), steps);
       if (!plan.needsWrite) {
         await assertCatalogOwnership(read, binding, plan.version);
         await read.commit();
@@ -197,14 +351,14 @@ export async function initializeCatalog(client, binding, loadCatalog) {
     if (!tables.length && loadCatalog) {
       for (const statement of binding.schema) await tx.execute(statement);
       for (const statement of await loadCatalog()) await tx.execute(statement);
-      if (await migrations.initializeSqliteLedger(tx) !== version) throw new CafeDatabaseError('Cafe migration registry is invalid');
+      if (await migrations.initializeSqliteLedger(tx, steps) !== version) throw new CafeDatabaseError('Cafe migration registry is invalid');
       await tx.execute(ownerTableSql);
       await tx.execute({ sql: 'INSERT INTO ' + marker + ' VALUES (1, ?, ?, ?, ?, ?, ?, ?)', args: expectedOwner(binding) });
     } else if (!tables.includes(marker)) {
       throw new CafeDatabaseError('Cafe database is unowned; initialize an empty dedicated database or perform a reviewed migration');
     } else {
       const current = await verifyOwner(tx, binding);
-      const result = await migrations.migrateSqlite(tx, current);
+      const result = await migrations.migrateSqlite(tx, current, steps, { generate: migrationStepSql });
       version = result.version;
       if (version !== current) {
         await tx.execute({ sql: 'UPDATE ' + marker + ' SET schema_version = ? WHERE id = 1', args: [version] });

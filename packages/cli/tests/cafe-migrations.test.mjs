@@ -19,7 +19,7 @@ async function stageRuntime() {
 const runtime = await stageRuntime();
 test.after(() => rm(runtime, { recursive: true, force: true }));
 const {
-  CafeDatabaseError, assertAdditiveMigrations, initializeCatalog, sqliteReferenceSchema, startupFailureMessage,
+  CafeDatabaseError, assertMigrationRegistryShape, initializeCatalog, migrationStepSql, sqliteReferenceSchema, startupFailureMessage,
 } = await import(pathToFileURL(join(runtime, 'tampiloka-initialize.mjs')));
 const { verifyPostgresCatalog } = await import(pathToFileURL(join(runtime, 'tampiloka-postgres.mjs')));
 
@@ -41,25 +41,35 @@ const catalog = [
   "INSERT INTO outlets (id, tenant_id, slug, name, address) VALUES ('outlet_garut', 'tenant_kedai', 'garut', 'Garut', 'Jalan Garut')",
   "INSERT INTO menu_items (id, tenant_id, outlet_id, external_code, category_id, station_id, name, slug) VALUES ('item_1', 'tenant_kedai', 'outlet_garut', 'K1', 'c', 's', 'Kopi Susu', 'kopi-susu')",
 ];
+// A structured step using every operation: a NOT NULL column with a literal
+// default, a new table with a cascading foreign key, a unique index on that new
+// table and a plain index on an existing one.
 const sample = {
   id: '9000_test_menu_item_badge',
-  sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "test_badge" TEXT NOT NULL DEFAULT \'none\''],
-  postgres: ['ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "test_badge" text DEFAULT \'none\' NOT NULL'],
+  ops: [
+    { op: 'addColumn', table: 'menu_items', column: { name: 'test_badge', type: 'text', nullable: false, default: 'none' } },
+    {
+      op: 'createTable', table: 'test_menu_notes', primaryKey: ['id'],
+      columns: [
+        { name: 'id', type: 'text', nullable: false },
+        { name: 'menu_item_id', type: 'text', nullable: false },
+        { name: 'note', type: 'text', nullable: true },
+        { name: 'pinned', type: 'boolean', nullable: false, default: false },
+      ],
+      foreignKeys: [{ columns: ['menu_item_id'], references: { table: 'menu_items', columns: ['id'] }, onDelete: 'CASCADE' }],
+    },
+    { op: 'createIndex', table: 'test_menu_notes', name: 'test_menu_notes_item_unique', columns: ['menu_item_id'], unique: true },
+    { op: 'createIndex', table: 'menu_items', name: 'test_menu_items_badge', columns: ['test_badge'] },
+  ],
 };
+const third = { id: '9001_test_rank', ops: [{ op: 'addColumn', table: 'menu_items', column: { name: 'test_rank', type: 'integer', nullable: true } }] };
+const sqliteOf = (...steps) => steps.flatMap(step => migrationStepSql(step, 'sqlite'));
 
 /** The build's registry with test-only steps appended, as a later build would ship it. */
 function extend(real, ...steps) {
   const all = [...real.CAFE_MIGRATIONS, ...steps];
-  const ids = all.map(({ id }) => id);
-  return {
-    ...real, CAFE_MIGRATIONS: all, ids,
-    cafeSchemaVersion: () => real.cafeSchemaVersion(ids),
-    initializeSqliteLedger: (tx) => real.initializeSqliteLedger(tx, all),
-    inspectSqlite: (tx, version) => real.inspectSqlite(tx, version, all),
-    migrateSqlite: (tx, version) => real.migrateSqlite(tx, version, all),
-    initializePostgresLedger: (client) => real.initializePostgresLedger(client, all),
-    migratePostgres: (client) => real.migratePostgres(client, all),
-  };
+  const ids = real.migrationIds(all);
+  return { ...real, CAFE_MIGRATIONS: all, ids, cafeSchemaVersion: () => real.cafeSchemaVersion(ids) };
 }
 
 /**
@@ -92,41 +102,118 @@ function sqliteClient(db, { beforeWrite } = {}) {
   return client;
 }
 
-test('additive gate rejects a registry whose later steps could lose data', () => {
-  const registry = (step) => ({ CAFE_MIGRATIONS: [{ id: '0001_baseline', sqlite: ['CREATE TABLE "x" ("id" TEXT)'], postgres: [] }, step] });
-  assertAdditiveMigrations(registry(sample), 'sqlite');
-  assertAdditiveMigrations(registry(sample), 'postgres');
-  assertAdditiveMigrations(registry({ ...sample, sqlite: ['CREATE TABLE IF NOT EXISTS "notes" ("id" TEXT PRIMARY KEY, "item_id" TEXT REFERENCES "menu_items" ("id") ON DELETE CASCADE ON UPDATE RESTRICT)'] }), 'sqlite');
-  for (const sql of [
-    'DROP TABLE "menu_items"', 'ALTER TABLE "menu_items" RENAME TO "items"', 'ALTER TABLE "menu_items" ADD COLUMN "x" TEXT NOT NULL',
-    'UPDATE "menu_items" SET "name" = \'x\'', 'CREATE TABLE "copy" ("id" TEXT)', 'ALTER TABLE "menu_items" ADD COLUMN "x" TEXT; DROP TABLE "outlets"',
+test('registry gate accepts structured additive steps and rejects every known bypass', { skip }, async () => {
+  const real = await import(pathToFileURL(registryPath));
+  const registry = (...steps) => extend(real, ...steps);
+  assert.deepEqual(assertMigrationRegistryShape(registry(sample, third)), [...real.CAFE_MIGRATIONS, sample, third]);
+  const step = (...ops) => ({ id: '9000_test_bypass', ops });
+  const add = (column, table = 'menu_items') => step({ op: 'addColumn', table, column: { name: 'x', type: 'text', nullable: true, ...column } });
+  const rejectedSteps = [
+    // Raw SQL in any form: there is no field that carries SQL text.
+    { id: '9000_test_bypass', sqlite: ['DROP TABLE "menu_items"'], postgres: ['DROP TABLE "menu_items"'] },
+    { ...sample, sqlite: ['DROP TABLE "menu_items"'] },
+    step({ op: 'sql', sql: 'DROP TABLE "menu_items"' }),
+    step({ op: 'dropTable', table: 'menu_items' }),
+    step({ op: 'renameColumn', table: 'menu_items', from: 'name', to: 'title' }),
+    // Identifiers cannot carry quotes, comments, statements or extra actions.
+    add({ name: 'x" TEXT; DROP TABLE "outlets' }),
+    add({ name: 'x" TEXT, ADD COLUMN "y" TEXT NOT NULL' }),
+    add({ name: 'x -- comment' }),
+    add({}, 'menu_items" RENAME TO "items'),
+    add({ name: 'Upper' }), add({ name: '_lead' }), add({ name: 'x'.repeat(64) }),
+    add({}, 'tampiloka_cafe_owner'), add({}, 'sqlite_master'), add({}, 'missing_table'),
+    // Types are an allowlist: no serial, generated, check or arbitrary type text.
+    add({ type: 'serial' }), add({ type: 'bigserial' }), add({ type: 'uuid' }),
+    add({ type: 'integer GENERATED ALWAYS AS ("prep_minutes" * 2) STORED' }),
+    add({ type: 'text CHECK ("x" <> \'\')' }), add({ type: 'text PRIMARY KEY' }), add({ type: 'text UNIQUE' }),
+    // Defaults are literals only: no expression, volatile function, cast or wrong type.
+    add({ default: { sql: 'now()' } }), add({ type: 'timestamptz', default: { raw: 'CURRENT_TIMESTAMP' } }),
+    add({ type: 'integer', default: '1 + 1' }), add({ type: 'integer', default: 1.5 }), add({ type: 'real', default: Infinity }),
+    add({ type: 'boolean', default: 'true' }), add({ type: 'jsonb', default: '{ "a": 1 }' }), add({ type: 'jsonb', default: 'not json' }),
+    add({ default: 'line one\nline two' }), add({ default: 'x'.repeat(1001) }),
+    // NOT NULL requires a literal default; unknown or extra fields are refused.
+    add({ nullable: false }), add({ nullable: false, default: null }), add({ nullable: 'no' }),
+    add({ generated: 'always' }), add({ check: '"x" <> \'\'' }), add({ unique: true }), add({ primaryKey: true }),
+    step({ op: 'addColumn', table: 'menu_items', column: { name: 'x', type: 'text', nullable: true }, sql: 'DROP TABLE "outlets"' }),
+    // Tables: no AS SELECT, no existing table, exactly one primary key column, valid foreign keys.
+    step({ op: 'createTable', table: 'copy', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: ['id'], as: 'SELECT * FROM menu_items' }),
+    step({ op: 'createTable', table: 'menu_items', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: ['id'] }),
+    step({ op: 'createTable', table: 'notes', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: [] }),
+    step({ op: 'createTable', table: 'notes', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: ['other'] }),
+    step({ op: 'createTable', table: 'notes', columns: [{ name: 'id', type: 'text', nullable: false }, { name: 'id', type: 'text', nullable: true }], primaryKey: ['id'] }),
+    step({ op: 'createTable', table: 'notes', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: ['id'], foreignKeys: [{ columns: ['id'], references: { table: 'menu_items', columns: ['id'] }, onDelete: 'SET DEFAULT; DROP TABLE x' }] }),
+    step({ op: 'createTable', table: 'notes', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: ['id'], foreignKeys: [{ columns: ['id'], references: { table: 'nowhere', columns: ['id'] } }] }),
+    step({ op: 'createTable', table: 'notes', columns: [{ name: 'id', type: 'text', nullable: false }], primaryKey: ['id'], foreignKeys: [{ columns: ['id'], references: { table: 'menu_items', columns: ['id'] }, onUpdate: 'CASCADE' }] }),
+    // Unique indexes only on a table created in the same step; no partial or expression index.
+    step({ op: 'createIndex', table: 'menu_items', name: 'menu_items_name_unique', columns: ['name'], unique: true }),
+    step({ op: 'createIndex', table: 'menu_items', name: 'menu_items_partial', columns: ['name'], where: 'name IS NOT NULL' }),
+    step({ op: 'createIndex', table: 'menu_items', name: 'menu_items_expr', columns: ['lower(name)'] }),
+    // Step shape.
+    { id: '0001_baseline', ops: [{ op: 'createIndex', table: 'menu_items', name: 'i', columns: ['name'] }] },
+    { id: 'badge', ops: sample.ops }, { id: '9000_test_empty', ops: [] }, { ...sample, extra: true },
+  ];
+  for (const bad of rejectedSteps) {
+    assert.throws(() => assertMigrationRegistryShape(registry(bad)), (error) => error instanceof CafeDatabaseError &&
+      /registry is invalid|non-additive/.test(error.message), JSON.stringify(bad).slice(0, 160));
+  }
+  // Ordering and uniqueness of ids.
+  assert.throws(() => assertMigrationRegistryShape(registry(third, { ...sample, id: '9000_test_early' })), /registry is invalid/);
+  // A quoted default that looks like SQL stays a string literal.
+  const tricky = add({ default: "'); DROP TABLE \"outlets\"; --" });
+  assertMigrationRegistryShape(registry(tricky));
+  assert.deepEqual(migrationStepSql(tricky, 'sqlite'), ['ALTER TABLE "menu_items" ADD COLUMN "x" TEXT DEFAULT \'\'\'); DROP TABLE "outlets"; --\'']);
+
+  // The frozen baseline and legacy upgrades are checked by exact content.
+  const baseline = real.BASELINE;
+  for (const changed of [
+    { ...baseline, sqlite: [...baseline.sqlite, 'DROP TABLE "menu_items"'] },
+    { ...baseline, sqlite: baseline.sqlite.slice(1) },
+    { ...baseline, postgres: [...baseline.postgres.slice(0, -1), 'DROP TABLE "menu_items"'] },
+    { ...baseline, id: '0000_baseline' },
   ]) {
-    assert.throws(() => assertAdditiveMigrations(registry({ ...sample, sqlite: [sql] }), 'sqlite'), /non-additive/);
+    assert.throws(() => assertMigrationRegistryShape({ ...registry(), BASELINE: changed }), /does not match the frozen baseline/);
   }
-  for (const pg of [
-    'ALTER TABLE "menu_items" ADD COLUMN "x" text',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "uid" uuid DEFAULT gen_random_uuid() NOT NULL',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "seen" timestamp DEFAULT now()',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "twice" integer GENERATED ALWAYS AS ("prep_minutes" * 2) STORED',
+  const [[fingerprint, statements]] = Object.entries(real.LEGACY_UPGRADES);
+  for (const legacy of [
+    { [fingerprint]: [...statements, 'DROP TABLE "menu_items"'] },
+    { [fingerprint]: statements.slice(1) },
+    { ['f'.repeat(64)]: ['CREATE INDEX IF NOT EXISTS "x" ON "menu_items" ("name")'] },
+    { [real.LEGACY_BASELINE_FINGERPRINT]: statements },
   ]) {
-    assert.throws(() => assertAdditiveMigrations(registry({ ...sample, postgres: [pg] }), 'postgres'), /non-additive/);
+    assert.throws(() => assertMigrationRegistryShape({ ...registry(), LEGACY_UPGRADES: legacy }), /legacy upgrade does not match/);
   }
-  for (const pg of [
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" text, ALTER COLUMN "name" TYPE integer',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" text DEFAULT \'a\', ADD COLUMN "y" text NOT NULL',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" serial',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" bigserial',
-    'ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "x" text ADD CONSTRAINT "c" CHECK ("x" <> \'\')',
-  ]) {
-    assert.throws(() => assertAdditiveMigrations(registry({ ...sample, postgres: [pg] }), 'postgres'), /non-additive/);
+});
+
+test('CLI generator and Cafe stepSql agree, and the initializer runs SQL from the CLI generator', { skip }, async () => {
+  const real = await import(pathToFileURL(registryPath));
+  for (const dialect of ['sqlite', 'postgres']) {
+    for (const step of [sample, third]) assert.deepEqual(migrationStepSql(step, dialect), real.stepSql(step, dialect));
+    for (const type of ['text', 'integer', 'bigint', 'boolean', 'real', 'timestamptz', 'jsonb']) {
+      const value = { text: "it's", integer: -7, bigint: 9007199254740991, boolean: true, real: 0.25, timestamptz: '2026-01-01T00:00:00Z', jsonb: '{"a":[1,"b"]}' }[type];
+      const step = { id: '9000_test_types', ops: [
+        { op: 'addColumn', table: 'menu_items', column: { name: 'test_' + type, type, nullable: false, default: value } },
+        { op: 'addColumn', table: 'menu_items', column: { name: 'test_' + type + '_null', type, nullable: true } },
+      ] };
+      assert.deepEqual(migrationStepSql(step, dialect), real.stepSql(step, dialect));
+    }
   }
-  for (const sql of ['ALTER TABLE "menu_items" ADD COLUMN "x" TEXT, ADD COLUMN "y" TEXT NOT NULL', 'ALTER TABLE "menu_items" ADD COLUMN "x" serial']) {
-    assert.throws(() => assertAdditiveMigrations(registry({ ...sample, sqlite: [sql] }), 'sqlite'), /non-additive/);
+  // A registry whose own generator was altered still gets the CLI's SQL.
+  const { DatabaseSync } = await import('node:sqlite');
+  const { sqliteSchema } = await import(pathToFileURL(join(core, 'src/db/sqlite.ts')));
+  const schema = sqliteSchema();
+  const db = new DatabaseSync(':memory:');
+  try {
+    await initializeCatalog(sqliteClient(db), { ...owner, schema }, () => catalog);
+    const later = extend(real, sample);
+    let generate;
+    const spied = { ...later, migrateSqlite: (tx, version, steps, options) => { generate = options?.generate; return real.migrateSqlite(tx, version, steps, options); },
+      stepSql: () => ['DROP TABLE "menu_items"'] };
+    await initializeCatalog(sqliteClient(db), { ...owner, schema: [...schema, ...sqliteOf(sample)], migrations: spied, schemaVersion: later.cafeSchemaVersion() });
+    assert.equal(generate, migrationStepSql);
+    assert.equal(db.prepare('SELECT test_badge FROM menu_items').get().test_badge, 'none');
+  } finally {
+    db.close();
   }
-  assertAdditiveMigrations(registry({ ...sample, sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "x" TEXT NOT NULL DEFAULT \'a,b\' CHECK ("x" IN (\'a,b\', \'c\'))'] }), 'sqlite');
-  assert.throws(() => assertAdditiveMigrations({ CAFE_MIGRATIONS: [sample] }, 'sqlite'), /registry is invalid/);
-  assert.throws(() => assertAdditiveMigrations(registry({ ...sample, sqlite: [] }), 'sqlite'), /registry is invalid/);
-  assert.throws(() => assertAdditiveMigrations({ ...registry(sample), LEGACY_UPGRADES: { old: ['DROP INDEX "x"'] } }, 'sqlite'), /non-additive/);
 });
 
 test('startup failures show only fixed Tampiloka messages', () => {
@@ -173,7 +260,7 @@ test('Turso initializer adopts, migrates, verifies structure, reads first and ac
 
     // A later build with one more additive step upgrades in place without touching data.
     const later = extend(real, sample);
-    const next = { ...current, migrations: later, schemaVersion: later.cafeSchemaVersion(), referenceSchema: reference(later, [...schema, ...sample.sqlite]) };
+    const next = { ...current, migrations: later, schemaVersion: later.cafeSchemaVersion(), referenceSchema: reference(later, [...schema, ...sqliteOf(sample)]) };
     await initializeCatalog(client, next);
     assert.equal(client.writes, 2);
     assert.equal(version(), 'cafe-migrations:' + sample.id);
@@ -192,17 +279,21 @@ test('Turso initializer adopts, migrates, verifies structure, reads first and ac
     await assert.rejects(initializeCatalog(client, { ...next, projectId: 'other' }), /different project/);
 
     // A non-additive step is refused before anything is executed.
-    const unsafe = extend(real, sample, { id: '9001_test_drop', sqlite: ['DROP TABLE "menu_items"'], postgres: ['DROP TABLE "menu_items"'] });
+    const unsafe = extend(real, sample, { id: '9001_test_drop', ops: [{ op: 'dropTable', table: 'menu_items' }] });
     await assert.rejects(initializeCatalog(client, { ...next, migrations: unsafe, schemaVersion: unsafe.cafeSchemaVersion() }), /non-additive/);
     // A failing step rolls back schema, ledger and owner record together.
-    const broken = extend(real, sample, { id: '9001_test_broken', sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "test_more" TEXT', 'ALTER TABLE "missing" ADD COLUMN "x" TEXT'], postgres: sample.postgres });
+    // (The second column already exists, so SQLite refuses the step after the first column was added.)
+    const broken = extend(real, sample, { id: '9001_test_broken', ops: [
+      { op: 'addColumn', table: 'menu_items', column: { name: 'test_more', type: 'text', nullable: true } },
+      { op: 'addColumn', table: 'menu_items', column: { name: 'test_badge', type: 'text', nullable: true } },
+    ] });
     await assert.rejects(initializeCatalog(client, { ...next, migrations: broken, schemaVersion: broken.cafeSchemaVersion() }));
     // A structure that drifted from the model is refused after migrating, and rolled back.
-    const third = extend(real, sample, { id: '9001_test_rank', sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "test_rank" INTEGER'], postgres: ['ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "test_rank" integer'] });
+    const newest = extend(real, sample, third);
     db.exec('ALTER TABLE menu_items ADD COLUMN stray TEXT');
     await assert.rejects(initializeCatalog(client, {
-      ...next, migrations: third, schemaVersion: third.cafeSchemaVersion(),
-      referenceSchema: reference(third, [...schema, ...sample.sqlite, ...third.CAFE_MIGRATIONS.at(-1).sqlite]),
+      ...next, migrations: newest, schemaVersion: newest.cafeSchemaVersion(),
+      referenceSchema: reference(newest, [...schema, ...sqliteOf(sample, third)]),
     }), /schema does not match this build after migrating: column menu_items.stray is not in this build/);
     assert.equal(version(), 'cafe-migrations:' + sample.id);
     assert.deepEqual(ledger(), [...real.CAFE_MIGRATION_IDS, sample.id]);
@@ -239,7 +330,7 @@ test('Turso initializer adopts, migrates, verifies structure, reads first and ac
   const fresh = new DatabaseSync(':memory:');
   try {
     const later = extend(real, sample);
-    await initializeCatalog(sqliteClient(fresh), { ...owner, schema: [...schema, ...sample.sqlite], migrations: later, schemaVersion: later.cafeSchemaVersion() }, () => catalog);
+    await initializeCatalog(sqliteClient(fresh), { ...owner, schema: [...schema, ...sqliteOf(sample)], migrations: later, schemaVersion: later.cafeSchemaVersion() }, () => catalog);
     assert.equal(fresh.prepare('SELECT schema_version FROM tampiloka_cafe_owner').get().schema_version, 'cafe-migrations:' + sample.id);
     assert.deepEqual(fresh.prepare('SELECT id FROM _tampiloka_migrations ORDER BY id').all().map(row => row.id), [...real.CAFE_MIGRATION_IDS, sample.id]);
   } finally {
@@ -257,8 +348,8 @@ test('Turso initializer works against a real libSQL file database', { skip }, as
   const schema = sqliteSchema();
   const later = extend(real, sample);
   const binding = {
-    ...owner, schema: [...schema, ...sample.sqlite], migrations: later, schemaVersion: later.cafeSchemaVersion(),
-    referenceSchema: () => sqliteReferenceSchema(createClient, [...schema, ...sample.sqlite], later),
+    ...owner, schema: [...schema, ...sqliteOf(sample)], migrations: later, schemaVersion: later.cafeSchemaVersion(),
+    referenceSchema: () => sqliteReferenceSchema(createClient, [...schema, ...sqliteOf(sample)], later),
   };
   const open = () => { const client = createClient({ url }); t.after(() => client.close()); return client; };
   // Legacy initialization, then a later build's deploy and a reboot of each build.
@@ -270,6 +361,12 @@ test('Turso initializer works against a real libSQL file database', { skip }, as
   assert.equal((await check.execute('SELECT schema_version FROM tampiloka_cafe_owner')).rows[0].schema_version, 'cafe-migrations:' + sample.id);
   assert.deepEqual((await check.execute('SELECT id FROM _tampiloka_migrations ORDER BY id')).rows.map(row => row.id), [...real.CAFE_MIGRATION_IDS, sample.id]);
   assert.equal((await check.execute('SELECT test_badge FROM menu_items')).rows[0].test_badge, 'none');
+  // The new table and both indexes exist and work on the populated file database.
+  await check.execute("INSERT INTO test_menu_notes (id, menu_item_id, note) VALUES ('n1', 'item_1', 'less sugar')");
+  assert.deepEqual((await check.execute('SELECT id, pinned FROM test_menu_notes')).rows.map(row => ({ ...row })), [{ id: 'n1', pinned: 0 }]);
+  await assert.rejects(check.execute("INSERT INTO test_menu_notes (id, menu_item_id) VALUES ('n2', 'item_1')"), /UNIQUE/);
+  const indexes = (await check.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'test_%' ORDER BY name")).rows.map(row => row.name);
+  assert.deepEqual(indexes, ['test_menu_items_badge', 'test_menu_notes_item_unique']);
 });
 
 test('the write transaction re-validates when another writer commits after the read plan', { skip }, async () => {
@@ -279,7 +376,6 @@ test('the write transaction re-validates when another writer commits after the r
   const { createClient } = requireCore('@libsql/client');
   const schema = sqliteSchema();
   const later = extend(real, sample);
-  const third = { id: '9001_test_rank', sqlite: ['ALTER TABLE "menu_items" ADD COLUMN "test_rank" INTEGER'], postgres: ['ALTER TABLE "menu_items" ADD COLUMN IF NOT EXISTS "test_rank" integer'] };
   const newest = extend(real, sample, third);
   const binding = (migrations, statements) => {
     let checks = 0;
@@ -303,7 +399,7 @@ test('the write transaction re-validates when another writer commits after the r
   // Another deploy of the same build wins the race: the write transaction applies nothing.
   const same = await adopted();
   try {
-    const next = binding(later, [...schema, ...sample.sqlite]);
+    const next = binding(later, [...schema, ...sqliteOf(sample)]);
     const client = sqliteClient(same, { beforeWrite: () => initializeCatalog(sqliteClient(same), next) });
     await initializeCatalog(client, next);
     assert.deepEqual(state(same), { version: 'cafe-migrations:' + sample.id, ledger: [...real.CAFE_MIGRATION_IDS, sample.id] });
@@ -315,8 +411,8 @@ test('the write transaction re-validates when another writer commits after the r
   // structural check inside the write transaction accepts the newer additive column.
   const ahead = await adopted();
   try {
-    const next = binding(later, [...schema, ...sample.sqlite]);
-    const winner = binding(newest, [...schema, ...sample.sqlite, ...third.sqlite]);
+    const next = binding(later, [...schema, ...sqliteOf(sample)]);
+    const winner = binding(newest, [...schema, ...sqliteOf(sample, third)]);
     const client = sqliteClient(ahead, { beforeWrite: () => initializeCatalog(sqliteClient(ahead), winner) });
     await initializeCatalog(client, next);
     assert.equal(client.writes, 1);
@@ -329,7 +425,7 @@ test('the write transaction re-validates when another writer commits after the r
   // The owner changes in the gap: the write transaction re-checks ownership and refuses.
   const claimed = await adopted();
   try {
-    const next = binding(later, [...schema, ...sample.sqlite]);
+    const next = binding(later, [...schema, ...sqliteOf(sample)]);
     const client = sqliteClient(claimed, { beforeWrite: async () => { claimed.exec("UPDATE tampiloka_cafe_owner SET project_id = 'other'"); } });
     await assert.rejects(initializeCatalog(client, next), /different project/);
     assert.deepEqual(state(claimed).ledger, [...real.CAFE_MIGRATION_IDS]);
@@ -350,7 +446,7 @@ test('Turso initializer under SQLITE_BUSY changes nothing and a rerun succeeds',
   await initializeCatalog(open(), { ...owner, schema }, () => catalog);
   await initializeCatalog(open(), { ...owner, schema, migrations: real, schemaVersion: real.cafeSchemaVersion() });
   const later = extend(real, sample);
-  const next = { ...owner, schema: [...schema, ...sample.sqlite], migrations: later, schemaVersion: later.cafeSchemaVersion() };
+  const next = { ...owner, schema: [...schema, ...sqliteOf(sample)], migrations: later, schemaVersion: later.cafeSchemaVersion() };
 
   const holder = open();
   const held = await holder.transaction('write');
@@ -387,7 +483,7 @@ test('PostgreSQL adoption records the ledger, applies pending steps and rolls ba
   const query = async (sql) => (await client.query(sql)).rows;
   const columns = async () => (await query("SELECT column_name FROM information_schema.columns WHERE table_name = 'menu_items' AND column_name = 'test_badge'")).length;
   try {
-    for (const statement of real.CAFE_MIGRATIONS.flatMap(({ postgres }) => postgres)) await client.exec(statement);
+    for (const statement of real.BASELINE.postgres) await client.exec(statement);
     for (const statement of catalog) await client.exec(statement);
     const binding = { ...owner, schemaVersion: 'postgresql:v1:current' };
     await verifyPostgresCatalog(client, binding, async () => {}, { adopt: true, migrations: real });
@@ -403,6 +499,15 @@ test('PostgreSQL adoption records the ledger, applies pending steps and rolls ba
     await verifyPostgresCatalog(client, next, async () => { assert.equal(await columns(), 1); }, { adopt: true, migrations: later });
     assert.equal((await query('SELECT schema_version FROM tampiloka_cafe_owner'))[0].schema_version, 'postgresql:v1:next');
     assert.deepEqual((await query('SELECT name, test_badge FROM menu_items')), [{ name: 'Kopi Susu', test_badge: 'none' }]);
+    // The new table carries its cascading foreign key and unique index on PostgreSQL.
+    await client.exec("INSERT INTO test_menu_notes (id, menu_item_id) VALUES ('n1', 'item_1')");
+    await assert.rejects(client.exec("INSERT INTO test_menu_notes (id, menu_item_id) VALUES ('n2', 'item_1')"), /unique/i);
+    await assert.rejects(client.exec("INSERT INTO test_menu_notes (id, menu_item_id) VALUES ('n3', 'missing')"), /foreign key/i);
+    assert.deepEqual((await query("SELECT indexname FROM pg_indexes WHERE indexname LIKE 'test_%' AND indexname NOT LIKE '%_pkey' ORDER BY indexname")).map(row => row.indexname),
+      ['test_menu_items_badge', 'test_menu_notes_item_unique']);
+    assert.deepEqual(await query('SELECT id, pinned FROM test_menu_notes'), [{ id: 'n1', pinned: false }]);
+    await client.exec("DELETE FROM menu_items WHERE id = 'item_1'");
+    assert.deepEqual(await query('SELECT id FROM test_menu_notes'), []);
     await verifyPostgresCatalog(client, next, async () => {}, {});
     // An older build never adopts a PostgreSQL database that is ahead, so its owner version is never lowered.
     await assert.rejects(verifyPostgresCatalog(client, binding, async () => {}, { adopt: true, migrations: real }), /ahead of this build/);
