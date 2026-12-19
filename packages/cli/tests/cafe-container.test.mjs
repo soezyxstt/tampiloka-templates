@@ -729,4 +729,8 @@ test('the Workers database initializer receives only the Turso credentials and o
   assert.equal(initializer.TAMPILOKA_INITIALIZE_TURSO, '1');
   const values = JSON.stringify(initializer);
   for (const secret of ['introspection-secret', 'm'.repeat(40), 's3-key', 's3-secret', 'uploadthing-secret']) assert.ok(!values.includes(secret));
+  // The operator's explicit weak table token opt-in reaches the initializer; nothing else is added.
+  const weak = cafeWorkerInitializerEnvironment(runtime, { ...settings.variables, TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS: '1' }, settings.secrets);
+  assert.deepEqual(Object.keys(weak).sort(), [...Object.keys(initializer), 'TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS'].sort());
+  assert.equal(weak.TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS, '1');
 });

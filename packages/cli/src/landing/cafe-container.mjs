@@ -377,6 +377,8 @@ export async function deployCafeContainer(cafe, settings, env, { dryRun = false 
 const initializerVariables = [
   'CAFE_RUNTIME_MODE', 'CAFE_DEMO_DB', 'DATABASE_PROVIDER', 'TAMPILOKA_INITIALIZE_TURSO',
   'TAMPILOKA_PROJECT_ID', 'TAMPILOKA_ORG_ID', 'TAMPILOKA_SERVICE_INSTANCE_ID', 'TAMPILOKA_OUTLET_ID',
+  // Set only by the explicit `--allow-weak-table-tokens` deploy flag; not a secret.
+  'TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS',
 ];
 
 /**
