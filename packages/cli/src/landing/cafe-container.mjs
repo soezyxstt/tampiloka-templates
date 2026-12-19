@@ -216,6 +216,15 @@ export async function planCafeBackend(directory, options, plan, turso, portal) {
   return { source, sourceCommit, database, storage, initialize, files, runtime, release, worker, owner, workers, portal, environment: profile.id };
 }
 
+// Emergency override only: never set by the CLI. It reaches the POS only when the operator's runtime has it.
+function weakTableTokenOverride(env) {
+  const value = env.TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS;
+  if (value === undefined || value === '') return {};
+  if (value !== '1') throw new Error('TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS hanya menerima 1. Hapus variabel ini bila tidak dalam keadaan darurat.');
+  process.stderr.write('Peringatan: TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS=1 aktif. POS akan berjalan dengan token QR meja yang mudah ditebak. Ganti token itu, lalu deploy ulang tanpa variabel ini.\n');
+  return { TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS: '1' };
+}
+
 export function cafeRuntimeSettings(cafe, plan, outletId, env) {
   const label = environmentProfile(plan?.environment ?? cafe?.environment).label;
   const required = ['TAMPILOKA_INTROSPECTION_API_KEY', 'CAFE_MEDIA_SECRET'];
@@ -238,6 +247,7 @@ export function cafeRuntimeSettings(cafe, plan, outletId, env) {
     }
   }
   const optional = cafe.storage === 's3' ? ['S3_REGION', 'S3_PUBLIC_URL'] : [];
+  const weakTokens = weakTableTokenOverride(env);
   return {
     variables: {
       CAFE_RUNTIME_MODE: 'production',
@@ -253,6 +263,7 @@ export function cafeRuntimeSettings(cafe, plan, outletId, env) {
       ...(cafe.workers
         ? { TAMPILOKA_PORTAL_ORIGIN: cafe.portal }
         : { TAMPILOKA_CAFE_RELEASE_ID: cafe.release }),
+      ...weakTokens,
     },
     secrets: Object.fromEntries([...required, ...optional.filter((name) => env[name])].map((name) => [name, env[name]])),
   };

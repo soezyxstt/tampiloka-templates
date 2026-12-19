@@ -48,6 +48,50 @@ deskripsi, tautan, tema, warna, dan gaya landing, edit `landing/site.json`
 dan `landing/style.css`. `--landing` bisa membaca JSON awal untuk `headline`,
 `description`, dan `links` (daftar objek `label` dan `url` HTTPS).
 
+### Token QR meja
+
+Token QR adalah satu-satunya bukti bahwa tamu berada di meja itu. Production
+(`tampiloka-cafe`) menolak token yang lebih pendek dari 22 karakter URL-safe
+atau berisi kurang dari 10 karakter berbeda. Bila ada token lemah, seeding
+katalog gagal dan endpoint kesiapan tidak pernah siap, sehingga seluruh POS
+klien tidak berjalan.
+
+`new-cafe` dan `create --template cafe` menulis token acak baru untuk setiap
+meja di `content/tables.json` (`crypto.randomBytes(16).toString('base64url')`,
+22 karakter). Token contoh di template tidak pernah disalin, jadi setiap klien
+memiliki token sendiri. `tampiloka doctor` dan `npm run catalog:validate`
+memeriksa aturan yang sama dan hanya menyebut ID meja, tidak pernah nilai
+token. Token lemah gagal bila menu sudah berisi konten klien (`sample: false`)
+dan hanya menjadi peringatan selama menu masih contoh.
+
+Rotasi token untuk klien yang sudah ada:
+
+1. Jalankan `tampiloka doctor --dir <proyek>` untuk melihat ID meja yang lemah.
+2. Ganti token lemah di `content/tables.json`. Proyek baru punya
+   `npm run cafe -- rotate-table-tokens` (pakai `--dry-run` dulu). Proyek lama
+   tanpa perintah itu dapat menjalankan skrip berikut dari folder proyek;
+   skrip ini hanya mencetak ID meja:
+
+   ```sh
+   node -e "const fs=require('fs'),c=require('crypto');const p='content/tables.json',d=JSON.parse(fs.readFileSync(p,'utf8'));const weak=t=>t.length<22||/^[A-Za-z0-9_-]+$/.test(t)===false||new Set(t).size<10;const ids=[];for(const t of d.tables)if(weak(t.qrToken)){let n;do n=c.randomBytes(16).toString('base64url');while(weak(n));t.qrToken=n;ids.push(t.id);}fs.writeFileSync(p,JSON.stringify(d,null,2)+'\n');console.log('Diganti: '+(ids.join(', ')||'tidak ada'))"
+   ```
+
+3. Database yang sudah diinisialisasi menyimpan token sendiri; berkas JSON
+   hanya dipakai saat inisialisasi. Perbarui kolom `qr_token` pada tabel
+   `tables` untuk setiap ID meja yang diganti, dengan nilai dari
+   `content/tables.json`, di database Turso atau PostgreSQL milik klien itu.
+   Gunakan query berparameter dan jangan menempelkan token ke log atau tiket.
+4. Cetak ulang QR meja yang tokennya berubah. QR lama berhenti berlaku.
+5. Jalankan `tampiloka doctor` lagi, lalu deploy ulang.
+
+`TAMPILOKA_ALLOW_WEAK_TABLE_TOKENS=1` adalah override darurat, bukan
+konfigurasi normal. CLI tidak pernah mengaturnya. Bila operator menaruhnya di
+runtime Infisical saat `tampiloka deploy`, CLI meneruskannya ke variabel POS
+(Workers dan Containers) dan menampilkan peringatan; production lalu hanya
+mencatat peringatan dan tetap berjalan dengan token lemah. Nilai selain `1`
+ditolak. Pakai hanya untuk memulihkan POS yang mati sementara token sedang
+dirotasi, lalu hapus variabel itu dan deploy ulang.
+
 ## Publikasikan ke Cloudflare staging
 
 Jalankan perintah ini melalui `infisical run` dengan konfigurasi Tampiloka

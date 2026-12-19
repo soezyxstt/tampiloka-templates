@@ -486,6 +486,16 @@ async function storageChecks(directory,family) {
   for(const name of names)checks.push({name,status:process.env[name]?'pass':'warn',detail:process.env[name]?'Tersedia di environment proses.':'Belum tersedia di environment proses; periksa secret deployment juga.'});
   return checks;
 }
+export async function cafeTableTokenCheck(directory,sourceRoot) {
+  const {findWeakTableTokens,weakTableTokenStatus}=await import(pathToFileURL(join(sourceRoot,'templates/cafe/scripts/table-tokens.mjs')).href);
+  let tables,menu;
+  try{tables=(await json(join(directory,'content/tables.json'))).tables;}catch{return {name:'Token QR meja',status:'warn',detail:'content/tables.json tidak ada atau bukan JSON valid.'};}
+  try{menu=await json(join(directory,'content/menu.json'));}catch{menu=undefined;}
+  const weak=findWeakTableTokens(tables),status=weakTableTokenStatus(menu,weak);
+  if(status==='pass')return {name:'Token QR meja',status,detail:'Token QR semua meja acak dan minimal 22 karakter.'};
+  return {name:'Token QR meja',status,detail:`Token QR mudah ditebak untuk meja ${weak.join(', ')}. Production menolak token ini dan POS tidak akan berjalan. Ganti token di content/tables.json dan database, lalu cetak ulang QR meja tersebut. Lihat panduan rotasi token di README CLI.`};
+}
+
 export async function doctor(options,sourceRoot,registry) {
   const directory=resolve(options.dir||process.cwd()),checks=[];
   if(directory===resolve(sourceRoot)&&await exists(join(directory,'pnpm-workspace.yaml'))){
@@ -511,6 +521,8 @@ export async function doctor(options,sourceRoot,registry) {
     if(child.error)throw child.error;
     if(child.signal)throw new Error(`Pemeriksaan cafe dihentikan (${child.signal}).`);
     let result;try{result=JSON.parse(child.stdout);}catch{throw new Error(child.stderr||'Pemeriksaan cafe gagal.');}
+    // Projects created before this check have an older scripts/cafe.mjs; check their table tokens here.
+    if(!result.checks.some(c=>c.name==='Table QR tokens'))checks.push(await cafeTableTokenCheck(directory,sourceRoot));
     result.checks.push(...checks);result.ok=result.ok&&checks.every(c=>c.status!=='fail');
     emit(options,result,result.checks.map(c=>`${c.status.toUpperCase()} ${c.name}: ${c.detail}`).join('\n'));if(child.status||!result.ok)process.exitCode=child.status||1;return result;
   }

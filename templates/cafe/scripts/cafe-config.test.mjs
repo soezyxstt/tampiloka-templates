@@ -19,10 +19,15 @@ await mkdir(join(fixture, 'src', 'config'), { recursive: true });
 await mkdir(join(fixture, 'config'), { recursive: true });
 await mkdir(join(fixture, 'content'), { recursive: true });
 await copyFile(join(root, 'scripts', 'cafe.mjs'), join(fixture, 'scripts', 'cafe.mjs'));
+await copyFile(join(root, 'scripts', 'table-tokens.mjs'), join(fixture, 'scripts', 'table-tokens.mjs'));
 await copyFile(join(root, 'src', 'config', 'catalog.mjs'), join(fixture, 'src', 'config', 'catalog.mjs'));
 await writeFile(join(fixture, 'config', 'cafe.json'), JSON.stringify(DEFAULT_CONFIG));
 await writeFile(join(fixture, 'content', 'menu.json'), JSON.stringify({ schemaVersion: 1, sample: true, items: [] }));
-await writeFile(join(fixture, 'content', 'tables.json'), JSON.stringify({ schemaVersion: 1, tables: [] }));
+const sampleTables = { schemaVersion: 1, tables: [
+  { id: 'tbl_m01', label: 'M01', areaName: 'Indoor', qrToken: 'qr_meranti_m01', capacity: 4, active: true },
+  { id: 'tbl_m02', label: 'M02', areaName: 'Indoor', qrToken: 'qr_meranti_m02', capacity: 2, active: false },
+] };
+await writeFile(join(fixture, 'content', 'tables.json'), JSON.stringify(sampleTables));
 const fonts = ['@fontsource/manrope', '@fontsource/source-sans-3'];
 const showcasePackages = ['@noble/hashes', '@vitejs/plugin-react', 'vite', 'wrangler'];
 const fixturePackage = {
@@ -213,7 +218,12 @@ test('init creates a reusable client with selected modules and no old secrets or
   assert.equal(await exists(join(destination, 'app/page.tsx')), true);
   assert.equal(await exists(join(destination, 'public/images/menu.svg')), true);
   assert.equal(await readFile(join(destination, 'content/menu.json'), 'utf8'), await readFile(join(fixture, 'content/menu.json'), 'utf8'));
-  assert.equal(await readFile(join(destination, 'content/tables.json'), 'utf8'), await readFile(join(fixture, 'content/tables.json'), 'utf8'));
+  const tables = JSON.parse(await readFile(join(destination, 'content/tables.json'), 'utf8'));
+  assert.deepEqual(tables.tables.map(({ qrToken, ...rest }) => rest), sampleTables.tables.map(({ qrToken, ...rest }) => rest));
+  for (const table of tables.tables) assert.match(table.qrToken, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(new Set(tables.tables.map(table => table.qrToken)).size, tables.tables.length);
+  assert.equal(JSON.stringify(tables).includes('qr_meranti'), false);
+  assert.equal(result.stdout.includes(tables.tables[0].qrToken), false);
   assert.equal(await readFile(join(destination, '.github/workflows/ci.yml'), 'utf8'), await readFile(join(fixture, '.github/workflows/ci.yml'), 'utf8'));
   for (const path of ['.env.production', '.local', '.git', '.github/workflows/deploy.yml', '.github/workflows/nested', '.github/private', '.github/deployment.json', 'node_modules', 'public/benchmarks', 'src/nested/.env.local', 'src/nested/service-account.json', 'src/nested/linked-secret.txt', 'demos', 'src/demo-runtime', 'tests/browser-runtime.integration.mjs', 'tests/browser-runtime-crypto.test.mjs', 'tests/browser-runtime-harness', 'tests/demos-browser.mjs', 'tests/attendance-fixture', 'scripts/generate-demo-schema.ts']) assert.equal(await exists(join(destination, path)), false, path);
   assert.equal(await exists(join(destination, 'tests/preset-integration.mjs')), true);
@@ -302,6 +312,42 @@ test('local logo copying works and doctor catches a missing local logo', async (
   const healthy = cli(['doctor', '--dir', destination, '--json']); assert.equal(healthy.status, 0, healthy.stderr); assert.equal(JSON.parse(healthy.stdout).ok, true);
   await rm(join(destination, 'public', saved.brand.logo.slice(1)));
   const missing = cli(['doctor', '--dir', destination, '--json']); assert.equal(missing.status, 1); assert.equal(JSON.parse(missing.stdout).ok, false);
+});
+
+test('every init gets its own strong table tokens; doctor flags weak ones and rotation replaces only those', async () => {
+  const first = join(scratch, 'token-client-a'), second = join(scratch, 'token-client-b');
+  for (const destination of [first, second]) assert.equal(cli(['init', destination, '--preset', 'catalog', '--yes']).status, 0);
+  const tokens = async destination => JSON.parse(await readFile(join(destination, 'content/tables.json'), 'utf8')).tables.map(table => table.qrToken);
+  const [a, b] = [await tokens(first), await tokens(second)];
+  assert.equal(new Set([...a, ...b]).size, a.length + b.length);
+  const tokenCheck = destination => JSON.parse(cli(['doctor', '--dir', destination, '--json']).stdout).checks.find(check => check.name === 'Table QR tokens');
+  assert.equal(tokenCheck(first).status, 'pass');
+
+  const path = join(first, 'content/tables.json');
+  const document = JSON.parse(await readFile(path, 'utf8'));
+  document.tables[1].qrToken = 'qr_meranti_m02';
+  await writeFile(path, JSON.stringify(document));
+  let check = tokenCheck(first);
+  assert.equal(check.status, 'warn'); // sample menu cannot seed a client database
+  assert.match(check.detail, /tbl_m02/); assert.doesNotMatch(check.detail, /tbl_m01|qr_meranti/);
+  assert.doesNotMatch(check.detail, /[\u2013\u2014]/);
+  await writeFile(join(first, 'content/menu.json'), JSON.stringify({ schemaVersion: 1, sample: false, items: [] }));
+  const doctor = cli(['doctor', '--dir', first, '--json']);
+  assert.equal(doctor.status, 1); assert.equal(JSON.parse(doctor.stdout).ok, false);
+  check = tokenCheck(first); assert.equal(check.status, 'fail');
+  assert.equal(doctor.stdout.includes('qr_meranti_m02'), false); assert.equal(doctor.stdout.includes(a[0]), false);
+
+  const dry = cli(['rotate-table-tokens', '--dir', first, '--dry-run', '--json']);
+  assert.equal(dry.status, 0, dry.stderr); assert.deepEqual(JSON.parse(dry.stdout).rotated, ['tbl_m02']);
+  assert.equal((await tokens(first))[1], 'qr_meranti_m02');
+  const rotate = cli(['rotate-table-tokens', '--dir', first]);
+  assert.equal(rotate.status, 0, rotate.stderr); assert.match(rotate.stdout, /tbl_m02/);
+  const rotated = await tokens(first);
+  assert.equal(rotated[0], a[0]); // strong tokens stay, so printed QR codes keep working
+  assert.match(rotated[1], /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(rotate.stdout.includes(rotated[1]), false);
+  assert.equal(tokenCheck(first).status, 'pass');
+  assert.match(cli(['rotate-table-tokens', '--dir', first]).stdout, /Nothing changed/);
 });
 
 test('package listing is machine-readable and preserves exact service selections', () => {
