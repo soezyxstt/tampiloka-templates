@@ -61,7 +61,7 @@ npm run build
 npm start
 ```
 
-`validate-catalog.mjs` checks the public content schema, item/category relationships, variants, modifier choices, integer Rupiah prices, image URLs, and unique table QR tokens. Invalid fields are reported with their JSON path. Review client facts and image rights separately; structural validation cannot verify those facts. Rebuild a production deployment after content changes.
+`validate-catalog.mjs` checks the public content schema, item/category relationships, variants, modifier choices, integer Rupiah prices, image URLs, and unique table QR tokens. It also applies the production strength rule to every table QR token in the file, inactive tables included: at least 22 URL-safe characters with at least 10 distinct characters. A weak token fails when the menu is client content (`sample: false`) and is a warning while the menu is still sample content. Messages name table ids only, never token values. Invalid fields are reported with their JSON path. Review client facts and image rights separately; structural validation cannot verify those facts. Rebuild a production deployment after content changes.
 
 ### Export a demo menu
 
@@ -84,9 +84,11 @@ npm run cafe -- presets
 npm run cafe -- themes
 npm run cafe -- modules
 npm run cafe -- doctor
+npm run cafe -- rotate-table-tokens --dry-run
+npm run cafe -- sync-table-tokens-to-db --dry-run
 ```
 
-`cafe.mjs` supports `init` for a separate project, `configure` for existing public settings, and `doctor` for local configuration checks. The canonical menu-only preset is `catalog`. The CLI refuses an existing destination and validates before copying. It excludes credentials, dependencies, local databases, Git history, generated output, and the public nine-demo showcase. Generated clients keep the standard Next.js commands and core CI; showcase scripts, Vite/Cloudflare deployment dependencies, the browser-only runtime, and its tests are omitted. The npm lockfile keeps the existing versions and integrity hashes of reachable normal, optional, and peer dependencies while removing unused showcase nodes. No install or network request runs during generation. Detailed flags and package dependencies are in [client setup](../docs/client-setup.md).
+`cafe.mjs` supports `init` for a separate project, `configure` for existing public settings, `doctor` for local configuration checks, `rotate-table-tokens` to replace weak table QR tokens in `content/tables.json`, and `sync-table-tokens-to-db` (`sync-table-tokens.mjs`) to copy changed tokens into an initialized Turso database with bound parameters, reading `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` from the environment and printing table ids only. `init` gives every new client its own random table QR tokens (`crypto.randomBytes(16).toString('base64url')`, 22 characters); the committed sample tokens are never copied. `table-tokens.mjs` holds the shared strength rule, which matches the production check in `tampiloka-cafe`. The canonical menu-only preset is `catalog`. The CLI refuses an existing destination and validates before copying. It excludes credentials, dependencies, local databases, Git history, generated output, and the public nine-demo showcase. Generated clients keep the standard Next.js commands and core CI; showcase scripts, Vite/Cloudflare deployment dependencies, the browser-only runtime, and its tests are omitted. The npm lockfile keeps the existing versions and integrity hashes of reachable normal, optional, and peer dependencies while removing unused showcase nodes. No install or network request runs during generation. Detailed flags and package dependencies are in [client setup](../docs/client-setup.md).
 
 ## Verification
 

@@ -75,7 +75,7 @@ npm ci
 npm run dev
 ```
 
-Edit `content/menu.json` for categories, items, prices, photos, and outlet information. Edit `content/tables.json` for table labels and unique QR tokens. Public image paths point into `public`, so `/images/latte.webp` means `public/images/latte.webp`.
+Edit `content/menu.json` for categories, items, prices, photos, and outlet information. Edit `content/tables.json` for table labels and unique QR tokens. `init` already gave every table a random 22-character token. A token you add yourself must be at least 22 URL-safe characters with at least 10 distinct characters, or production refuses it and the POS does not start; `npm run cafe -- rotate-table-tokens` replaces weak tokens for you, `npm run cafe -- sync-table-tokens-to-db` copies changed tokens into an initialized Turso database, and `npm run cafe -- doctor` reports weak tokens in the file (inactive tables included) by table id. Public image paths point into `public`, so `/images/latte.webp` means `public/images/latte.webp`.
 
 The included menu has `sample: true`. Keep that flag until the client has checked every menu item, price, photo, and availability statement. Set it to `false` only when the content belongs to that client; changing the brand name alone does not make sample menu data real.
 

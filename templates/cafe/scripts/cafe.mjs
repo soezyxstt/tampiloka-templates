@@ -10,6 +10,7 @@ import {
   MODULES, THEMES, PRESETS, ConfigError,
   applyPreset, brandInitials, slugify, validateConfig,
 } from '../src/config/catalog.mjs';
+import { findWeakTableTokens, rotateTableTokens, weakTableTokenStatus } from './table-tokens.mjs';
 
 const TEMPLATE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = '1.0.0';
@@ -19,6 +20,10 @@ Usage:
   cafe init <directory> [options]     Create a separate client project
   cafe configure [options]           Update this project's public settings
   cafe doctor [--dir <path>] [--json] Check settings and local assets
+  cafe rotate-table-tokens [--dir <path>] [--dry-run] [--json]
+                                     Replace weak table QR tokens in content/tables.json
+  cafe sync-table-tokens-to-db [--dir <path>] [--dry-run] [--json]
+                                     Copy changed table QR tokens into the Turso database
   cafe presets [--json]              List service packages
   cafe themes [--json]               List visual themes
   cafe modules [--json]              List individual modules
@@ -87,13 +92,14 @@ function parseArguments(argv) {
     options[key] = value;
   }
   const command = positional.shift() || 'help';
-  if (!['init', 'configure', 'doctor', 'presets', 'themes', 'modules', 'help'].includes(command)) throw new Error(`Unknown command ${command}. Use --help.`);
+  if (!['init', 'configure', 'doctor', 'rotate-table-tokens', 'sync-table-tokens-to-db', 'presets', 'themes', 'modules', 'help'].includes(command)) throw new Error(`Unknown command ${command}. Use --help.`);
   if (positional.length > (command === 'init' ? 1 : 0)) throw new Error(`Unexpected argument ${positional[command === 'init' ? 1 : 0]}.`);
   const allowed = command === 'init'
     ? new Set([...BOOLEAN_OPTIONS, ...CLIENT_OPTIONS])
     : command === 'configure'
       ? new Set([...BOOLEAN_OPTIONS, ...CLIENT_OPTIONS, 'dir'])
-      : command === 'doctor' ? new Set(['json', 'help', 'dir']) : new Set(['json', 'help']);
+      : command === 'doctor' ? new Set(['json', 'help', 'dir'])
+        : ['rotate-table-tokens', 'sync-table-tokens-to-db'].includes(command) ? new Set(['json', 'help', 'dir', 'dry-run']) : new Set(['json', 'help']);
   for (const key of Object.keys(options)) if (!allowed.has(key)) throw new Error(`Option --${key} does not apply to ${command}.`);
   if (options.preset !== undefined && options.modules !== undefined) throw new Error('Use --preset or --modules, not both.');
   if (options.logo !== undefined && options['logo-file'] !== undefined) throw new Error('Use --logo or --logo-file, not both.');
@@ -331,7 +337,10 @@ async function init(target, options) {
   const logo = await prepareLogo(options, draft);
   const config = validateConfig(draft);
   const staticCatalog = config.modules.length === 1 && config.modules[0] === 'catalog';
-  const files = (await sourceFiles()).filter(path => path !== logo?.relativePath);
+  const tablesPath = join('content', 'tables.json');
+  const files = (await sourceFiles()).filter(path => path !== logo?.relativePath && path !== tablesPath);
+  // Every client gets its own random table QR tokens; the committed sample tokens are public and guessable.
+  const tables = rotateTableTokens(JSON.parse(await readFile(join(TEMPLATE_ROOT, tablesPath), 'utf8'))).document;
   const pkg = clientPackage(JSON.parse(await readFile(join(TEMPLATE_ROOT, 'package.json'), 'utf8')), config.venue.tenantSlug);
   const shared = [];
   for (const group of DEPENDENCY_GROUPS) for (const name of Object.keys(pkg[group] || {})) {
@@ -345,7 +354,7 @@ async function init(target, options) {
   const lock = await exists(join(TEMPLATE_ROOT, 'package-lock.json'))
     ? clientLockfile(JSON.parse(await readFile(join(TEMPLATE_ROOT, 'package-lock.json'), 'utf8')), pkg)
     : null;
-  const result = { command: 'init', dryRun: Boolean(options['dry-run']), directory: destination, config: summary(config), copiedFiles: files.length + 3 + (lock ? 1 : 0) + (logo ? 1 : 0) };
+  const result = { command: 'init', dryRun: Boolean(options['dry-run']), directory: destination, config: summary(config), copiedFiles: files.length + 4 + (lock ? 1 : 0) + (logo ? 1 : 0) };
   if (options['dry-run']) {
     output(options, result, `Dry run: create ${destination}\n${JSON.stringify(summary(config), null, 2)}\nNo files written.`);
     return;
@@ -363,6 +372,8 @@ async function init(target, options) {
       await mkdir(dirname(targetPath), { recursive: true });
       await copyFile(join(TEMPLATE_ROOT, path), targetPath, fsConstants.COPYFILE_EXCL);
     }
+    await mkdir(join(destination, 'content'), { recursive: true });
+    await writeFile(join(destination, tablesPath), `${JSON.stringify(tables, null, 2)}\n`, { flag: 'wx' });
     await mkdir(join(destination, 'config'), { recursive: true });
     await writeFile(join(destination, 'config', 'cafe.json'), `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' });
     await writeFile(join(destination, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, { flag: 'wx' });
@@ -430,19 +441,51 @@ async function doctor(options) {
   const lock = await exists(join(directory, 'package-lock.json')) || await exists(join(directory, 'bun.lock'));
   checks.push({ name: 'Dependencies', status: lock ? 'pass' : 'warn', detail: lock ? 'Dependency lockfile found.' : 'Run npm install and commit the generated lockfile.' });
   const staticCatalog = config.modules.length === 1 && config.modules[0] === 'catalog';
+  let menu;
   try {
-    const menu = JSON.parse(await readFile(join(directory, 'content', 'menu.json'), 'utf8'));
+    menu = JSON.parse(await readFile(join(directory, 'content', 'menu.json'), 'utf8'));
     if (menu.sample === true) checks.push({ name: 'Menu content', status: 'warn', detail: 'The menu is marked as sample content. Check items, prices, photos, and availability before marking sample:false.' });
     else if (menu.sample === false) checks.push({ name: 'Menu content', status: 'pass', detail: 'The menu is marked as client content. Check it in a browser before publishing.' });
     else checks.push({ name: 'Menu content', status: staticCatalog ? 'fail' : 'warn', detail: 'content/menu.json must include an explicit sample:true or sample:false flag.' });
   } catch {
     checks.push({ name: 'Menu content', status: staticCatalog ? 'fail' : 'warn', detail: 'content/menu.json is missing or not valid JSON.' });
   }
+  checks.push(await tableTokenCheck(directory, menu));
   checks.push({ name: 'Deployment', status: staticCatalog ? 'pass' : 'warn', detail: staticCatalog ? 'Read-only catalog can use static content without a database. Run npm run dev, or npm run build then npm start, with CAFE_DEMO_DB unset or 0.' : 'Ordering workflows are demos. Live orders require server-side staff authentication; real payment settlement needs a provider adapter.' });
   if (config.modules.includes('payments')) checks.push({ name: 'Online payments', status: 'warn', detail: 'Payment UI is enabled. Demo payment confirmation is not a live provider integration.' });
   const ok = checks.every(check => check.status !== 'fail');
   output(options, { command: 'doctor', ok, directory, config: summary(config), checks }, `${config.brand.name}\n${checks.map(check => `${check.status.toUpperCase().padEnd(4)}  ${check.name}: ${check.detail}`).join('\n')}\n\nModules: ${config.modules.join(', ')}\nTheme: ${config.theme}`);
   if (!ok) process.exitCode = 1;
+}
+
+async function tableTokenCheck(directory, menu) {
+  let tables;
+  try { tables = JSON.parse(await readFile(join(directory, 'content', 'tables.json'), 'utf8')).tables; }
+  catch { return { name: 'Table QR tokens', status: 'warn', detail: 'content/tables.json is missing or not valid JSON.' }; }
+  const weak = findWeakTableTokens(tables);
+  const status = weakTableTokenStatus(menu, weak);
+  if (status === 'pass') return { name: 'Table QR tokens', status, detail: `${Array.isArray(tables) ? tables.length : 0} table token(s) in content/tables.json, inactive tables included, meet the strength rule. This checks the file only, not tokens already in a database.` };
+  return { name: 'Table QR tokens', status, detail: `Guessable QR token for table ${weak.join(', ')}. Production refuses these tokens and the POS will not start. Run npm run cafe -- rotate-table-tokens and npm run cafe -- sync-table-tokens-to-db, then reprint those QR codes.` };
+}
+
+async function rotateTokens(options) {
+  const directory = await realpath(resolve(options.dir || process.cwd()));
+  const path = join(directory, 'content', 'tables.json');
+  const { document, rotated } = rotateTableTokens(JSON.parse(await readFile(path, 'utf8')), { onlyWeak: true });
+  const result = { command: 'rotate-table-tokens', dryRun: Boolean(options['dry-run']), directory, rotated };
+  if (rotated.length && !options['dry-run']) {
+    const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await writeFile(temporary, `${JSON.stringify(document, null, 2)}\n`, { flag: 'wx' });
+      await rename(temporary, path);
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
+  }
+  output(options, result, rotated.length
+    ? `${options['dry-run'] ? 'Would replace' : 'Replaced'} the QR token for table ${rotated.join(', ')} in content/tables.json.${options['dry-run'] ? '' : '\nA database that is already initialized keeps its old tokens: run npm run cafe -- sync-table-tokens-to-db, then reprint those QR codes.'}`
+    : 'Every table QR token is already strong. Nothing changed.');
 }
 
 async function main() {
@@ -455,6 +498,13 @@ async function main() {
   }
   if (command === 'init') await init(target, options);
   else if (command === 'configure') await configure(options);
+  else if (command === 'rotate-table-tokens') await rotateTokens(options);
+  else if (command === 'sync-table-tokens-to-db') {
+    const { safeSyncError, syncSummary, syncTableTokens } = await import('./sync-table-tokens.mjs');
+    let result;
+    try { result = await syncTableTokens(options); } catch (error) { throw new Error(safeSyncError(error)); }
+    output(options, result, syncSummary(result));
+  }
   else await doctor(options);
 }
 
