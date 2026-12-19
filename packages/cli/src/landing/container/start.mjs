@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { initializeCatalog, schemaVersion } from './tampiloka-initialize.mjs';
+import { initializeCatalog, schemaVersion, sqliteReferenceSchema, startupFailureMessage } from './tampiloka-initialize.mjs';
 import { assertPostgresSchema, postgresSchemaVersion, verifyPostgresCatalog } from './tampiloka-postgres.mjs';
 
 const root = new URL('./', import.meta.url);
@@ -23,6 +23,17 @@ async function postgresModel() {
   return { version: postgresSchemaVersion(snapshot), verify };
 }
 
+// Cafe builds before the versioned migration registry fall back to the legacy fingerprint check.
+async function migrationRegistry() {
+  const registry = new URL('src/db/migrations/index.ts', core);
+  try {
+    await access(registry);
+  } catch {
+    return undefined;
+  }
+  return import(registry);
+}
+
 async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
   if (provider === 'turso') {
     if (!/^libsql:\/\//.test(process.env.TURSO_DATABASE_URL ?? '') || !process.env.TURSO_AUTH_TOKEN) {
@@ -36,7 +47,10 @@ async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
         const [menu, tables] = await Promise.all([load('content/menu.json'), load('content/tables.json')]);
         return clientCatalogStatements(menu, tables, binding.config);
       } : undefined;
-      await initializeCatalog(client, binding, loadCatalog);
+      const referenceSchema = binding.migrations
+        ? () => sqliteReferenceSchema(requireCore('@libsql/client').createClient, binding.schema, binding.migrations)
+        : undefined;
+      await initializeCatalog(client, { ...binding, referenceSchema }, loadCatalog);
     } finally {
       client.close();
     }
@@ -50,7 +64,7 @@ async function verifyDatabaseOwnership(binding, adopt, postgres, load) {
   await client.connect();
   try {
     await verifyPostgresCatalog(client, { ...binding, schemaVersion: postgres.version }, () => postgres.verify(client), {
-      adopt, legacyVersion: adopt ? schemaVersion(binding.schema) : undefined,
+      adopt, legacyVersion: adopt ? schemaVersion(binding.schema) : undefined, migrations: adopt ? binding.migrations : undefined,
     });
   } finally {
     await client.end();
@@ -72,12 +86,14 @@ try {
   const postgres = provider === 'postgresql' ? await postgresModel() : null;
   const needsSqliteSchema = provider === 'turso' || adopt;
   const schema = needsSqliteSchema ? (await import(new URL('src/db/sqlite.ts', core))).sqliteSchema() : undefined;
+  const migrations = needsSqliteSchema ? await migrationRegistry() : undefined;
+  const sqliteVersion = needsSqliteSchema ? migrations?.cafeSchemaVersion() ?? schemaVersion(schema) : undefined;
   if (command === '--schema-version') {
-    process.stdout.write((postgres?.version ?? schemaVersion(schema)) + '\n');
+    process.stdout.write((postgres?.version ?? sqliteVersion) + '\n');
   } else {
     const config = await load('config/cafe.json');
     const binding = {
-      config, schema, tenantSlug: config.venue.tenantSlug, outletSlug: config.venue.outletSlug,
+      config, schema, migrations, schemaVersion: sqliteVersion, tenantSlug: config.venue.tenantSlug, outletSlug: config.venue.outletSlug,
       projectId: process.env.TAMPILOKA_PROJECT_ID, organizationId: process.env.TAMPILOKA_ORG_ID,
       serviceId: process.env.TAMPILOKA_SERVICE_INSTANCE_ID, coreOutletId: process.env.TAMPILOKA_OUTLET_ID,
     };
@@ -98,8 +114,8 @@ try {
     const require = createRequire(new URL('package.json', starter));
     require('next/dist/bin/next');
   }
-} catch {
+} catch (error) {
   // Database/provider errors can contain credentials and must stay out of container logs.
-  process.stderr.write('Cafe POS startup failed. Check the staging database ownership, schema version, and runtime configuration.\n');
+  process.stderr.write(startupFailureMessage(error) + '\n');
   process.exitCode = 1;
 }
